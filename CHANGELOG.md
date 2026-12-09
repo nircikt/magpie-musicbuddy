@@ -37,6 +37,28 @@
 - 单测 90/90（新增：MIME 判定、findTaskId 深度、values 裁剪、终态/占位曲、作歌端到端桩、
   入参校验、洞察形状防御与降级、SSE 大帧性能、POST 零重试）。`scripts/check.mjs` 全过。
 
+### 真机端到端（2026-12-09，网关 + 真实凭据 account 5491001）
+- 对话 200 → 作歌 `/v1/audio/speech`（model=musicbuddy/mureka_9.5）200 `audio/mpeg`
+  1,202,673 字节（ID3v2.4 头 `49443304…`）→ 积分 10709 → 10386（−323，与报价一致）。
+  样本存 `musicbuddy-re/e2e-song-0.2.0.mp3`。
+
+### 0.2.0 加固（同日，commit 9e2cbd5）
+子智能体只读审查发现并已修：
+- **S1** 作歌轮上游回 HTTP 200 + 业务错误信封时被当成功音频 → 按 code/message 分流抛 5xx
+- **S2** WAF 特征判定只盖 501/403，200/5xx 风控页绕过冷却且 `clearWaf` 误清冷却 → 非流式全状态判定，成功放行才清零
+- **S3** 无余额时用量窗写 `used:0`（违反钱包铁律）→ 只留 aside/display
+- **M1** AG-UI RUN_ERROR 状态码硬编码 502 → 跟 code 走（rate_limited=429）
+- **M2** 一轮 pending+settled 各记一次账（300 记成 600）→ 终态按差额记一次
+- **M3** 403 被标 expired → 只有 401 才 expired
+- **M4** 桥接响应 usage 全 0 → 透传上游真实 usage（流式补 usage 帧）
+- **M5** 非流式截断静默当完整回答 → 与流式同口径 504
+- **M6** 作歌轮/下载无自有超时 → 报价/追问 180s、确认/状态 15s、下载 30s；取消 499 与自有超时 504 分流
+- **M7** 确认追问注入「轻快纯音乐」假设 → 中性追问
+- **M8** 忽略宿主注入 fetch → `options.fetch` 优先（未注入时动态读 globalThis.fetch，单测 mock 仍生效）
+- **M9** 429 不透传 Retry-After → 透传（上限 60s），冷却命中也带
+- **M10** AGENTS.md 裸 NUL 字节 → 字面文本；**L8** 缺 accountId 预检 + CDN 错误页 MIME 防护；**L9** 洞察月份按北京时间
+- 单测 95/95（新增 S1/L8/M7/M5/M2 五条回归）；重载后网关对话 200（「加固」），额度卡正常
+
 ## 0.1.9
 
 ### Added —— 本地工具桥（agent 模式）
