@@ -292,7 +292,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       const note = bridgeUserNote(clientTools)
       const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
       if (lastMsg?.role === "user") {
-        lastMsg.content = `${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - 2)}\n\n${note}`
+        // 身份声明放用户消息**最前面**（消息内首因效应；上游疑似忽略客户端 system_prompt，
+        // 用户消息是唯一有效通道——2026-12-09 实测 system 侧三轮措辞均无效）
+        lastMsg.content = `${note}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - 2)}`
       }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
       //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
