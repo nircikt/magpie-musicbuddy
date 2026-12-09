@@ -5,6 +5,7 @@ import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, SSE_BODY_IDLE_MS,
+  MAX_UPSTREAM_TOOLS,
   familyOf, categoryTag,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
@@ -218,6 +219,12 @@ export function openaiToAgui(body, threadId, modelId) {
 
   // OpenAI tools → AG-UI tools。上游实测忽略客户端工具（只跑它自己的 skill_load / websearch），
   // 但协议层收这三个字段，留着不影响调用，等上游开放就直接受益。
+  //
+  // ⚠ 上游**硬上限 64 个**，第 65 个直接整轮 400：
+  //   {"type":"invalid_request","message":"tools 数量不能超过 64"}
+  //   （2026-12-09 实测：63/64 → 200；65/100 → 400。messages 无同类限制，200 轮仍 200）
+  //   DSH 这类 agent 带 MCP 时工具常有 100+ 个，原样转发等于每一轮都必 400。
+  //   这里按序截断到 64，并且只保留金牌工具（上游本就忽略，截断不损失真实能力）。
   const tools = (Array.isArray(body?.tools) ? body.tools : [])
     .map((t) => {
       const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
@@ -226,6 +233,7 @@ export function openaiToAgui(body, threadId, modelId) {
       return out
     })
     .filter(Boolean)
+    .slice(0, MAX_UPSTREAM_TOOLS)
 
   return {
     threadId,

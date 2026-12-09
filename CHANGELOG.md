@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.6
+
+### Fixed
+- **「一对话就 400」：tools 全量转发撞上游硬上限 64**。上游 `/api/agui/chat` 对 `tools`
+  有硬上限，第 65 个直接整轮 400：
+  `{"type":"invalid_request","message":"tools 数量不能超过 64"}`。
+  DSH 这类 agent 带 MCP（browser-use / calc / magpie-* / windows-mcp / rea_* …）时工具常
+  100+ 个，`openaiToAgui` 原来原样全量转发 ⇒ 每一轮都必 400、对话完全不可用。
+  现在按序截断到 64（`MAX_UPSTREAM_TOOLS`）。
+  - 实测边界：tools=63/64 → 200；65 → 400；100 → 400。messages 无同类限制（200 轮仍 200）。
+  - 修复后实测：输入 65/120/200 个工具 → 转发 64 → 全部 200。
+  - +1 单测（截断与顺序、不超限时原样保留），共 68/68 通过。
+  - 备注：上游本身忽略客户端工具（只跑它自己的 skill_load/websearch），截断不损失真实能力。
+
 ## 0.1.5
 
 ### Added

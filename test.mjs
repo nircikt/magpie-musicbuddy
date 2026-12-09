@@ -9,6 +9,7 @@ import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 import * as dailyUsage from "./src/daily-usage.mjs"
 import * as errors from "./src/errors.mjs"
 import * as C from "./src/constants.mjs"
+const { MAX_UPSTREAM_TOOLS } = C
 import { readFileSync } from "node:fs"
 
 // ─── 端点常量：凡是与 API_BASE(=.../openapi/musicbuddy) 拼接的 P_* 必须是相对路径，
@@ -115,6 +116,26 @@ test("openaiToAgui: 基础转换", () => {
   assert.equal(state.system_prompt, "你是音乐助手")
   assert.ok(a.runId)
 })
+
+// 真实故障（2026-12-09）：DSH 带 MCP 时工具 100+，上游硬上限 64，第 65 个整轮 400
+//   「tools 数量不能超过 64」。插件原来原样全量转发 ⇒ 每轮必 400。
+test("openaiToAgui: tools 截断到上游硬上限 64，超了不再 400", () => {
+  const many = Array.from({ length: 120 }, (_, i) => ({
+    type: "function",
+    function: { name: `tool_${i}`, description: "d", parameters: { type: "object", properties: {} } },
+  }))
+  const a = openaiToAgui({ messages: [{ role: "user", content: "hi" }], tools: many }, "t", "m")
+  assert.equal(a.tools.length, MAX_UPSTREAM_TOOLS)
+  assert.equal(MAX_UPSTREAM_TOOLS, 64, "上游实测上限就是 64（65 → 400）")
+  assert.equal(a.tools[0].name, "tool_0", "按序取前 64，保持原顺序")
+  assert.equal(a.tools[63].name, "tool_63")
+
+  // 不超限时原样保留，不做无谓改动
+  const few = many.slice(0, 10)
+  const b = openaiToAgui({ messages: [{ role: "user", content: "hi" }], tools: few }, "t", "m")
+  assert.equal(b.tools.length, 10)
+})
+
 test("parseAguiSSE: 解析多帧", async () => {
   const sse = 'data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"你好"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
   const res = new Response(sse)

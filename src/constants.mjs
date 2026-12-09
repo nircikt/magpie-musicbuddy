@@ -63,6 +63,12 @@ export const SESSION_TTL_MS = 30 * 24 * 60 * 60_000
 export const DEFAULT_MAX_TOKENS = 32768
 // 实测（context_usage_updated 事件）：平台上下文窗口 1,048,576 tokens
 export const CONTEXT_WINDOW = 1_048_576
+
+// AG-UI /api/agui/chat 对 tools 的**硬上限**：第 65 个就整轮 400
+//   {"type":"invalid_request","message":"tools 数量不能超过 64"}
+// 实测 2026-12-09：63/64 → 200，65/100 → 400；messages 无同类限制。
+// DSH 带 MCP 时工具常 100+，不截断等于每轮必 400（真实用户故障）。
+export const MAX_UPSTREAM_TOOLS = 64
 // 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认
 export const DEFAULT_MODEL = "ds-v4.1-flash-official"
 
