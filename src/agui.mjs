@@ -220,24 +220,46 @@ export function openaiToAgui(body, threadId, modelId) {
       || s.startsWith("Browser time zone for this request")
   }
   let picked = null
+  let pickedIdx = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    if (m && m.role === "user" && !isReminder(m)) { picked = m; break }
+    if (m && m.role === "user" && !isReminder(m)) { picked = m; pickedIdx = i; break }
   }
   if (!picked) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
-      if (m && m.role === "user") { picked = m; break }
+      if (m && m.role === "user") { picked = m; pickedIdx = i; break }
     }
   }
   if (!picked) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
-      if (m && m.role !== "system") { picked = m; break }
+      if (m && m.role !== "system") { picked = m; pickedIdx = i; break }
+    }
+  }
+
+  // ⚠ 2026-12-09 23:00 补丁（真实故障：「工具桥没有接通」）：agent 循环里 DSH 执行完
+  //   工具后回传的请求是 [user:原问题, assistant:tool_calls, tool:结果, (reminders)]。
+  //   只挑最后一条 user 会把**原问题重发一遍**，工具结果根本没上去游——上游 thread
+  //   记得它上一轮要求调用工具，等来的却是同一个问题，只好回「没收到执行结果」。
+  //   正确语义：原问题之后若还有工具结果，当前轮就应发**工具结果**（上游自有记忆，
+  //   不需要重发原问题）。
+  let toolResults = []
+  if (pickedIdx >= 0) {
+    for (let i = pickedIdx + 1; i < messages.length; i++) {
+      const m = messages[i]
+      if (m?.role === "tool") {
+        const t = flattenContent(m.content).trim()
+        toolResults.push(`【工具${m.name ? ` ${m.name}` : ""}返回】${t || "(空)"}`)
+      }
     }
   }
 
   const aguiMessages = picked ? [(() => {
+    // 工具结果轮：上一轮动作的回执，作为当前用户消息发上游（含 note 注入的锚点）
+    if (toolResults.length) {
+      return { id: msgId(), role: "user", content: toolResults.join("\n\n") }
+    }
     const text = flattenContent(picked.content)
     // tool 结果（退化路径）仍标注来源，避免模型把工具输出当成用户原话
     if (picked.role === "tool") {

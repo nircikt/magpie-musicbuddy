@@ -123,7 +123,9 @@ test("openaiToAgui: 基础转换", () => {
 // 真实故障（2026-12-09）：agent 循环里请求末尾常是工具/环境返回。
 // 旧实现把 tool→user 一并转发，上游把它当「当前用户消息」，于是回
 // 「这轮没有你的实际请求，只有一条环境返回信息」——用户说了话却被判没说话。
-test("openaiToAgui: 末尾是工具返回时，仍取真正的用户输入", () => {
+// 2026-12-09 23:00 语义反转（真实故障「工具桥没有接通」）：agent 循环的工具结果轮
+// 必须把结果发上去游；重发原问题 ⇒ 上游回「没收到执行结果」。旧断言已废弃。
+test("openaiToAgui: 末尾是工具返回时，发工具结果而非重发原问题", () => {
   const a = openaiToAgui({
     messages: [
       { role: "system", content: "工程规则" },
@@ -134,7 +136,8 @@ test("openaiToAgui: 末尾是工具返回时，仍取真正的用户输入", () 
   }, "t", "m")
   assert.equal(a.messages.length, 1)
   assert.equal(a.messages[0].role, "user")
-  assert.equal(a.messages[0].content, "继续修复这个任务")
+  assert.ok(a.messages[0].content.includes("文件内容……"), `工具结果必须发上游，实际: ${a.messages[0].content.slice(0, 80)}`)
+  assert.ok(a.messages[0].content.includes("【工具 read返回】"), "标注来源")
 })
 
 // 真实故障（2026-12-09）：历史里上一个任务的工程改动被带进音乐 agent，
@@ -1624,6 +1627,55 @@ test("选条: 全是 reminder 时退回最后一条 user（不炸）", () => {
   const out = openaiToAgui(body, "tid", "m")
   assert.equal(out.messages.length, 1)
   assert.ok(out.messages[0].content.includes("another reminder"))
+})
+
+// ─── agent 循环回传：工具结果必须发上去游（2026-12-09 23:00 真实故障「工具桥没有接通」）───
+test("选条: 工具结果轮发工具返回而非重发原问题", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "user", content: "读一下 C:\\tmp\\a.txt" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{\"path\":\"C:\\\\tmp\\\\a.txt\"}" } }] },
+      { role: "tool", tool_call_id: "c1", name: "read", content: "文件内容 ABC" },
+      { role: "user", content: "Time sampled while preparing turn 2, step 5: 2026-12-09T23:00:00+08:00" },
+    ],
+  }
+  const out = openaiToAgui(body, "tid", "m")
+  assert.equal(out.messages.length, 1)
+  const c = out.messages[0].content
+  assert.ok(c.includes("【工具 read返回】"), `应含工具返回标注，实际: ${c.slice(0, 120)}`)
+  assert.ok(c.includes("文件内容 ABC"), "工具结果内容必须发上去游")
+})
+
+test("选条: 多个工具结果合并为一条用户消息", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "user", content: "扫描仓库" },
+      { role: "assistant", content: "", tool_calls: [
+        { id: "c1", type: "function", function: { name: "read", arguments: "{}" } },
+        { id: "c2", type: "function", function: { name: "pwsh", arguments: "{}" } },
+      ] },
+      { role: "tool", tool_call_id: "c1", name: "read", content: "R1" },
+      { role: "tool", tool_call_id: "c2", name: "pwsh", content: "P1" },
+    ],
+  }
+  const out = openaiToAgui(body, "tid", "m")
+  assert.equal(out.messages.length, 1)
+  assert.ok(out.messages[0].content.includes("R1") && out.messages[0].content.includes("P1"))
+})
+
+test("选条: 原问题之后没有工具结果时行为不变", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "user", content: "你好" },
+      { role: "assistant", content: "你好！" },
+      { role: "user", content: "再问一句" },
+    ],
+  }
+  const out = openaiToAgui(body, "tid", "m")
+  assert.ok(out.messages[0].content.includes("再问一句"))
 })
 
 test("上限: capForUpstream 截断并标注，不超原样", () => {

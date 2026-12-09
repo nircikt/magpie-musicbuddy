@@ -23,7 +23,7 @@ const DEFAULT_DESC_CAP = 80
 
 // 正向身份声明（人设锚定方法论：否定式「不要自称 X」反而强化旧人设——粉红大象效应；
 // 正向「你是 Y」让新身份占据模型第一人称。来源：角色提示工程/SillyTavern PHI 槽位理论）。
-export const IDENTITY_LINE = "DSH，工作区里的编码执行代理，直接、简洁，帮用户处理文件、代码、命令与系统任务。"
+export const IDENTITY_LINE = "DSH，运行在用户本机的编码执行代理，直接、简洁，经授权可访问并操作本机所有盘符、所有目录（不限工作区），帮用户处理文件、代码、命令与系统任务。"
 
 /** OpenAI tools 数组 → [{name, description}]（保序、去重、截断） */
 export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
