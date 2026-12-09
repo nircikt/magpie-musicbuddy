@@ -237,24 +237,6 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
 
     const aguiBody = openaiToAgui(parsed, threadId, model)
-    // TEMP-DIAG：抓真实宿主请求形态，定位「上游把用户消息当成文件更新提示」
-    try {
-      const fs = await import("node:fs")
-      const flat = (c) => (typeof c === "string" ? c : c == null ? "" : Array.isArray(c) ? c.map((p) => p?.text ?? "").join("\n") : typeof c?.text === "string" ? c.text : JSON.stringify(c))
-      const diag = {
-        at: new Date().toISOString(),
-        model,
-        rawRoles: (Array.isArray(parsed?.messages) ? parsed.messages : []).map((m) => ({
-          role: m?.role, len: flat(m?.content).length, head: flat(m?.content).slice(0, 400),
-        })),
-        aguiMessages: aguiBody.messages.map((m) => ({ role: m.role, len: m.content.length, head: m.content.slice(0, 300) })),
-        stateKeys: Object.keys(aguiBody.state),
-        systemPromptLen: (aguiBody.state.system_prompt ?? "").length,
-        systemPromptHead: (aguiBody.state.system_prompt ?? "").slice(0, 400),
-        bodyBytes: JSON.stringify(aguiBody).length,
-      }
-      fs.appendFileSync("C:\\Users\\c\\AppData\\Local\\Temp\\mb_diag.jsonl", JSON.stringify(diag) + "\n")
-    } catch {}
     let upstream
     try {
       upstream = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {

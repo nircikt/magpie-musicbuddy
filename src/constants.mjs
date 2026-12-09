@@ -69,6 +69,13 @@ export const CONTEXT_WINDOW = 1_048_576
 // 实测 2026-12-09：63/64 → 200，65/100 → 400；messages 无同类限制。
 // DSH 带 MCP 时工具常 100+，不截断等于每轮必 400（真实用户故障）。
 export const MAX_UPSTREAM_TOOLS = 64
+
+/**
+ * 透传给上游 state.system_prompt 的最大字符数。
+ * 上游是自带 prompt 的音乐 agent，不执行客户端的工程规则；DSH 的 system
+ * 动辄数万字符，全量塞进去只会诱发「这是文件更新提示」式误判。
+ */
+export const MAX_SYSTEM_PROMPT_CHARS = 4000
 // 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认
 export const DEFAULT_MODEL = "ds-v4.1-flash-official"
 

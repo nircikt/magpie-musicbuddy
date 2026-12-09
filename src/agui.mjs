@@ -5,7 +5,7 @@ import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, SSE_BODY_IDLE_MS,
-  MAX_UPSTREAM_TOOLS,
+  MAX_UPSTREAM_TOOLS, MAX_SYSTEM_PROMPT_CHARS,
   familyOf, categoryTag,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
@@ -178,38 +178,58 @@ function flattenContent(content) {
 
 export function openaiToAgui(body, threadId, modelId) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
-  const aguiMessages = messages
-    .filter((m) => m && m.role !== "system")   // system 指令并入 state，AG-UI messages 只留 user/assistant/tool
-    .map((m) => {
-      const text = flattenContent(m.content)
 
-      // ⚠ 实测：AG-UI 收 `role: "tool"` 的消息但**不把内容给模型**（模型反问
-      //   「哪个数值」）。agent 带工具历史的对话切到本供应商会静默丢信息。
-      //   所以把 tool 结果与工具调用都压进正文，改用 user 角色。
-      if (m.role === "tool") {
-        const who = m.name ? `${m.name} ` : ""
-        return {
-          id: String(m.id ?? msgId()),
-          role: "user",
-          content: `【工具${who}返回】${text || "(空)"}`,
-        }
-      }
+  // ⚠⚠ 只发**最后一条真正的用户输入**（2026-12-09 实测根因修复）。
+  //
+  //   上游是自带 agent 状态的音乐助手，靠 threadId 维持它自己的记忆，
+  //   并且**每轮只取 messages 的最后一条**当作「当前用户消息」。
+  //   以前把客户端的全量历史原样转发，会造成两类真实故障：
+  //
+  //   1) 末尾是工具/环境返回时（agent 循环里极常见），tool→user 的转换让它
+  //      变成「当前用户消息」，模型于是回「这轮没有你的实际请求，只有一条
+  //      环境返回信息」——用户明明说了话，却被判成没说话。
+  //   2) 历史里别的任务（例如上一个会话的工程改动）被一起带进来，模型接着
+  //      演那个任务，答非所问，甚至输出「已编辑 README」这类幻觉动作。
+  //
+  //   发全量历史对上游没有任何收益（它只读最后一条），只有污染。
+  //   所以这里只挑最后一条 role==="user" 的原生用户消息；
+  //   找不到时退化为最后一条非 system 消息（纯工具结尾的极端情况）。
+  let picked = null
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m && m.role === "user") { picked = m; break }
+  }
+  if (!picked) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (m && m.role !== "system") { picked = m; break }
+    }
+  }
 
-      const calls = Array.isArray(m.tool_calls) ? m.tool_calls.filter((c) => c?.function?.name) : []
-      const callNote = calls.length
-        ? calls.map((c) => `【调用工具 ${c.function.name}(${String(c.function.arguments ?? "").slice(0, 200)})】`).join("")
-        : ""
+  const aguiMessages = picked ? [(() => {
+    const text = flattenContent(picked.content)
+    // tool 结果（退化路径）仍标注来源，避免模型把工具输出当成用户原话
+    if (picked.role === "tool") {
+      const who = picked.name ? `${picked.name} ` : ""
+      return { id: String(picked.id ?? msgId()), role: "user", content: `【工具${who}返回】${text || "(空)"}` }
+    }
+    const calls = Array.isArray(picked.tool_calls) ? picked.tool_calls.filter((c) => c?.function?.name) : []
+    const callNote = calls.length
+      ? calls.map((c) => `【调用工具 ${c.function.name}(${String(c.function.arguments ?? "").slice(0, 200)})】`).join("")
+      : ""
+    return {
+      id: String(picked.id ?? msgId()),
+      role: picked.role === "assistant" ? "assistant" : "user",
+      content: (text + callNote) || "[空消息]",
+    }
+  })()] : []
 
-      return {
-        id: String(m.id ?? msgId()),
-        role: m.role === "assistant" ? "assistant" : "user",
-        // 压成字符串；空内容会给个占位，否则上游 400「content 必须是非空字符串」
-        content: (text + callNote) || "[空消息]",
-      }
-    })
+  // system 指令并入 state。上游有自己的 agent prompt，客户端塞进来的整套
+  // 工程规则它并不会执行（实测它会明说「不会把它当成你的指令」），过长只会
+  // 挤占上下文并诱发「这是文件更新提示」这类误判，所以截断到一个克制长度。
   const systemText = messages.filter((m) => m?.role === "system").map((m) =>
     typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")
-  ).join("\n")
+  ).join("\n").slice(0, MAX_SYSTEM_PROMPT_CHARS)
 
   const state = {
     model_id: modelId || body?.model || DEFAULT_MODEL,

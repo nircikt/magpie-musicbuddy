@@ -106,7 +106,8 @@ test("openaiToAgui: 基础转换", () => {
   }
   const a = openaiToAgui(body, "thread-1", "model-x")
   assert.equal(a.threadId, "thread-1")
-  assert.equal(a.messages.length, 2)   // system 被移出
+  // 上游每轮只取最后一条：只发最后一条真正的用户输入，历史不带（会污染）
+  assert.equal(a.messages.length, 1)
   assert.equal(a.messages[0].role, "user")
   assert.equal(a.messages[0].content, "写首歌")
   // 实测 2026-12-08：state 必须是对象，不能 stringify（否则 chat 400）
@@ -115,6 +116,64 @@ test("openaiToAgui: 基础转换", () => {
   assert.equal(state.model_id, "model-x")
   assert.equal(state.system_prompt, "你是音乐助手")
   assert.ok(a.runId)
+})
+
+// 真实故障（2026-12-09）：agent 循环里请求末尾常是工具/环境返回。
+// 旧实现把 tool→user 一并转发，上游把它当「当前用户消息」，于是回
+// 「这轮没有你的实际请求，只有一条环境返回信息」——用户说了话却被判没说话。
+test("openaiToAgui: 末尾是工具返回时，仍取真正的用户输入", () => {
+  const a = openaiToAgui({
+    messages: [
+      { role: "system", content: "工程规则" },
+      { role: "user", content: "继续修复这个任务" },
+      { role: "assistant", content: "", tool_calls: [{ function: { name: "read", arguments: "{}" } }] },
+      { role: "tool", name: "read", content: "文件内容……" },
+    ],
+  }, "t", "m")
+  assert.equal(a.messages.length, 1)
+  assert.equal(a.messages[0].role, "user")
+  assert.equal(a.messages[0].content, "继续修复这个任务")
+})
+
+// 真实故障（2026-12-09）：历史里上一个任务的工程改动被带进音乐 agent，
+// 模型接着演那个任务（输出「已编辑 README」这类幻觉动作）。
+test("openaiToAgui: 不带历史里的旧任务，只发当前这句", () => {
+  const a = openaiToAgui({
+    messages: [
+      { role: "user", content: "修 Illustrator 代理例外并更新 README" },
+      { role: "assistant", content: "代理例外已写入，README +50 −30" },
+      { role: "user", content: "帮我写一首关于夏天的歌" },
+    ],
+  }, "t", "m")
+  assert.equal(a.messages.length, 1)
+  assert.equal(a.messages[0].content, "帮我写一首关于夏天的歌")
+})
+
+// 上游自带 prompt，不执行客户端工程规则；超长 system 会诱发「这是文件更新提示」误判
+test("openaiToAgui: system_prompt 截断到克制长度", () => {
+  const a = openaiToAgui({
+    messages: [
+      { role: "system", content: "x".repeat(50000) },
+      { role: "user", content: "你好" },
+    ],
+  }, "t", "m")
+  assert.equal(a.state.system_prompt.length, C.MAX_SYSTEM_PROMPT_CHARS)
+  assert.equal(a.messages[0].content, "你好")
+})
+
+// 纯工具结尾、完全没有 user 消息的极端情况：退化为最后一条非 system 消息，
+// 且标注工具来源，不能静默变成空请求（上游会 400 content 必须非空）
+test("openaiToAgui: 无 user 消息时退化取最后一条并标注工具来源", () => {
+  const a = openaiToAgui({
+    messages: [
+      { role: "system", content: "s" },
+      { role: "tool", name: "search", content: "结果" },
+    ],
+  }, "t", "m")
+  assert.equal(a.messages.length, 1)
+  assert.equal(a.messages[0].role, "user")
+  assert.ok(a.messages[0].content.includes("【工具search 返回】"))
+  assert.ok(a.messages[0].content.includes("结果"))
 })
 
 // 真实故障（2026-12-09）：DSH 带 MCP 时工具 100+，上游硬上限 64，第 65 个整轮 400
