@@ -80,6 +80,28 @@ export const MAX_UPSTREAM_TOOLS = 64
  * 动辄数万字符，全量塞进去只会诱发「这是文件更新提示」式误判。
  */
 export const MAX_SYSTEM_PROMPT_CHARS = 4000
+
+/**
+ * 上游对**单条用户消息**有约 10000 字符的硬上限（2026-12-09 实测二分钉死：
+ * 9503 字符 → 200，10503 → 400 audit_blocked「当前内容生成异常」）。
+ * system_prompt 不受同一限制（11700 字符仍 200），但用户消息超了必炸。
+ * 工具桥把 60 个工具的清单附在用户消息里，DSH agent 形态下轻松破万 ⇒ 每轮 400。
+ * 留安全余量取 8000；超出截断并标注，绝不整轮失败。
+ */
+export const MAX_FORWARDED_USER_CHARS = 8000
+/** 组合后的 system_prompt（客户端 4000 + 工具桥）总上限，防上游日后收紧。 */
+export const MAX_FORWARDED_SYSTEM_CHARS = 12000
+/** 工具结果回合里单条结果截断长度（多条合并后仍受 MAX_FORWARDED_USER_CHARS 约束）。 */
+export const MAX_TOOL_RESULT_CHARS = 1500
+
+/** 截断到 max 字符并标注原长；不超则原样返回。保留头部（指令/结果开头信息密度最高）。 */
+export const capForUpstream = (text, max) => {
+  const s = String(text ?? "")
+  if (s.length <= max) return s
+  const marker = `\n…[内容过长已截断：原 ${s.length} 字符，上游单条消息上限约 1 万]`
+  return s.slice(0, Math.max(0, max - marker.length)) + marker
+}
+
 // 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认
 export const DEFAULT_MODEL = "ds-v4.1-flash-official"
 

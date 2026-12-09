@@ -16,6 +16,7 @@ import {
   staticModels, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_POINTS_EXPIRATIONS, P_CHAT, LOGIN_URL, INVITE_URL,
   P_SESSION_BOOTSTRAP,
+  MAX_FORWARDED_USER_CHARS, MAX_FORWARDED_SYSTEM_CHARS, MAX_TOOL_RESULT_CHARS, capForUpstream,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, mbHeaders,
@@ -26,7 +27,7 @@ import {
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
-import { bridgeSystemSection, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
@@ -276,14 +277,19 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     const clientTools = Array.isArray(parsed.tools) ? parsed.tools : []
     const bridgeOn = clientTools.length > 0 && magpie?.option?.(PROVIDER, "local-tools") !== false
     if (bridgeOn) {
-      aguiBody.state.system_prompt = `${aguiBody.state.system_prompt ?? ""}\n\n${bridgeSystemSection(clientTools)}`.trim()
+      aguiBody.state.system_prompt = capForUpstream(
+        `${aguiBody.state.system_prompt ?? ""}\n\n${bridgeSystemSection(clientTools)}`.trim(),
+        MAX_FORWARDED_SYSTEM_CHARS,
+      )
       // ⚠ 实测（0.1.9 首版端到端）：约定只写 system_prompt 时模型不理会
       //   （「我无法读取本机磁盘路径」）。上游每轮**必读**最后一条用户消息，
       //   所以动作约定必须同时附在用户消息里才可靠。
-      const note = bridgeSystemSection(clientTools)
+      // ⚠ 用户消息有约 1 万字符硬上限（超限 → 400 audit_blocked，2026-12-09 实测二分）。
+      //   完整清单+描述已在 system_prompt；这里只附紧凑版（工具名+规则），原文截断到剩余预算。
+      const note = bridgeUserNote(clientTools)
       const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
       if (lastMsg?.role === "user") {
-        lastMsg.content = `${lastMsg.content}\n\n${note}`
+        lastMsg.content = `${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - 2)}\n\n${note}`
       }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
       //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
@@ -298,14 +304,22 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 上游每轮只读最后一条 ⇒ 多个工具结果必须合并成一条
         const sections = toolResults.map((m) => {
           const who = m.name ? `${m.name} ` : ""
-          return `【本地工具 ${who}执行结果】\n${flattenContent(m.content) || "(空)"}`
+          return `【本地工具 ${who}执行结果】\n${capForUpstream(flattenContent(m.content) || "(空)", MAX_TOOL_RESULT_CHARS)}`
         })
+        const tail = `\n\n请根据结果继续：需要下一步就再输出一个动作 JSON；任务已完成就输出普通文字总结，不要再输出 JSON。\n\n${note}`
         aguiBody.messages = [{
           id: `toolturn_${Date.now()}`,
           role: "user",
-          content: `${sections.join("\n\n")}\n\n请根据结果继续：需要下一步就再输出一个动作 JSON；任务已完成就输出普通文字总结，不要再输出 JSON。\n\n${note}`,
+          content: capForUpstream(sections.join("\n\n"), MAX_FORWARDED_USER_CHARS - tail.length) + tail,
         }]
       }
+    }
+    // 最终防线：无论是否走工具桥，单条用户消息都不得超上游硬上限（纯聊天长粘贴同样会炸）。
+    if (aguiBody.state.system_prompt) {
+      aguiBody.state.system_prompt = capForUpstream(aguiBody.state.system_prompt, MAX_FORWARDED_SYSTEM_CHARS)
+    }
+    for (const m of aguiBody.messages) {
+      if (typeof m.content === "string") m.content = capForUpstream(m.content, MAX_FORWARDED_USER_CHARS)
     }
     let upstream
     try {

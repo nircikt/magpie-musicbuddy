@@ -1591,3 +1591,101 @@ test("SSE: 2MB 单帧按 1KB 切片不再 O(n²)（大帧优化）", async () =>
   assert.equal(got.length, big.length)
   assert.ok(ms < 1500, `2MB 单帧解析应远小于旧实现的平方级耗时，实际 ${ms}ms`)
 })
+
+// ─── 上游单条用户消息 ~1 万字符硬上限（2026-12-09 实测：9503→200，10503→400 audit_blocked）───
+test("上限: capForUpstream 截断并标注，不超原样", () => {
+  assert.equal(C.capForUpstream("短", 8000), "短")
+  const big = "x".repeat(20000)
+  const out = C.capForUpstream(big, 8000)
+  assert.ok(out.length <= 8000)
+  assert.ok(out.includes("已截断"))
+  assert.ok(out.includes("20000"))
+})
+
+test("上限: bridgeUserNote 紧凑（只名字无描述），60 工具 < 3000 字符", () => {
+  const tools = Array.from({ length: 60 }, (_, i) => ({
+    type: "function",
+    function: { name: `tool_${i}`, description: "很长的描述".repeat(40), parameters: { type: "object", properties: {} } },
+  }))
+  const note = TB.bridgeUserNote(tools)
+  assert.ok(note.length < 3000, `紧凑 note 应 < 3000，实际 ${note.length}`)
+  assert.ok(note.includes("tool_0") && note.includes("tool_59"))
+  assert.ok(!note.includes("很长的描述"), "用户消息 note 不应带描述")
+  // 完整清单仍在 system 段（带描述）
+  const sys = TB.bridgeSystemSection(tools)
+  assert.ok(sys.includes("很长的描述"))
+})
+
+test("上限: 60 工具 + 超长用户消息 ⇒ 转发载荷不超上游硬限（回归 audit_blocked）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  let captured = null
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    captured = JSON.parse(init.body)
+    return new Response(sseOf("好的"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = Array.from({ length: 60 }, (_, i) => ({
+      type: "function",
+      function: { name: `tool_${i}`, description: "工具描述".repeat(30), parameters: { type: "object", properties: { a: { type: "string" } } } },
+    }))
+    const hugeUser = "用户原文".repeat(5000) // 20000 字符
+    await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s-cap" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "system", content: "系统指令".repeat(3000) }, { role: "user", content: hugeUser }], tools, stream: false }),
+    })
+    assert.ok(captured, "应捕获上游载荷")
+    const userMsg = captured.messages[captured.messages.length - 1].content
+    assert.ok(userMsg.length <= C.MAX_FORWARDED_USER_CHARS, `用户消息 ${userMsg.length} 应 ≤ ${C.MAX_FORWARDED_USER_CHARS}`)
+    assert.ok(String(captured.state.system_prompt).length <= C.MAX_FORWARDED_SYSTEM_CHARS)
+    assert.ok(userMsg.includes("tool_0"), "紧凑工具名仍应在用户消息里")
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("上限: 工具结果回合超大 ⇒ 合并截断不超硬限", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  let captured = null
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    captured = JSON.parse(init.body)
+    return new Response(sseOf("完成"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: {} } } }]
+    await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s-cap2" },
+      body: JSON.stringify({
+        model: "m", stream: false, tools,
+        messages: [
+          { role: "user", content: "读三个文件" },
+          { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "c1", name: "read", content: "文件内容".repeat(5000) },
+          { role: "tool", tool_call_id: "c2", name: "read", content: "另一份".repeat(5000) },
+        ],
+      }),
+    })
+    const userMsg = captured.messages[captured.messages.length - 1].content
+    assert.ok(userMsg.length <= C.MAX_FORWARDED_USER_CHARS, `工具回合 ${userMsg.length} 应 ≤ ${C.MAX_FORWARDED_USER_CHARS}`)
+    assert.ok(userMsg.includes("执行结果"))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
