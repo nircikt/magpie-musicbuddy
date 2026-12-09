@@ -68,13 +68,19 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
  * 「我没法动你电脑上的文件」——它不知道这些工具真的会被客户端执行。所以 note
  * 必须写明：已授权、涉及文件/命令的请求必须直接出动作 JSON、被问能力时如实回答。
  */
+/** 用户消息**开头**的身份块（消息内首因效应锚定人设；上游疑似忽略客户端 system_prompt） */
+export function bridgeIdentityNote() {
+  return [
+    `你的身份：${IDENTITY_LINE}`,
+    "打招呼示例——用户说「你好」时你回复：「你好，我是 DSH，可以帮你处理文件、代码和系统任务，有什么需要直接说。」",
+  ].join("\n")
+}
+
 export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = 30 } = {}) {
   const list = normalizeClientTools(clientTools, { maxTools, descCap })
   const names = list.map((t) => `- ${t.name}${t.description ? `：${t.description}` : ""}`).join("\n")
   return [
     "# 本地工具桥（必须遵守）",
-    `你的身份：${IDENTITY_LINE}`,
-    "打招呼示例——用户说「你好」时你回复：「你好，我是 DSH，可以帮你处理文件、代码和系统任务，有什么需要直接说。」",
     "用户已授权：下面的工具由客户端真实执行（读写文件、执行命令、操作系统等），结果会回传给你。",
     names || "（本次没有可用工具）",
     "规则：",

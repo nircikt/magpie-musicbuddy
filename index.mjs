@@ -27,7 +27,7 @@ import {
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
-import { bridgeSystemSection, bridgeUserNote, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
@@ -290,11 +290,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // ⚠ 用户消息有约 1 万字符硬上限（超限 → 400 audit_blocked，2026-12-09 实测二分）。
       //   完整清单+描述已在 system_prompt；这里只附紧凑版（工具名+规则），原文截断到剩余预算。
       const note = bridgeUserNote(clientTools)
+      const identity = bridgeIdentityNote()
       const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
       if (lastMsg?.role === "user") {
-        // 身份声明放用户消息**最前面**（消息内首因效应；上游疑似忽略客户端 system_prompt，
-        // 用户消息是唯一有效通道——2026-12-09 实测 system 侧三轮措辞均无效）
-        lastMsg.content = `${note}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - 2)}`
+        // 混合布局：身份块放消息开头（锚定人设，消息内首因），动作规则+工具清单放结尾
+        // （近因驱动动作执行；2026-12-09 实测：纯前置身份会弱化动作规则，纯后置压不过平台人设）。
+        lastMsg.content = `${identity}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - identity.length - 4)}\n\n${note}`
       }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
       //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
