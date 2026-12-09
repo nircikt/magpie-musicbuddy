@@ -4,7 +4,7 @@ import { randomUUID, createHash } from "node:crypto"
 import {
   PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
-  CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, SSE_BODY_IDLE_MS,
+  CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
   MAX_UPSTREAM_TOOLS, MAX_SYSTEM_PROMPT_CHARS,
   familyOf, categoryTag,
 } from "./constants.mjs"
@@ -79,13 +79,25 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
   //   旧版把类目拼进 name（"DeepSeek V4.1 Flash · text/lyrics"），GUI 里又长又难认，
   //   还挡住了按厂商分组 —— GUI 认的是契约 Model.family，name 里塞什么都没用。
   //
-  // ⚠ category = "music" 的是**作歌模型**（tme-standard / mureka_9.5 / mureka_8），
-  //   走的是作歌端点，放进 chat 列表只会让用户选中后报错。必须过滤掉 ——
+  // ⚠ category = "music" 的是**作歌模型**（tme-standard / mureka_9.5 / mureka_8）：
+  //   0.2.0 起以 audio-only 条目进目录（capabilities.output.text=false ⇒ 宿主自动
+  //   踢出 chat 列表、进 /v1/audio/speech 路由）。chat 路径上游对它们 400。
   //   站点自己的模型选择器也只列 7 个（10 减去 3 个 music）。
   const seenCategory = {}
   for (const m of doc.models) {
     if (!m?.id) continue
     const cat = String(m.category ?? "")
+    // 作歌模型（music）走 audio-only 条目：进 /v1/audio/speech 路由，不进 chat 列表
+    if (cat === "music") {
+      if (!models[m.id]) {
+        models[m.id] = audioModelEntry({
+          id: m.id,
+          name: m.label || m.id,
+          costMultiplier: m.costMultiplier,
+        })
+      }
+      continue
+    }
     if (!CHAT_CATEGORIES.includes(cat)) continue
     seenCategory[m.id] = seenCategory[m.id] || []
     if (cat && !seenCategory[m.id].includes(cat)) seenCategory[m.id].push(cat)
@@ -291,7 +303,12 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
 export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
-  let buf = ""
+  // 大帧优化：未成帧文本只 append 进数组，见到 \n\n 才 join 一次。
+  // 旧实现每 chunk 对整串 split，2MB 单帧按 1KB 切片是 O(n²)（对方实测 454ms）；
+  // 现在无分隔符的块零拷贝（~2ms）。
+  let pending = []
+  let lastChar = ""
+  let carriedCR = false
 
   // 空闲看门狗。关键点：**只有真实 data 帧才续期**。
   // 纯心跳（`: keepalive`）到达也会让 read() 返回，若按「收到字节」续期，
@@ -324,6 +341,39 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
     try { return JSON.parse(payload) } catch { return undefined }
   }
 
+  // 见到分隔符才 join + split 一次；返回完整帧文本数组（不含分隔符）
+  const flushFrames = () => {
+    if (!pending.length) return []
+    const joined = pending.join("")
+    pending = []
+    const idx = joined.lastIndexOf("\n\n")
+    if (idx === -1) {
+      pending.push(joined)
+      lastChar = joined.slice(-1)
+      return []
+    }
+    const complete = joined.slice(0, idx + 2)
+    const rest = joined.slice(idx + 2)
+    if (rest) { pending.push(rest); lastChar = rest.slice(-1) } else lastChar = ""
+    return complete.split("\n\n")
+  }
+  const pushText = (raw) => {
+    let text = raw
+    // CRLF 归一只对新块做；跨块孤立的 \r 用标志位接续
+    if (carriedCR) { text = "\r" + text; carriedCR = false }
+    if (text.endsWith("\r")) { carriedCR = true; text = text.slice(0, -1) }
+    text = text.replace(/\r\n/g, "\n")
+    if (!text) return []
+    const crosses = lastChar === "\n" && text.startsWith("\n")
+    if (!text.includes("\n\n") && !crosses) {
+      pending.push(text)
+      lastChar = text.slice(-1)
+      return []
+    }
+    pending.push(text)
+    return flushFrames()
+  }
+
   try {
     while (true) {
       const { done, value } = idleMs > 0
@@ -332,9 +382,7 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
       if (done) break
 
       // stream 模式：中文一个字符 3 字节，可能被切在两个 chunk 之间
-      buf += decoder.decode(value, { stream: true })
-      const parts = buf.split(/\r?\n\r?\n/)
-      buf = parts.pop() ?? ""
+      const parts = pushText(decoder.decode(value, { stream: true }))
 
       let sawData = false
       for (const part of parts) {
@@ -347,9 +395,13 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
     }
 
     // 流结束：冲掉 decoder 残留的半个字符，再处理最后一段（可能没有结尾空行）
-    buf += decoder.decode()
-    if (buf.trim()) {
-      const ev = decodeFrame(buf)
+    const tailParts = pushText(decoder.decode())
+    for (const part of tailParts) {
+      const ev = decodeFrame(part)
+      if (ev) yield ev
+    }
+    if (pending.length) {
+      const ev = decodeFrame(pending.join(""))
       if (ev) yield ev
     }
   } finally {

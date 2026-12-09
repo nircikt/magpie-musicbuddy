@@ -3,8 +3,9 @@
 把腾讯音乐 AI 创作平台 [MusicBuddy](https://www.musicbuddy.cn) 的对话能力接进 magpie，
 让 Claude Desktop 这类宿主把 MusicBuddy 当成一个模型供应商来用。
 
-**能干什么**：用 MusicBuddy 的 7 个聊天模型读写纯文本对话，积分按平台规则扣。
-**不能干什么**：不收图片和文件，不做客户端工具调用，不生成音乐。下面逐条写清。
+**能干什么**：7 个聊天模型读写纯文本对话；3 个作歌模型走 `/v1/audio/speech` 出 mp3；
+本地工具桥让 agent 模式真正操作本机文件；额度卡带积分/冻结/即将过期/邀请进度与五个洞察按钮。
+**不能干什么**：不收图片和文件进模型；不做 referral 绑定与自动领奖轮询；不碰支付/签约/实名。下面逐条写清。
 
 ## 能力边界
 
@@ -12,9 +13,9 @@
 |---|---|
 | 输入 | 只接受纯文本。`message.content` 必须是非空字符串，传图片数组直接 400 |
 | 附件 | 顶层 `attachments` 字段被上游**完全忽略**——传了图，模型明确回「没有附件节点」。插件把图片降级成一行占位文字 |
-| 工具调用 | 不支持。客户端 `tools` 会被收下但不注入模型提示，模型只调它自己服务端的 `skill_load` / `websearch`。插件声明 `tool_call: false` |
-| 音乐生成 | 不做。平台里 3 个 `category: music` 的作歌模型不进聊天列表 |
-| 签到 | 没有独立签到接口，每日积分在登录时自动发 |
+| 工具调用 | 上游忽略客户端 tools；0.1.9 起插件补**本地工具桥**：动作 JSON → 标准 OpenAI `tool_calls` 交宿主执行（卡片开关，默认开）。纯聊天不受影响 |
+| 音乐生成 | 0.2.0 起支持：`tme-standard` / `mureka_9.5` / `mureka_8` 走 `/v1/audio/speech`，约 300 积分/首，确认提交即扣费不可撤销 |
+| 签到 | 没有独立签到接口，每日积分在登录时自动发（`checkin` 钩子代调 bootstrap，只认流水实证） |
 
 ## 模型
 
@@ -34,6 +35,34 @@
 **每次调用的输入 token 基线约 26,100。** 这部分是平台在服务端注入的自己的系统提示，不是插件加的，
 发 1 个字也是这个数。后果有两个：1,048,576 的窗口里实际能用的少 26,100 左右；宿主看到的
 `prompt_tokens` 一直偏大属于正常，不用去「优化」它。
+
+## 作歌（/v1/audio/speech）
+
+```bash
+curl -s http://127.0.0.1:3425/v1/audio/speech -H "Authorization: Bearer $KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"mureka_9.5","input":"一段轻快的钢琴纯音乐，60 秒"}' --output song.mp3
+```
+
+链路：建会话 → 报价轮（上游不给确认卡时最多追问两条）→ 确认卡 tool 回执
+（values 裁到 `fields[].key`）→ `task_id` → `generation-status` 轮询（5s，封顶 10 分钟）→
+`song_url` 直连下载（兜底 `audioContent`）。返回裸音频流，MIME 由前 12 字节判定。
+**确认提交即冻结扣费（约 300 积分/首），不可撤销；全链路 POST 零重试。**
+作歌模型 `output.text=false`，不会出现在 chat 选择器里。
+
+## 额度卡洞察按钮
+
+| 按钮 | 端点（只读，除领奖励） |
+|---|---|
+| 查消费明细 | `/api/points/consumptions` |
+| 热点选题 | `/api/hotspot-events*` + `/api/inspiration-center/prompt-templates` |
+| 作品数据 | `/api/business-analysis/data-overview` / `promotion-overview` |
+| 消息中心 | `/api/messages/realtime-unread` / `latest` |
+| 工具价目 | `/api/points/tools/price` |
+| 领邀请奖励 | `/api/referral/code/claim` + `milestone/claim`（**仅手点触发**） |
+
+窗口：今日消耗进度、积分余额、冻结积分、即将过期（31 天）、邀请进度 x/10。
+**不做** referral bind（不可逆 + 链式互绑封号风险）、不做自动 claim 轮询。
 
 ## 登录
 

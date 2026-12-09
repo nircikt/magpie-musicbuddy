@@ -14,7 +14,7 @@
 import {
   PROVIDER, PROVIDER_NAME, API_BASE, ICON, CLIENT_VERSION,
   staticModels, DEFAULT_MODEL,
-  P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_CHAT, LOGIN_URL, INVITE_URL,
+  P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_POINTS_EXPIRATIONS, P_CHAT, LOGIN_URL, INVITE_URL,
   P_SESSION_BOOTSTRAP,
 } from "./src/constants.mjs"
 import {
@@ -28,6 +28,8 @@ import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
 import { bridgeSystemSection, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
+import { handleAudioSpeech } from "./src/audio.mjs"
+import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact } from "./src/errors.mjs"
 
 const snapshotModels = () => staticModels()
@@ -46,12 +48,14 @@ const MISSING_ACCOUNT_RE = /X-Account-Id/i
 const MODEL_TTL_MS = 60_000
 
 /**
- * 上游 5xx / 429 重试一次。
+ * 上游请求出口（统一 WAF 判定 + 冷却记账）。
  *
- * 只重试「上游那边出事了」这一类：4xx 重试没有意义（同样的请求还是会被拒）。
+ * ⚠ POST 绝不重试（契约铁律）：chat/作歌确认都是**扣费动作**，上游 5xx 时
+ *   那一轮可能已经跑了一半，重发 = 双倍计费。429  likewise 交给宿主退避。
+ *   所以默认 retries=0；保留参数只为将来可能的只读 GET 复用。
  * 取消要立刻停，不能因为重试把用户已经放弃的请求又发一遍。
  */
-async function fetchWithRetry(url, init, { retries = 1, signal } = {}) {
+async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
   let last
   for (let i = 0; i <= retries; i++) {
     if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { aborted: true })
@@ -59,10 +63,12 @@ async function fetchWithRetry(url, init, { retries = 1, signal } = {}) {
     // ⚠ WAF 拦截（501 + HTML 风控页）**绝不能重试**：同一个请求必然再被挡，
     //   重试只是加倍撞风控，把账号推向更严的封禁，最终让宿主把 provider 置 off。
     //   这里靠页面特征判断，不靠状态码（风控页的状态码并不稳定）。
+    //   命中即记账冷却 —— 放在出口统一做，chat 与作歌两条路都受保护。
     let waf = false
     if (last.status === 501 || last.status === 403) {
       const peek = await last.clone().text().catch(() => "")
       waf = looksLikeWaf(peek)
+      if (waf) noteWafHit()
     }
     const retriable = !waf && (last.status === 429 || last.status >= 500)
     if (!retriable || i === retries) return last
@@ -318,7 +324,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       // WAF 风控页优先判定：它既不是登录失效也不是「功能未实现」。
       // 报 429 让宿主退避；消息说人话，绝不把那页 HTML 抛给用户。
       if (looksLikeWaf(detail)) {
-        const ms = noteWafHit()
+        // 冷却已在 fetchWithRetry 出口记账，这里只读剩余秒数做人话消息
+        const ms = wafCooldownRemaining(Date.now())
         log(`MusicBuddy 上游 WAF 拦截（HTTP ${upstream.status}），退避 ${Math.round(ms / 1000)}s`, "warn")
         return errorResponse(wafMessage(ms), CODES.rateLimited, { signIn: "kept" })
       }
@@ -629,6 +636,27 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
             // （模型列表、embeddings、responses…），一律当 chat 处理会得到
             // 一堆无法解释的错误 —— 明确回 501，比乱答强。
             const path = (() => { try { return new URL(url, API_BASE).pathname } catch { return "" } })()
+            // 作歌通道：/v1/audio/speech → AG-UI 报价/确认/轮询 → mp3 流。
+            // POST 绝不重试（确认提交即扣费，重发 = 双倍计费），retries: 0。
+            if (path && path.endsWith("/audio/speech")) {
+              let abody = init?.body
+              if (abody == null && req) abody = await req.clone().text()
+              let parsedAudio = {}
+              try { parsedAudio = typeof abody === "string" ? JSON.parse(abody) : (abody ?? {}) } catch {}
+              const cooling = wafCooldownRemaining(Date.now())
+              if (cooling > 0) return errorResponse(wafMessage(cooling), CODES.rateLimited, { signIn: "kept" })
+              let creds
+              try { creds = credsOf(await getAuth()) } catch {
+                return errorResponse("读取登录态失败", CODES.signInRequired, { signIn: "expired" })
+              }
+              return handleAudioSpeech({
+                token: creds.token,
+                accountId: creds.accountId,
+                body: parsedAudio,
+                signal,
+                fetchImpl: (u, i) => fetchWithRetry(u, i, { retries: 0, signal: i?.signal ?? signal }),
+              })
+            }
             if (path && !path.endsWith("/chat/completions")) {
               return errorResponse(
                 `MusicBuddy 插件只提供 chat/completions，不提供 ${path}`,
@@ -723,6 +751,34 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
             windows.push({ name: "冻结积分", balance: frozen, unit: "积分", display: `冻结 ${frozen}` })
           }
 
+          // 即将过期（只读 GET，失败就跳过这条窗口，不影响主卡片）。
+          // 实测形状：data.{windowDays, totalExpiringPoints}（windowDays=31）。
+          try {
+            const er = await fetch(`${API_BASE}${P_POINTS_EXPIRATIONS}`, {
+              headers: mbHeaders(creds.token, creds.accountId),
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000),
+            })
+            const ed = await parseMb(er)
+            const exp = Number(ed?.doc?.data?.totalExpiringPoints ?? 0)
+            const days = Number(ed?.doc?.data?.windowDays ?? 0)
+            if (ed.ok && Number.isFinite(exp) && exp > 0) {
+              windows.push({
+                name: "即将过期",
+                balance: exp,
+                unit: "积分",
+                display: days > 0 ? `${days} 天内过期 ${exp}` : `即将过期 ${exp}`,
+              })
+            }
+          } catch { /* 过期信息是锦上添花，读不到不报错 */ }
+
+          // 邀请进度（只读 overview；失败跳过）。活动期外上游会关活动，读不到就不显示。
+          try {
+            const prog = await referralProgress({ token: creds.token, accountId: creds.accountId, signal })
+            if (prog) {
+              windows.push({ name: "邀请进度", balance: prog.invited, unit: "人", display: prog.display })
+            }
+          } catch { /* 同上 */ }
+
           const out = {
             plan: await planOf(creds, signal),
             user: creds.displayName || creds.uid,
@@ -734,6 +790,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
             actions: [
               { id: "points", label: "查消费明细" },
               { id: "invite", label: "邀请页" },
+              { id: "hotspot", label: "热点选题" },
+              { id: "works", label: "作品数据" },
+              { id: "messages", label: "消息中心" },
+              { id: "prices", label: "工具价目" },
+              { id: "referral-claim", label: "领邀请奖励" },
             ],
           }
           usageCache.set(uKey, { at: Date.now(), ttl: USAGE_OK_MS, value: out })
@@ -748,6 +809,25 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       /** 卡片按钮。宿主只执行这次 usage() 里声明过的 id。 */
       async action(getAuth, _provider, { id, signal } = {}) {
         if (id === "invite") return { url: INVITE_URL, message: "已在浏览器打开邀请页" }
+        // 0.2.0 新增按钮：只读洞察 + 用户手点型奖励领取（不自动轮询、不自动 bind）
+        const INSIGHT_ACTIONS = {
+          hotspot: hotspotTopics,
+          works: worksOverview,
+          messages: messagesDigest,
+          prices: toolPrices,
+          "referral-claim": claimReferralRewards,
+        }
+        if (INSIGHT_ACTIONS[id]) {
+          let c
+          try { c = credsOf(await getAuth()) } catch { return { message: "读取登录态失败" } }
+          if (!c.token || !c.accountId) return { message: "未登录" }
+          try {
+            const text = await INSIGHT_ACTIONS[id]({ token: c.token, accountId: c.accountId, signal })
+            return { message: text || "（上游没返回内容）" }
+          } catch (e) {
+            return { message: `读取失败：${e?.message ?? e}` }
+          }
+        }
         if (id !== "points") return { message: `未知按钮：${String(id)}` }
 
         let creds

@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.0
+
+### Added —— 作歌通道（/v1/audio/speech）
+- 新增 `src/audio.mjs`：OpenAI speech 形状 → AG-UI 报价轮（最多两条追问）→ 确认卡
+  `render.generate_song` 的 tool 回执（values 裁到 `fields[].key`，多键整单被拒）→
+  `task_id` → `POST /api/agui/generation-status` 轮询（5s，总时长封顶 10min，可 abort）→
+  `song_url`（http→https）直连下载，失败兜底 `GET /api/asset/audioContent?songId=`。
+  音频**裸字节流转发**：只读前 12 字节判 MIME（ID3/MPEG/RIFF/OggS/fLaC），不整块读入、不假造 SSE。
+- 目录新增 3 个 audio-only 作歌模型：`tme-standard`（未音）/ `mureka_9.5` / `mureka_8`，
+  `capabilities.output.text=false` + `modalities.output=["audio"]`（config 与 provider.models
+  双形状都写）⇒ 宿主自动踢出 chat 列表、进音频路由；chat 路径上游对它们 400。
+- ⚠ 确认提交即冻结扣费（~300 积分/首，不可撤销）；作歌全链路 POST **零重试**。
+- 协议依据：baijiu666/magpie-musicbuddy 0.3.8 抓包文档 + 其 src/audio.mjs 全源码移植适配。
+
+### Added —— 官网其余能力（只读洞察 + 手点型奖励）
+- 端点来源：2026-12-09 官网 main bundle（2.4MB + 139 chunk）全量 `/api/` 字面量提取。
+  结论：无签到/任务中心/积分商城/排行榜；campaignKey 全站唯一 `musicbuddy-msl`。
+- 额度卡新增窗口：**即将过期**（`/api/points/upcoming-expirations`）、**邀请进度 x/10**
+  （`/api/referral/overview`，只读）；冻结积分窗口沿用。
+- 卡片新增按钮：热点选题（`/api/hotspot-events*` + 创作模板）、作品数据
+  （`/api/business-analysis/data-overview|promotion-overview`）、消息中心
+  （`/api/messages/realtime-unread|latest`）、工具价目（`/api/points/tools/price`）、
+  领邀请奖励（`code/claim` + `milestone/claim`，**仅用户手点触发**）。
+- **不做** referral bind（不可逆 + 链式互绑封号风险）、不做自动 claim 轮询、不碰支付/签约/实名。
+
+### Changed —— 结构与风控加固
+- `parseAguiSSE` 大帧优化：未成帧文本只 append 进数组、见 `\n\n` 才 join 一次
+  （旧实现每 chunk 全串 split，2MB 单帧 O(n²)）；跨块 CRLF 用 carriedCR 接续。
+  单测：2MB 单帧按 1KB 切片 < 1.5s（含流式开销）。
+- **chat POST 不再重试 5xx/429**（契约铁律：重发扣费请求 = 双倍计费）；
+  WAF 命中记账集中到 `fetchWithRetry` 出口，chat 与作歌两条路同受冷却保护。
+- 作歌取消映射 499（用户停止 ≠ 上游故障），避免 agent 重试已放弃的扣费请求。
+
+### Tests
+- 单测 90/90（新增：MIME 判定、findTaskId 深度、values 裁剪、终态/占位曲、作歌端到端桩、
+  入参校验、洞察形状防御与降级、SSE 大帧性能、POST 零重试）。`scripts/check.mjs` 全过。
+
 ## 0.1.9
 
 ### Added —— 本地工具桥（agent 模式）
@@ -38,7 +75,7 @@
   - 根因：上游是**自带 agent 状态**的音乐助手，靠 `threadId` 维持自己的记忆，
     **每轮只取 `messages` 的最后一条**当作「当前用户消息」。而 `openaiToAgui` 把客户端
     全量历史原样转发，并把 `role:"tool"` 转成 `role:"user"`。agent 循环里请求末尾几乎总是
-    工具/环境返回，于是那���被当成用户输入 ⇒ 模型判定「用户没说话」；历史里别的任务也被
+    工具/环境返回，于是那些被当成用户输入 ⇒ 模型判定「用户没说话」；历史里别的任务也被
     带进来 ⇒ 模型接着演那个任务。发全量历史对上游零收益（它只读最后一条），只有污染。
   - 修复：只发**最后一条 `role==="user"` 的原生用户输入**；完全没有 user 消息时退化为
     最后一条非 system 消息并标注 `【工具…返回】` 来源。

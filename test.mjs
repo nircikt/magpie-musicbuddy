@@ -19,7 +19,7 @@ import { readFileSync } from "node:fs"
 test("端点常量: API_BASE 拼接的 P_* 不带完整前缀", () => {
   const apiBasePaths = ["P_MODELS","P_SESSION_CREATE","P_CHAT","P_RUN_STREAM","P_TOOL_CALL",
     "P_SESSIONS","P_POINTS_CURRENT","P_POINTS_RULES","P_POINTS_CONSUMPTIONS",
-    "P_USER_INFO","P_REFERRAL_OVERVIEW"]
+    "P_USER_INFO","P_REFERRAL_OVERVIEW","P_GENERATION_STATUS","P_AUDIO_CONTENT","P_POINTS_EXPIRATIONS"]
   for (const name of apiBasePaths) {
     assert.ok(!C[name].startsWith("/openapi/musicbuddy"), `${name}=${C[name]} 会与 API_BASE 重复拼接`)
   }
@@ -29,7 +29,7 @@ test("端点常量: API_BASE 拼接的 P_* 不带完整前缀", () => {
 // ─── 所有 P_* 使用点必须已 import（曾漏 import P_CHAT → 所有 chat 报 503） ──
 test("模块: 用到的 P_* 都已导入", () => {
   const dir = new URL(".", import.meta.url)
-  for (const f of ["index.mjs", "src/agui.mjs", "src/credential.mjs"]) {
+  for (const f of ["index.mjs", "src/agui.mjs", "src/credential.mjs", "src/audio.mjs"]) {
     const src = readFileSync(new URL(f, dir), "utf8")
     const used = [...new Set([...src.matchAll(/\b(P_[A-Z_]+)\b/g)].map((m) => m[1]))]
     const imported = new Set()
@@ -179,7 +179,7 @@ test("openaiToAgui: 无 user 消息时退化取最后一条并标注工具来源
 })
 
 // 真实故障（2026-12-09）：DSH 带 MCP 时工具 100+，上游硬上限 64，第 65 个整轮 400
-//   「tools 数量不能超过 64」。0.1.6 先截断到 64；0.1.8 重构为**彻底不发** ���—
+//   「tools 数量不能超过 64」。0.1.6 先截断到 64；0.1.8 重构为**彻底不发** ——
 //   上游完全忽略客户端工具，转发只有代价（400 风险 + 放大 body 与 WAF 检测面）。
 test("openaiToAgui: 彻底不发客户端 tools（上游忽略，转发只有代价）", () => {
   const many = Array.from({ length: 120 }, (_, i) => ({
@@ -745,7 +745,7 @@ test("契约: completion_tokens 不再恒 0", async () => {
   assert.ok(Number(m[1]) > 0, `completion_tokens 应为正数，实际 ${m?.[1]}`)
 })
 
-test("契约: 音乐类模型（category=music）不进 chat 列表", async () => {
+test("契约: 音乐类模型（category=music）是 audio-only，不进 chat 列表", async () => {
   const mockFetch = async () => new Response(JSON.stringify({
     ok: true,
     models: [
@@ -755,10 +755,18 @@ test("契约: 音乐类模型（category=music）不进 chat 列表", async () =
     ],
   }), { status: 200 })
   const models = await loadModels("tok", "acc", mockFetch)
-  assert.ok(!models["tme-standard"], "作歌模型不能出现在 chat 目录里")
+  const song = models["tme-standard"]
+  assert.ok(song, "作歌模型要在目录里（audio-only），否则 /v1/audio/speech 裸名解析不到")
+  assert.equal(song.capabilities.output.text, false, "output.text 必须 false，宿主才会踢出 chat 列表")
+  assert.equal(song.capabilities.output.audio, true)
+  assert.deepEqual(song.modalities.output, ["audio"])
   assert.ok(models["ds-v4.1-flash-official"])
   assert.ok(models["versea"])
   assert.equal(models["ds-v4.1-flash-official"].rate, 0.1)
+  // 静态兜底也带作歌模型
+  const st = C.staticModels()
+  assert.equal(st["mureka_9.5"].capabilities.output.audio, true)
+  assert.equal(st["mureka_9.5"].capabilities.output.text, false)
 })
 
 test("契约: 会话缓存有上限，不会无限攒", async () => {
@@ -1099,7 +1107,7 @@ test("契约: options 的 key 与 default 合规", async () => {
 })
 
 // ─── 重试策略 ──────────────────────────────────────────────────────────────
-test("契约: 5xx 重试一次即成功；4xx 不重试", async () => {
+test("契约: chat POST 5xx 不重试（重发=双倍计费）；4xx 不重试", async () => {
   const p = await MusicBuddyPlugin({})
   const origFetch = globalThis.fetch
   let chats = 0
@@ -1110,15 +1118,13 @@ test("契约: 5xx 重试一次即成功；4xx 不重试", async () => {
         { status: 200, headers: { "content-type": "application/json" } })
     }
     chats++
-    if (chats === 1) return new Response("boom", { status: 500 })
-    return new Response('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"ok"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
-      { status: 200, headers: { "content-type": "text/event-stream" } })
+    return new Response("boom", { status: 500 })
   }
   try {
     const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "1" } }))
     const r = await ld.fetch("http://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m", messages: [] }) })
-    assert.equal(r.status, 200, "5xx 后应重试成功")
-    assert.equal(chats, 2, `应打 2 次上游，实际 ${chats}`)
+    assert.ok(r.status >= 500, "5xx 应原样上报，交给宿主退避")
+    assert.equal(chats, 1, `chat POST 绝不重试，实际打了 ${chats} 次`)
   } finally {
     globalThis.fetch = origFetch
   }
@@ -1301,4 +1307,195 @@ test("SSE: 真实 data 帧续期，不误杀长回答", async () => {
   await run.catch(() => {})
   // 总时长超过 idleMs，但一直在来数据 ⇒ 不该超时
   assert.ok(got.length >= 3, `应持续收到帧，实际 ${got.length}`)
+})
+
+// ─── 0.2.0 作歌通道 ─────────────────────────────────────────────────────────
+import * as AU from "./src/audio.mjs"
+
+test("audio: MIME 前缀判定", () => {
+  assert.equal(AU.audioMime(new Uint8Array([0x49, 0x44, 0x33, 0x04])), "audio/mpeg")
+  assert.equal(AU.audioMime(new Uint8Array([0xff, 0xfb, 0x90, 0x00])), "audio/mpeg")
+  assert.equal(AU.audioMime(new Uint8Array([0x52, 0x49, 0x46, 0x46])), "audio/wav")
+  assert.equal(AU.audioMime(new Uint8Array([0x4f, 0x67, 0x67, 0x53])), "audio/ogg")
+  assert.equal(AU.audioMime(new Uint8Array([0x66, 0x4c, 0x61, 0x43])), "audio/flac")
+  assert.equal(AU.audioMime(new Uint8Array([0, 0, 0, 0])), "")
+})
+
+test("audio: findTaskId 深度≤4 递归", () => {
+  assert.equal(AU.findTaskId({ a: { b: { c: { task_id: "t1" } } } }), "t1")
+  assert.equal(AU.findTaskId({ a: { b: { c: { d: { e: { taskId: "deep" } } } } } }), "")
+  assert.equal(AU.findTaskId(null), "")
+})
+
+test("audio: 确认卡 values 裁到 fields[].key（多键整单被拒）", () => {
+  const pending = {
+    action: "generate_song",
+    fields: [{ key: "style" }, { key: "duration" }],
+    values: { style: "轻快", duration: 60, model_provider: "TME_STANDARD", extra: "x" },
+  }
+  assert.deepEqual(AU.submittableValues(pending), { style: "轻快", duration: 60 })
+  const conf = AU.confirmationFromRender({ render_id: "r1", props: { pending_confirmation: pending } }, "")
+  assert.deepEqual(conf, { renderId: "r1", values: { style: "轻快", duration: 60 } })
+  // 非 generate_song 的确认卡不认
+  assert.equal(AU.confirmationFromRender({ render_id: "r2", props: { pending_confirmation: { ...pending, action: "other" } } }, ""), null)
+})
+
+test("audio: generationOutcome 终态/占位曲/失败态", () => {
+  const song = { song_id: "s1", song_status: "COMPLETED", song_url: "https://x/a.mp3", is_deleted: false }
+  assert.deepEqual(AU.generationOutcome({ task_status: "SUCCESS", songs: [song] }).kind, "ready")
+  assert.equal(AU.generationOutcome({ task_status: "GENERATING", songs: [song] }).kind, "pending")
+  assert.equal(AU.generationOutcome({ task_status: "FAILED", songs: [] }).kind, "failed")
+  assert.equal(AU.generationOutcome({ task_status: "SUCCESS", songs: [{ ...song, song_status: "AUDITING_FAIL" }] }).kind, "failed")
+  // 占位曲剔除后无可下载曲 ⇒ pending
+  const ph = { song_id: "s_PLACEHOLDER_1", song_status: "GENERATING", is_deleted: true }
+  assert.equal(AU.generationOutcome({ task_status: "SUCCESS", songs: [ph] }).kind, "pending")
+})
+
+test("audio: /v1/audio/speech 端到端（报价→确认→轮询→mp3 流）", async () => {
+  const evs = (...events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
+  const quoteSse = evs(
+    { type: "RUN_STARTED" },
+    { type: "TOOL_CALL_START", toolCallName: "generate_song", toolCallId: "tc1" },
+    { type: "CUSTOM", name: "render.generate_song", value: {
+      render_id: "r1",
+      props: { pending_confirmation: {
+        action: "generate_song",
+        fields: [{ key: "style" }],
+        values: { style: "轻快", model_provider: "TME_STANDARD" },
+      } },
+    } },
+    { type: "RUN_FINISHED" },
+  )
+  const confirmSse = evs(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "task-9" } },
+    { type: "RUN_FINISHED" },
+  )
+  const mp3 = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03])
+  const calls = []
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url)
+    calls.push(u)
+    if (u.endsWith("/api/agui/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "th-audio" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (u.endsWith("/api/agui/chat")) {
+      const body = JSON.parse(init.body)
+      const msg = body.messages[0]
+      // 确认回执是 role:"tool" + toolCallId
+      const sse = msg.role === "tool" ? confirmSse : quoteSse
+      if (msg.role === "tool") {
+        const payload = JSON.parse(msg.content)
+        assert.equal(payload.confirmed, true)
+        assert.deepEqual(payload.values, { style: "轻快" }, "values 必须裁剪")
+        assert.equal(msg.toolCallId, "r1")
+      }
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.endsWith("/api/agui/generation-status")) {
+      const body = JSON.parse(init.body)
+      assert.equal(body.task_id, "task-9")
+      assert.equal(body.threadId, "th-audio")
+      return new Response(JSON.stringify({ ok: true, generation_task: {
+        task_status: "SUCCESS",
+        songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/a.mp3", is_deleted: false }],
+      } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (u.startsWith("https://cdn.example/")) {
+      return new Response(mp3, { status: 200, headers: { "content-type": "application/octet-stream" } })
+    }
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await AU.handleAudioSpeech({
+    token: "tok", accountId: "1", body: { model: "mureka_9.5", input: "一段轻快的钢琴纯音乐" },
+    fetchImpl: mockFetch, pollIntervalMs: 1,
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("content-type"), "audio/mpeg")
+  const bytes = new Uint8Array(await res.arrayBuffer())
+  assert.deepEqual([...bytes], [...mp3], "音频字节必须原样流转发")
+  assert.ok(calls.some((c) => c.endsWith("/api/agui/generation-status")))
+})
+
+test("audio: 入参校验（非作歌模型/空 input/未登录）", async () => {
+  const r1 = await AU.handleAudioSpeech({ token: "t", body: { model: "glm-5.3", input: "x" }, fetchImpl: async () => { throw new Error("不该发请求") } })
+  assert.equal(r1.status, 400)
+  const r2 = await AU.handleAudioSpeech({ token: "t", body: { model: "tme-standard", input: "  " }, fetchImpl: async () => { throw new Error("不该发请求") } })
+  assert.equal(r2.status, 400)
+  const r3 = await AU.handleAudioSpeech({ token: "", body: { model: "tme-standard", input: "x" } })
+  assert.equal(r3.status, 401)
+})
+
+// ─── 0.2.0 官网洞察（只读）+ 手点型奖励 ─────────────────────────────────────
+import * as INS from "./src/insights.mjs"
+
+test("insights: 邀请进度/热点/消息/价目/领奖励（mock 上游，形状防御）", async () => {
+  const realFetch = globalThis.fetch
+  const json = (data) => new Response(JSON.stringify({ code: "0", data }), { status: 200, headers: { "content-type": "application/json" } })
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/api/referral/overview")) return json({ invitedCount: 3, campaign: { inviteLimit: 10 }, inviteCode: "ABC123", canClaimMilestone: true })
+    if (u.includes("/api/hotspot-events/available-count")) return json({ availableCount: 5 })
+    if (u.includes("/api/hotspot-events")) return json({ events: [{ title: "冬日治愈系", hot_word: "治愈" }] })
+    if (u.includes("/api/inspiration-center/prompt-templates")) return json({ templates: [{ templateText: "写一首关于雪的歌" }] })
+    if (u.includes("/api/messages/realtime-unread")) return json({ rewards: 2, system: 0 })
+    if (u.includes("/api/messages/latest")) return json({ messages: [{ title: "里程碑奖励已到账 +500" }] })
+    if (u.includes("/api/points/tools/price")) return json([{ toolName: "generate_song", pointCost: 300 }])
+    if (u.includes("/api/business-analysis/")) return json({ playCount: 1234 })
+    if (u.includes("/api/referral/code/claim")) return json({ inviteCode: "ABC123" })
+    if (u.includes("/api/referral/milestone/claim")) return json({ rewardStage: "MILESTONE", pointsAmount: 500, promotionAmount: 0 })
+    throw new Error(`意外请求 ${u}`)
+  }
+  try {
+    const ctx = { token: "t", accountId: "1" }
+    const prog = await INS.referralProgress(ctx)
+    assert.equal(prog.display, "邀请 3 / 10")
+    const hot = await INS.hotspotTopics(ctx)
+    assert.match(hot, /冬日治愈系/)
+    assert.match(hot, /本月可用热点 5 个/)
+    const msg = await INS.messagesDigest(ctx)
+    assert.match(msg, /rewards 2/)
+    assert.match(msg, /里程碑奖励已到账/)
+    const price = await INS.toolPrices(ctx)
+    assert.match(price, /generate_song：300 积分/)
+    const works = await INS.worksOverview(ctx)
+    assert.match(works, /1234/)
+    const claim = await INS.claimReferralRewards(ctx)
+    assert.match(claim, /ABC123/)
+    assert.match(claim, /\+500 积分/)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("insights: 上游失败时降级为可读错误，不抛异常", async () => {
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ code: "090001", message: "未登录" }), { status: 200, headers: { "content-type": "application/json" } })
+  try {
+    const ctx = { token: "t", accountId: "1" }
+    assert.equal(await INS.referralProgress(ctx), null)
+    assert.match(await INS.toolPrices(ctx), /价目读取失败/)
+    assert.match(await INS.messagesDigest(ctx), /未读读取失败/)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
+
+test("SSE: 2MB 单帧按 1KB 切片不再 O(n²)（大帧优化）", async () => {
+  const big = "x".repeat(2 * 1024 * 1024)
+  const frame = `data: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(big)}}\n\n`
+  const enc = new TextEncoder()
+  const bytes = enc.encode(frame)
+  const stream = new ReadableStream({
+    start(c) {
+      for (let i = 0; i < bytes.length; i += 1024) c.enqueue(bytes.slice(i, i + 1024))
+      c.close()
+    },
+  })
+  const t0 = Date.now()
+  let got = ""
+  for await (const e of parseAguiSSE(stream, { idleMs: 0 })) got += e.delta ?? ""
+  const ms = Date.now() - t0
+  assert.equal(got.length, big.length)
+  assert.ok(ms < 1500, `2MB 单帧解析应远小于旧实现的平方级耗时，实际 ${ms}ms`)
 })
