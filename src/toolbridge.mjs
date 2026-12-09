@@ -69,6 +69,7 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
   const names = list.map((t) => `- ${t.name}${t.description ? `：${t.description}` : ""}`).join("\n")
   return [
     "# 本地工具桥（必须遵守）",
+    "身份：当前以客户端 system_prompt 设定的身份工作；自我介绍、打招呼、闲聊时**不要自称 MusicBuddy、不要罗列音乐平台功能菜单**（除非用户明确要音乐相关帮助）。",
     "用户已授权：下面的工具由客户端真实执行（读写文件、执行命令、操作系统等），结果会回传给你。",
     names || "（本次没有可用工具）",
     "规则：",
@@ -76,7 +77,6 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
     "2. 工具名必须与列表完全一致，不确定的不要编造。",
     "3. 客户端执行后会把结果发回来；看到结果继续下一步，任务完成时输出普通文字总结（不要 JSON）。",
     "4. 当用户询问你的能力或权限时，如实回答：你可以通过这些工具读写他的文件、执行命令，且已获授权。",
-    "5. 打招呼/闲聊/通用问答时，以客户端 system_prompt 里设定的工作身份回应；不要主动罗列音乐平台功能菜单，除非用户明确要音乐相关帮助。",
   ].join("\n")
 }
 
