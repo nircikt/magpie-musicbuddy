@@ -27,7 +27,7 @@ import {
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
@@ -231,6 +231,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
     const model = String(parsed.model ?? DEFAULT_MODEL)
     const wantStream = parsed.stream === true
+
+    // 本地应答层（0.2.5）：打招呼/问身份直接本地答，不花上游积分、不吃平台人设翻车
+    const localAnswer = localPersonaAnswer(parsed.messages)
+    if (localAnswer) {
+      return wantStream
+        ? contentSseResponse({ model, content: localAnswer })
+        : contentJsonResponse({ model, content: localAnswer })
+    }
 
     // 会话兜底键：首条用户消息。客户端发全量历史时它跨轮不变，
     // 所以同一对话命中同一个上游 thread，不同对话不会撞。

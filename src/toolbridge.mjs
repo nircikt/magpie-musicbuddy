@@ -25,6 +25,41 @@ const DEFAULT_DESC_CAP = 80
 // 正向「你是 Y」让新身份占据模型第一人称。来源：角色提示工程/SillyTavern PHI 槽位理论）。
 export const IDENTITY_LINE = "DSH，运行在用户本机的编码执行代理，直接、简洁，经授权可访问并操作本机所有盘符、所有目录（不限工作区），帮用户处理文件、代码、命令与系统任务。"
 
+/**
+ * 本地应答层（0.2.5，借鉴外部变体「修复.txt」方案的可抄部分）：
+ * 打招呼 / 问身份是纯闲聊，发上游只会跟 26K 平台人设采样拉锯（K15 实测随机翻转）。
+ * 正则命中直接本地应答，不请求上游——确定性 100%，还省一次 ~26K 输入积分。
+ * 注意**只拦闲聊**：工具请求、音乐请求、一切带实际内容的消息都照常走上游。
+ */
+export const LOCAL_GREETING = "你好，我是 DSH，可以帮你处理文件、代码和系统任务，有什么需要直接说。"
+export const LOCAL_IDENTITY = "我是 DSH，可以帮你处理文件、代码和系统任务。"
+
+const GREETING_RE = /^(你好|您好|嗨|哈喽|hello|hi|hey|在吗|在不在|早上好|上午好|中午好|下午好|晚上好|晚安)[\s。.!！？?~～]*$/iu
+const IDENTITY_RE = /^(你(到底|究竟)?是谁|你叫什么(名字)?|你是什么|介绍(一下|下)?(你)?自己|你能做什么|你会做什么|你会什么|你有什么(功能|能力)|你能干什么|你是(到底)?干嘛的)(吗|呢|啊|呀|哦|嘛)?[\s。.!！？?~～]*$/iu
+
+/** DSH 在真实用户消息后注入的 harness reminder（与 agui.mjs isReminder 同源） */
+const isLocalReminder = (m) => {
+  const s = String(m?.content ?? "").trim()
+  return s.startsWith("<system-reminder")
+    || s.startsWith("Time sampled while preparing turn")
+    || s.startsWith("Elapsed since the preceding")
+    || s.startsWith("Browser time zone for this request")
+}
+
+/** 命中返回本地应答文本，否则返回空串。messages 为 OpenAI 形态。 */
+export function localPersonaAnswer(messages) {
+  if (!Array.isArray(messages)) return ""
+  const users = messages.filter((m) => m?.role === "user" && !isLocalReminder(m))
+  if (!users.length) return ""
+  const last = String(users[users.length - 1]?.content ?? "").trim()
+  if (!last) return ""
+  // 身份问句：无论对话多长都本地答，避免模型与上游人设互殴
+  if (IDENTITY_RE.test(last)) return LOCAL_IDENTITY
+  // 打招呼：只在会话首条、且消息很短时拦（后续轮次的「你好」可能是寒暄开场，交给上游带上下文处理）
+  if (users.length === 1 && last.length <= 24 && GREETING_RE.test(last)) return LOCAL_GREETING
+  return ""
+}
+
 /** OpenAI tools 数组 → [{name, description}]（保序、去重、截断） */
 export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
   const out = []

@@ -1188,7 +1188,7 @@ test("契约: 重登后清掉该账号的旧 thread 与缓存", async () => {
     const ld = await p.auth.loader(async () => auth)
     await ld.fetch("http://x/v1/chat/completions", {
       method: "POST", headers: { "x-musicbuddy-session-id": "sess-1" },
-      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "hi" }] }),
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "帮我读一下 D:\\a.txt" }] }),
     })
     assert.ok(threadCache.size > 0, "应有 thread")
 
@@ -1678,8 +1678,38 @@ test("选条: 原问题之后没有工具结果时行为不变", () => {
   assert.ok(out.messages[0].content.includes("再问一句"))
 })
 
-test("上限: capForUpstream 截断并标注，不超原样", () => {
-  assert.equal(C.capForUpstream("短", 8000), "短")
+// ─── 本地应答层（0.2.5）：打招呼/问身份不请求上游 ───
+test("本地应答: 打招呼命中", () => {
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "你好" }]), TB.LOCAL_GREETING)
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "在吗？" }]), TB.LOCAL_GREETING)
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "Hello!" }]), TB.LOCAL_GREETING)
+})
+
+test("本地应答: 问身份命中（任意轮次）", () => {
+  assert.equal(TB.localPersonaAnswer([
+    { role: "user", content: "hi" },
+    { role: "assistant", content: "hi" },
+    { role: "user", content: "你是谁" },
+  ]), TB.LOCAL_IDENTITY)
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "你能做什么？" }]), TB.LOCAL_IDENTITY)
+})
+
+test("本地应答: reminder 之后的真实问句才参与判定", () => {
+  const r = TB.localPersonaAnswer([
+    { role: "user", content: "Time sampled while preparing turn 1, step 1: 2026-12-09" },
+    { role: "user", content: "帮我读一下 D:\\a.txt" },
+  ])
+  assert.equal(r, "")
+})
+
+test("本地应答: 带实际内容的消息不拦", () => {
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "你好，帮我写一首关于夏天的歌" }]), "")
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "读一下 C:\\tmp\\a.txt" }]), "")
+  assert.equal(TB.localPersonaAnswer([]), "")
+  assert.equal(TB.localPersonaAnswer(undefined), "")
+})
+
+test("上限: capForUpstream 截断并标注，不超原样", () => {  assert.equal(C.capForUpstream("短", 8000), "短")
   const big = "x".repeat(20000)
   const out = C.capForUpstream(big, 8000)
   assert.ok(out.length <= 8000)
