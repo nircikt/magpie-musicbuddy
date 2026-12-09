@@ -27,7 +27,7 @@ import {
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
@@ -421,8 +421,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 桥接模式下仍要检查动作意图（罕见：上游直回 JSON 而非 SSE）
         if (bridgeOn) {
           const c = doc?.choices?.[0]?.message?.content
-          const act = typeof c === "string" ? parseAction(c, normalizeClientTools(clientTools).map((t) => t.name)) : null
-          if (act) {
+          const act = typeof c === "string" ? parseActions(c, normalizeClientTools(clientTools).map((t) => t.name)) : []
+          if (act.length) {
             return wantStream ? toolCallSseResponse({ model, action: act, usage: doc?.usage }) : toolCallJsonResponse({ model, action: act, usage: doc?.usage })
           }
         }
@@ -443,10 +443,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, { status: doc?.error?.status ?? 502 })
       }
       const content = String(doc?.choices?.[0]?.message?.content ?? "")
-      const action = parseAction(content, normalizeClientTools(clientTools).map((t) => t.name))
-      if (action) {
-        log(`本地工具桥：模型请求执行 ${action.tool}`, "info")
-        return wantStream ? toolCallSseResponse({ model, action, usage: doc?.usage }) : toolCallJsonResponse({ model, action, usage: doc?.usage })
+      const actions = parseActions(content, normalizeClientTools(clientTools).map((t) => t.name))
+      if (actions.length) {
+        log(`本地工具桥：模型请求执行 ${actions.map((a) => a.tool).join(", ")}`, "info")
+        return wantStream ? toolCallSseResponse({ model, action: actions, usage: doc?.usage }) : toolCallJsonResponse({ model, action: actions, usage: doc?.usage })
       }
       return wantStream ? contentSseResponse({ model, content, usage: doc?.usage }) : contentJsonResponse({ model, content, usage: doc?.usage })
     }

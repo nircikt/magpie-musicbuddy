@@ -1709,6 +1709,51 @@ test("本地应答: 带实际内容的消息不拦", () => {
   assert.equal(TB.localPersonaAnswer(undefined), "")
 })
 
+test("本地应答: 品牌身份问句变体命中", () => {
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "你是deepseek吗" }]), TB.LOCAL_IDENTITY)
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "你到底是 MusicBuddy 还是 DSH？" }]), TB.LOCAL_IDENTITY)
+  assert.equal(TB.localPersonaAnswer([{ role: "user", content: "你是豆包吗？" }]), TB.LOCAL_IDENTITY)
+})
+
+// ─── 并行动作（0.2.6 自检修复：模型一次输出多个 JSON 时全部执行，不再静默丢弃）───
+test("动作解析: 多个 JSON 动作全部提取（并行工具调用）", () => {
+  const text = '先读文件再执行命令：\n{"tool":"read","args":{"path":"a.txt"}}\n{"tool":"pwsh","args":{"command":"dir"}}'
+  const acts = TB.parseActions(text, ["read", "pwsh"])
+  assert.equal(acts.length, 2)
+  assert.equal(acts[0].tool, "read")
+  assert.equal(acts[1].tool, "pwsh")
+  // 兼容旧接口：第一个
+  assert.equal(TB.parseAction(text, ["read", "pwsh"]).tool, "read")
+})
+
+test("动作解析: 重复动作去重、未知工具名不提取", () => {
+  const text = '{"tool":"read","args":{"path":"a"}}\n{"tool":"read","args":{"path":"a"}}\n{"tool":"nope","args":{}}'
+  const acts = TB.parseActions(text, ["read"])
+  assert.equal(acts.length, 1)
+})
+
+test("动作解析: 多个围栏块全部提取", () => {
+  const text = '```json\n{"tool":"read","args":{}}\n```\n说明\n```json\n{"tool":"pwsh","args":{}}\n```'
+  const acts = TB.parseActions(text, ["read", "pwsh"])
+  assert.equal(acts.length, 2)
+})
+
+test("tool_calls 响应: 数组动作生成多个 tool_calls（JSON + SSE）", async () => {
+  const actions = [{ tool: "read", args: { path: "a" } }, { tool: "pwsh", args: { command: "dir" } }]
+  const jr = TB.toolCallJsonResponse({ model: "m", action: actions })
+  const jd = await jr.json()
+  assert.equal(jd.choices[0].message.tool_calls.length, 2)
+  assert.equal(jd.choices[0].finish_reason, "tool_calls")
+  assert.equal(jd.choices[0].message.tool_calls[1].function.name, "pwsh")
+  const sr = TB.toolCallSseResponse({ model: "m", action: actions })
+  const st = await sr.text()
+  const frames = st.split("\n\n").filter((f) => f.startsWith("data: ") && !f.includes("[DONE]")).map((f) => JSON.parse(f.slice(6)))
+  const names = frames.flatMap((f) => f.choices?.[0]?.delta?.tool_calls ?? []).filter((c) => c.function?.name).map((c) => c.function.name)
+  assert.deepEqual(names, ["read", "pwsh"])
+  assert.ok(st.includes('"finish_reason":"tool_calls"'))
+  assert.ok(st.endsWith("data: [DONE]\n\n"))
+})
+
 test("上限: capForUpstream 截断并标注，不超原样", () => {  assert.equal(C.capForUpstream("短", 8000), "短")
   const big = "x".repeat(20000)
   const out = C.capForUpstream(big, 8000)

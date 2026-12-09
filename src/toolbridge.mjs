@@ -36,6 +36,7 @@ export const LOCAL_IDENTITY = "我是 DSH，可以帮你处理文件、代码和
 
 const GREETING_RE = /^(你好|您好|嗨|哈喽|hello|hi|hey|在吗|在不在|早上好|上午好|中午好|下午好|晚上好|晚安)[\s。.!！？?~～]*$/iu
 const IDENTITY_RE = /^(你(到底|究竟)?是谁|你叫什么(名字)?|你是什么|介绍(一下|下)?(你)?自己|你能做什么|你会做什么|你会什么|你有什么(功能|能力)|你能干什么|你是(到底)?干嘛的)(吗|呢|啊|呀|哦|嘛)?[\s。.!！？?~～]*$/iu
+const IDENTITY_BRAND_RE = /^(你|您)(到底|究竟)?(是|是不是|还是)\s*(deepseek|musicbuddy|豆包|通义|千问|claude|chatgpt|gpt|文心|kimi|gemini)(\s*还是\s*[^？?。\n]{0,12})?(吗|呢|啊|呀)?[\s。.!！？?~～]*$/iu
 
 /** DSH 在真实用户消息后注入的 harness reminder（与 agui.mjs isReminder 同源） */
 const isLocalReminder = (m) => {
@@ -54,7 +55,7 @@ export function localPersonaAnswer(messages) {
   const last = String(users[users.length - 1]?.content ?? "").trim()
   if (!last) return ""
   // 身份问句：无论对话多长都本地答，避免模型与上游人设互殴
-  if (IDENTITY_RE.test(last)) return LOCAL_IDENTITY
+  if (IDENTITY_RE.test(last) || IDENTITY_BRAND_RE.test(last)) return LOCAL_IDENTITY
   // 打招呼：只在会话首条、且消息很短时拦（后续轮次的「你好」可能是寒暄开场，交给上游带上下文处理）
   if (users.length === 1 && last.length <= 24 && GREETING_RE.test(last)) return LOCAL_GREETING
   return ""
@@ -131,10 +132,12 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
 /**
  * 从上游文本里提取动作。只认**客户端真实存在**的工具名；
  * 兼容 ```json 围栏、前后夹带说明文字两种常见形态。
+ * parseActions 提取**全部**动作（模型一次输出多个 JSON 时并行调用）；
+ * parseAction 兼容旧调用，返回第一个。
  */
-export function parseAction(text, knownNames) {
+export function parseActions(text, knownNames) {
   const s = String(text ?? "")
-  if (!s.trim()) return null
+  if (!s.trim()) return []
   const known = new Set(Array.isArray(knownNames) ? knownNames.map(String) : [])
   const tryParse = (raw) => {
     try {
@@ -148,20 +151,27 @@ export function parseAction(text, knownNames) {
       return { tool: name, args }
     } catch { return null }
   }
-  // 1) 整段就是 JSON
-  const direct = tryParse(s.trim())
-  if (direct) return direct
-  // 2) 围栏块
-  for (const m of s.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) {
-    const a = tryParse(m[1].trim())
-    if (a) return a
+  const out = []
+  const seen = new Set()
+  const add = (a) => {
+    if (!a) return
+    const key = JSON.stringify([a.tool, a.args])
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(a)
   }
-  // 3) 文本里嵌的第一个 JSON 对象（粗粒度花括号配对）
-  const start = s.indexOf("{")
-  if (start >= 0) {
-    let depth = 0, inStr = false, esc = false
-    for (let i = start; i < s.length; i++) {
-      const c = s[i]
+  // 1) 整段就是 JSON
+  add(tryParse(s.trim()))
+  // 2) 围栏块（可能多个）
+  for (const m of s.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) add(tryParse(m[1].trim()))
+  // 3) 文本里嵌的所有顶层 JSON 对象（花括号配对，跳过字符串内的括号）
+  let i = 0
+  while (i < s.length) {
+    const start = s.indexOf("{", i)
+    if (start < 0) break
+    let depth = 0, inStr = false, esc = false, end = -1
+    for (let j = start; j < s.length; j++) {
+      const c = s[j]
       if (inStr) {
         if (esc) esc = false
         else if (c === "\\") esc = true
@@ -172,34 +182,35 @@ export function parseAction(text, knownNames) {
       else if (c === "{") depth++
       else if (c === "}") {
         depth--
-        if (depth === 0) {
-          const a = tryParse(s.slice(start, i + 1))
-          if (a) return a
-          break
-        }
+        if (depth === 0) { end = j; break }
       }
     }
+    if (end < 0) break
+    add(tryParse(s.slice(start, end + 1)))
+    i = end + 1
   }
-  return null
+  return out
+}
+
+/** 兼容旧调用：返回第一个动作 */
+export function parseAction(text, knownNames) {
+  return parseActions(text, knownNames)[0] ?? null
 }
 
 const nowSec = () => Math.floor(Date.now() / 1000)
 
-/** 动作 → 标准 OpenAI tool_calls 非流式响应（宿主自己执行工具） */
+/** 动作（单个或数组）→ 标准 OpenAI tool_calls 非流式响应（宿主自己执行工具） */
 export function toolCallJsonResponse({ model, action, usage, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
-  const callId = `call_${Math.random().toString(36).slice(2, 10)}`
+  const actions = Array.isArray(action) ? action : [action]
+  const tool_calls = actions.map((a) => ({
+    id: `call_${Math.random().toString(36).slice(2, 10)}`, type: "function",
+    function: { name: a.tool, arguments: JSON.stringify(a.args ?? {}) },
+  }))
   const body = {
     id, object: "chat.completion", created: nowSec(), model,
     choices: [{
       index: 0,
-      message: {
-        role: "assistant",
-        content: null,
-        tool_calls: [{
-          id: callId, type: "function",
-          function: { name: action.tool, arguments: JSON.stringify(action.args ?? {}) },
-        }],
-      },
+      message: { role: "assistant", content: null, tool_calls },
       finish_reason: "tool_calls",
     }],
     usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
@@ -207,15 +218,21 @@ export function toolCallJsonResponse({ model, action, usage, id = `chatcmpl-${Ma
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
 }
 
-/** 动作 → 标准 OpenAI tool_calls 流式响应 */
+/** 动作（单个或数组）→ 标准 OpenAI tool_calls 流式响应 */
 export function toolCallSseResponse({ model, action, usage, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
-  const callId = `call_${Math.random().toString(36).slice(2, 10)}`
-  const args = JSON.stringify(action.args ?? {})
-  const frames = [
-    { delta: { role: "assistant", tool_calls: [{ index: 0, id: callId, type: "function", function: { name: action.tool, arguments: "" } }] }, finish_reason: null },
-    { delta: { tool_calls: [{ index: 0, function: { arguments: args } }] }, finish_reason: null },
-    { delta: {}, finish_reason: "tool_calls" },
-  ]
+  const actions = Array.isArray(action) ? action : [action]
+  const calls = actions.map((a, idx) => ({
+    id: `call_${Math.random().toString(36).slice(2, 10)}`,
+    name: a.tool,
+    args: JSON.stringify(a.args ?? {}),
+    idx,
+  }))
+  const frames = []
+  for (const c of calls) {
+    frames.push({ delta: { role: "assistant", tool_calls: [{ index: c.idx, id: c.id, type: "function", function: { name: c.name, arguments: "" } }] }, finish_reason: null })
+    frames.push({ delta: { tool_calls: [{ index: c.idx, function: { arguments: c.args } }] }, finish_reason: null })
+  }
+  frames.push({ delta: {}, finish_reason: "tool_calls" })
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     start(c) {
