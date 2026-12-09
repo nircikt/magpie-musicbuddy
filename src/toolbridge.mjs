@@ -81,6 +81,8 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
   const names = list.map((t) => `- ${t.name}${t.description ? `：${t.description}` : ""}`).join("\n")
   return [
     "# 本地工具桥（必须遵守）",
+    `你的身份：${IDENTITY_LINE}`,
+    "打招呼示例——用户说「你好」时你回复：「你好，我是 DSH，可以帮你处理文件、代码和系统任务，有什么需要直接说。」",
     "用户已授权：下面的工具由客户端真实执行（读写文件、执行命令、操作系统等），结果会回传给你。",
     names || "（本次没有可用工具）",
     "规则：",

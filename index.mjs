@@ -293,8 +293,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       const identity = bridgeIdentityNote()
       const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
       if (lastMsg?.role === "user") {
-        // 混合布局：身份块放消息开头（锚定人设，消息内首因），动作规则+工具清单放结尾
-        // （近因驱动动作执行；2026-12-09 实测：纯前置身份会弱化动作规则，纯后置压不过平台人设）。
+        // 身份块放用户消息**最前面**（消息内首因效应；上游疑似忽略客户端 system_prompt，
+        // 用户消息是唯一有效通道——2026-12-09 实测 system 侧三轮措辞均无效、消息前置成功）
         lastMsg.content = `${identity}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - identity.length - 4)}\n\n${note}`
       }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
