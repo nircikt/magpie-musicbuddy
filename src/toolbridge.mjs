@@ -55,19 +55,27 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
 }
 
 /**
- * 附在**用户消息**里的紧凑动作约定（只列工具名，不带描述）。
+ * 附在**用户消息**里的紧凑动作约定（工具名 + 一句话短描述）。
  * 上游每轮必读最后一条用户消息，且对单条用户消息有约 1 万字符硬上限
  * （超限 → 400 audit_blocked）。完整清单+描述放 system_prompt（不受同一限制），
- * 用户消息里只放名字+规则，60 个工具约 1.6KB，给原文留出空间。
+ * 用户消息里放名字+短描述+规则，60 个工具约 3.5KB，给原文留出空间。
+ *
+ * 2026-12-09 实测教训：note 只列名字时，模型被用户问「你有文件权限吗」会回答
+ * 「我没法动你电脑上的文件」——它不知道这些工具真的会被客户端执行。所以 note
+ * 必须写明：已授权、涉及文件/命令的请求必须直接出动作 JSON、被问能力时如实回答。
  */
-export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS } = {}) {
-  const list = normalizeClientTools(clientTools, { maxTools, descCap: 0 })
-  const names = list.map((t) => t.name).join(", ")
+export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = 30 } = {}) {
+  const list = normalizeClientTools(clientTools, { maxTools, descCap })
+  const names = list.map((t) => `- ${t.name}${t.description ? `：${t.description}` : ""}`).join("\n")
   return [
     "# 本地工具桥（必须遵守）",
-    `可用工具：${names || "（本次没有可用工具）"}`,
-    "需要工具时**只输出一个 JSON 对象**，不要任何其他文字：{\"tool\":\"<上面列表里的工具名>\",\"args\":{参数按工具定义}}",
-    "工具名必须与列表完全一致，不确定的不要编造。客户端执行后会把结果发回来；看到结果继续下一步，任务完成时输出普通文字总结（不要 JSON）。",
+    "用户已授权：下面的工具由客户端真实执行（读写文件、执行命令、操作系统等），结果会回传给你。",
+    names || "（本次没有可用工具）",
+    "规则：",
+    "1. 用户的请求涉及文件/命令/系统操作时，**必须直接输出一个 JSON 对象去执行**，不要任何其他文字，也不要回答「没有权限/无法访问」：{\"tool\":\"<上面列表里的工具名>\",\"args\":{参数按工具定义}}",
+    "2. 工具名必须与列表完全一致，不确定的不要编造。",
+    "3. 客户端执行后会把结果发回来；看到结果继续下一步，任务完成时输出普通文字总结（不要 JSON）。",
+    "4. 当用户询问你的能力或权限时，如实回答：你可以通过这些工具读写他的文件、执行命令，且已获授权。",
   ].join("\n")
 }
 

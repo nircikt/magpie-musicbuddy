@@ -1602,15 +1602,17 @@ test("上限: capForUpstream 截断并标注，不超原样", () => {
   assert.ok(out.includes("20000"))
 })
 
-test("上限: bridgeUserNote 紧凑（只名字无描述），60 工具 < 3000 字符", () => {
+test("上限: bridgeUserNote 紧凑（名字+短描述），60 工具 < 5000 字符且含授权声明", () => {
   const tools = Array.from({ length: 60 }, (_, i) => ({
     type: "function",
     function: { name: `tool_${i}`, description: "很长的描述".repeat(40), parameters: { type: "object", properties: {} } },
   }))
   const note = TB.bridgeUserNote(tools)
-  assert.ok(note.length < 3000, `紧凑 note 应 < 3000，实际 ${note.length}`)
+  assert.ok(note.length < 5000, `紧凑 note 应 < 5000，实际 ${note.length}`)
   assert.ok(note.includes("tool_0") && note.includes("tool_59"))
-  assert.ok(!note.includes("很长的描述"), "用户消息 note 不应带描述")
+  assert.ok(!note.includes("很长的描述".repeat(20)), "描述截断到 30 字符，不带 200 字全文")
+  assert.ok(note.includes("已授权"), "必须声明客户端已授权执行")
+  assert.ok(note.includes("不要回答「没有权限/无法访问」"), "必须禁止能力否认式回答")
   // 完整清单仍在 system 段（带描述）
   const sys = TB.bridgeSystemSection(tools)
   assert.ok(sys.includes("很长的描述"))
