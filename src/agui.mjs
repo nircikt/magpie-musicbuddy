@@ -9,7 +9,7 @@ import {
   familyOf, categoryTag,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
-import { CODES, errorFrame, codeOfRunError } from "./errors.mjs"
+import { CODES, errorFrame, codeOfRunError, STATUS_OF } from "./errors.mjs"
 
 
 // ─── 计费账本 ────────────────────────────────────────────────────────────────
@@ -427,6 +427,15 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       let text = ""
       // 真实扣分来自 run_billing_summary（settled 优先）
       let billing = null
+      // 一轮只记一次账：pending→settled 是同一轮的两个快照，累加会双倍（M2）。
+      // 终态时按差额补记（settled 覆盖 pending 时只记增量）。
+      let recorded = 0
+      const settleBilling = () => {
+        if (billing && billing.points !== recorded) {
+          recordBilling(sessionID, billing.points - recorded, model)
+          recorded = billing.points
+        }
+      }
       // 上游只给 usedInputTokens，输出侧一个数都没有。报 0 等于告诉 agent
       // 这一轮没消耗上下文，长会话的记账会越滚越偏 —— 给一个有下界的估计值。
       const usageOf = () => {
@@ -457,6 +466,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
               ...errorFrame(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message)),
             })))
             finished = true
+            settleBilling()
             break
           } else if (t === "CUSTOM") {
             // 平台自报的账单与上下文用量（实测事件名）
@@ -467,11 +477,11 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             }
             const cp = chargedPointsOf(ev)
             if (cp) {
-              // settled 优先；同状态取 updatedAt 更新的
+              // settled 优先；同状态取 updatedAt 更新的（记账推迟到终态，见 settleBilling）
               if (!billing || cp.status === "settled" || cp.updatedAt >= (billing.updatedAt ?? 0)) billing = cp
-              recordBilling(sessionID, cp.points, model)
             }
           } else if (t === "RUN_FINISHED") {
+            settleBilling()
             controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usageOf()))))
             finished = true
             break
@@ -479,6 +489,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           // TOOL_CALL / ACTIVITY / STATE_* 等：上游工具在服务端执行，magpie 侧无对应结构，忽略
         }
         if (!finished) {
+          settleBilling()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
           controller.enqueue(enc.encode(sseFrame({
@@ -493,6 +504,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         }
         controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
+        settleBilling()
         controller.enqueue(enc.encode(sseFrame({
           ...chunk(id, model, {}, "stop", usageOf()),
           ...errorFrame(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout),
@@ -521,6 +533,13 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   let usedInput = 0
   let finished = false
   let billing = null
+  let recorded = 0
+  const settleBilling = () => {
+    if (billing && billing.points !== recorded) {
+      recordBilling(sessionID, billing.points - recorded, model)
+      recorded = billing.points
+    }
+  }
   try {
   for await (const ev of parseAguiSSE(upstream.body)) {
     const t = ev?.type
@@ -537,11 +556,12 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
       const cp = chargedPointsOf(ev)
       if (cp) {
         if (!billing || cp.status === "settled" || cp.updatedAt >= (billing.updatedAt ?? 0)) billing = cp
-        recordBilling(sessionID, cp.points, model)
       }
     }
   }
+  settleBilling()
   } catch (e) {
+    settleBilling()
     // 读流被取消 / 中途断开：返回 Response，别把异常抛给宿主
     const aborted = e?.name === "AbortError"
     return new Response(JSON.stringify({
@@ -554,7 +574,8 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
     }), { status: aborted ? 499 : 504, headers: { "content-type": "application/json" } })
   }
   if (error) {
-    const status = error.code === CODES.auditBlocked ? 400 : 502
+    // 状态码跟 code 走（M1）：rate_limited→429 让宿主退避，而不是 5xx 换号重试
+    const status = STATUS_OF[error.code] ?? 502
     return new Response(JSON.stringify({ error: { message: error.message, type: "upstream_error", code: error.code, status } }), {
       status, headers: { "content-type": "application/json" },
     })
@@ -562,6 +583,12 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   if (!finished && !content && !reasoning) {
     return new Response(JSON.stringify({
       error: { message: "上游没有返回任何内容就结束了", type: "upstream_error", code: CODES.upstreamTimeout, status: 504 },
+    }), { status: 504, headers: { "content-type": "application/json" } })
+  }
+  // 有内容但没 RUN_FINISHED = 截断，与流式路径同口径（M5），不能静默当完整回答
+  if (!finished) {
+    return new Response(JSON.stringify({
+      error: { message: "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED", type: "upstream_error", code: CODES.upstreamTimeout, status: 504 },
     }), { status: 504, headers: { "content-type": "application/json" } })
   }
   const message = { role: "assistant", content }

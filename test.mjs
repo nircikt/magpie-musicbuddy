@@ -1424,6 +1424,98 @@ test("audio: 入参校验（非作歌模型/空 input/未登录）", async () =>
   assert.equal(r2.status, 400)
   const r3 = await AU.handleAudioSpeech({ token: "", body: { model: "tme-standard", input: "x" } })
   assert.equal(r3.status, 401)
+  const r4 = await AU.handleAudioSpeech({ token: "t", accountId: "", body: { model: "tme-standard", input: "x" }, fetchImpl: async () => { throw new Error("不该发请求") } })
+  assert.equal(r4.status, 400, "缺 accountId 要预检拦下，别绕到上游 401")
+})
+
+test("audio: 200 业务错误信封绝不能当成功音频（S1 回归）", async () => {
+  const mockFetch = async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "th-x" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({ code: "050001", success: false, message: "积分不足" }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  const res = await AU.handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mockFetch, pollIntervalMs: 1 })
+  assert.ok(res.status >= 500, `200 信封必须翻成 5xx，实际 ${res.status}`)
+  const doc = await res.json()
+  assert.ok(/050001|积分不足/.test(doc.error.message))
+})
+
+test("audio: CDN 200 错误页（HTML）不能当 mp3 转发（L8 回归）", async () => {
+  const evs = (...events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
+  const quoteSse = evs(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+    { type: "RUN_FINISHED" },
+  )
+  const confirmSse = evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "t1" } }, { type: "RUN_FINISHED" })
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return new Response(JSON.stringify({ ok: true, session: { id: "th" } }), { status: 200, headers: { "content-type": "application/json" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      return new Response(msg.role === "tool" ? confirmSse : quoteSse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.endsWith("/api/agui/generation-status")) {
+      return new Response(JSON.stringify({ ok: true, generation_task: { task_status: "SUCCESS", songs: [{ song_id: "s", song_status: "COMPLETED", song_url: "https://cdn.example/x", is_deleted: false }] } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response("<html>error page</html>", { status: 200, headers: { "content-type": "text/html" } })
+  }
+  const res = await AU.handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mockFetch, pollIntervalMs: 1 })
+  assert.equal(res.status, 502, "HTML 错误页必须报 502，不能 200 转发")
+})
+
+test("audio: 追问保持中性，不注入风格/纯音乐假设（M7 回归）", async () => {
+  const evs = (...events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
+  const seen = []
+  const quoteSse = evs({ type: "RUN_STARTED" }, { type: "TEXT_MESSAGE_CONTENT", delta: "好的" }, { type: "RUN_FINISHED" })
+  const confirmSse = evs(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "摇滚" } } } } },
+    { type: "RUN_FINISHED" },
+  )
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return new Response(JSON.stringify({ ok: true, session: { id: "th" } }), { status: 200, headers: { "content-type": "application/json" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      if (msg.role === "user") seen.push(msg.content)
+      // 首轮不给卡，第二轮（追问）才给
+      const sse = msg.role === "tool" ? evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "t" } }, { type: "RUN_FINISHED" })
+        : (seen.length >= 2 ? confirmSse : quoteSse)
+      return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.endsWith("/api/agui/generation-status")) return new Response(JSON.stringify({ ok: true, generation_task: { task_status: "SUCCESS", songs: [{ song_id: "s", song_status: "COMPLETED", song_url: "https://cdn.example/a.mp3", is_deleted: false }] } }), { status: 200, headers: { "content-type": "application/json" } })
+    return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 1]), { status: 200, headers: { "content-type": "audio/mpeg" } })
+  }
+  const res = await AU.handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "一首带人声的摇滚歌" }, fetchImpl: mockFetch, pollIntervalMs: 1 })
+  assert.equal(res.status, 200)
+  assert.ok(seen.length >= 2, "应发生追问")
+  for (const s of seen.slice(1)) assert.ok(!/纯音乐|轻快/.test(s), `追问不得注入风格假设：${s}`)
+})
+
+test("agui: 非流式有内容但无 RUN_FINISHED = 截断报错（M5 回归）", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"半截话"}\n\n'
+  const out = await translateAguiJson(new Response(sse, { headers: { "content-type": "text/event-stream" } }), { model: "m" })
+  assert.equal(out.status, 504)
+  const doc = await out.json()
+  assert.match(doc.error.message, /截断/)
+})
+
+test("agui: 一轮 pending+settled 只记一次账（M2 回归）", async () => {
+  const before = billingSnapshot()
+  const sse = [
+    'data: {"type":"RUN_STARTED"}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"chargedPoints":300,"status":"pending","updatedAt":1}}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"chargedPoints":300,"status":"settled","updatedAt":2}}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const out = await translateAguiJson(new Response(sse, { headers: { "content-type": "text/event-stream" } }), { model: "m", sessionID: `m2-${Date.now()}` })
+  assert.equal(out.status, 200)
+  const after = billingSnapshot()
+  assert.equal(after.total - before.total, 300, `一轮 300 不能记成 600：${JSON.stringify(after)}`)
+  assert.equal(after.runs - before.runs, 1)
 })
 
 // ─── 0.2.0 官网洞察（只读）+ 手点型奖励 ─────────────────────────────────────

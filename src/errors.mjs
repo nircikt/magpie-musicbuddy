@@ -27,7 +27,7 @@ export const CODES = {
 }
 
 /** code → 默认状态码。未知 code 落 502（上游给了错误体但归不了类）。 */
-const STATUS_OF = {
+export const STATUS_OF = {
   [CODES.signInRequired]: 401,
   [CODES.sessionExpired]: 401,
   [CODES.invalidRequest]: 400,
@@ -61,9 +61,9 @@ export function redact(text, secrets = []) {
 /**
  * @param {string} message 必须保留上游原文（可加中文前缀），不许只写「服务异常」
  * @param {string} code    CODES 里的值
- * @param {{status?: number, signIn?: "kept"|"expired"|"renewed"}} [opts]
+ * @param {{status?: number, signIn?: "kept"|"expired"|"renewed", headers?: Record<string,string>}} [opts]
  */
-export function errorResponse(message, code = CODES.upstreamError, { status, signIn = "kept" } = {}) {
+export function errorResponse(message, code = CODES.upstreamError, { status, signIn = "kept", headers } = {}) {
   const st = Number(status) || STATUS_OF[code] || 502
   return new Response(JSON.stringify({
     error: { message: String(message ?? ""), type: "error", code, status: st },
@@ -73,6 +73,8 @@ export function errorResponse(message, code = CODES.upstreamError, { status, sig
       "content-type": "application/json",
       // 非登录问题的 401 必须带 kept，否则宿主会把账号永久标成要重新登录
       ...(signIn ? { "x-magpie-sign-in": signIn } : {}),
+      // 429 带 Retry-After（封顶由调用方做），宿主退避而不是指数重试放大
+      ...(headers ?? {}),
     },
   })
 }

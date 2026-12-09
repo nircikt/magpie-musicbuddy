@@ -23,8 +23,11 @@ export const DEFAULT_POLL_INTERVAL_MS = 5000
 export const DEFAULT_MAX_WAIT_MS = 10 * 60_000
 const DEFAULT_AUDIO_MIME = "audio/mpeg"
 const AUDIO_HEAD_PROBE_BYTES = 12
-const SECOND_FOLLOW_UP_TEXT = "请直接调用 generate_song，把方案和费用确认卡给我"
-const STYLE_KEYWORDS = ["钢琴", "吉他", "小提琴", "电子", "古风", "民谣", "摇滚", "爵士", "说唱", "舒缓", "治愈", "空灵", "轻快"]
+// 追问必须中性：用户要带人声的歌，注入「纯音乐/${style}」会带偏付费需求（M7）
+const CONFIRM_FOLLOW_UPS = [
+  "按我上面的描述继续，先把方案和费用确认卡给我看",
+  "请直接调用 generate_song，把方案和费用确认卡给我",
+]
 
 const textOf = (v) => (typeof v === "string" ? v.trim() : "")
 const statusOf = (v) => textOf(v).toUpperCase()
@@ -104,9 +107,9 @@ export function generationOutcome(task) {
   return { kind: "pending" }
 }
 
-function inferStyle(input) {
-  return STYLE_KEYWORDS.find((k) => input.includes(k)) ?? "轻快"
-}
+/** 给单次上游调用加超时：宿主没给 signal 时也不会挂死（M6） */
+const withTimeout = (signal, ms) =>
+  signal ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : AbortSignal.timeout(ms)
 
 /** 一轮 AG-UI chat：收集确认卡 / task_id / 正文 / 失败 / 结束标志 */
 async function runChatTurn({ token, accountId, threadId, modelId, message, signal, fetchImpl }) {
@@ -122,14 +125,16 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
       context: [],
       forwardedProps: { clientRuntime: "magpie", clientCapabilities: [] },
     }),
-    signal,
+    signal: withTimeout(signal, 180_000),
   })
   const ct = String(res.headers.get("content-type") ?? "")
-  if (!res.ok || !ct.includes("text/event-stream")) {
+  if (!ct.includes("text/event-stream")) {
+    // 200 也可能是业务错误信封（{code:"050001",success:false}）——绝不允许 2xx 进错误出口
+    // 变成 status:200 让宿主把错误 JSON 当音频字节（S1）。
     const { doc, ok, expired, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
-    const detail = ok ? "" : `（code ${code ?? res.status}）`
-    throw Object.assign(new Error(`作歌上游错误 ${res.status}${detail}`), { status: res.status })
+    if (!res.ok) throw Object.assign(new Error(`作歌上游错误 ${res.status}（code ${code ?? ""}）`), { status: res.status })
+    throw Object.assign(new Error(`作歌上游业务错误（code ${code ?? "未知"}）`), { status: 502 })
   }
   const collected = { confirmation: null, generateToolCallId: "", taskId: "", text: "", failure: null, finished: false }
   const textChannels = new Map()
@@ -170,14 +175,10 @@ const userMessage = (content) => ({ id: `msg-${uuid8()}`, role: "user", content 
 const toolResultMessage = (toolCallId, result) =>
   ({ id: `tool-result-${uuid8()}`, role: "tool", toolCallId, content: JSON.stringify(result) })
 
-/** 报价轮：首轮 + 最多两条追问，直到拿到确认卡 */
+/** 报价轮：首轮 + 最多两条中性追问，直到拿到确认卡（不注入风格假设） */
 async function requestSongConfirmation(ctx, input) {
   let collected = await runChatTurn({ ...ctx, message: userMessage(input) })
-  const followUps = [
-    `先做一段完整的${inferStyle(input)}纯音乐，用默认配置，先把方案和费用给我看`,
-    SECOND_FOLLOW_UP_TEXT,
-  ]
-  for (const prompt of followUps) {
+  for (const prompt of CONFIRM_FOLLOW_UPS) {
     if (collected.confirmation) break
     collected = await runChatTurn({ ...ctx, message: userMessage(prompt) })
   }
@@ -211,7 +212,7 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
       method: "POST",
       headers: mbHeaders(ctx.token, ctx.accountId),
       body: JSON.stringify({ task_id: taskId, threadId: ctx.threadId, state: { model_id: ctx.modelId } }),
-      signal: ctx.signal,
+      signal: withTimeout(ctx.signal, 15_000),
     })
     const { doc, ok, expired, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
@@ -227,12 +228,12 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
 
 async function openAudioBody(url, { headers, signal, fetchImpl }) {
   try {
-    const res = await fetchImpl(url, { headers, signal })
+    const res = await fetchImpl(url, { headers, signal: withTimeout(signal, 30_000) })
     if (!res.ok || !res.body) return null
     return res
   } catch (e) {
-    if (signal?.aborted || e?.name === "AbortError") throw e
-    return null
+    if (signal?.aborted) throw e
+    return null // 超时/网络错 ⇒ 走兜底通道
   }
 }
 
@@ -308,6 +309,7 @@ export async function handleAudioSpeech({
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS, maxWaitMs = DEFAULT_MAX_WAIT_MS,
 } = {}) {
   if (!token) return errorResponse("未登录：先在 magpie 里登录 MusicBuddy", CODES.signInRequired, { signIn: "expired" })
+  if (!accountId) return errorResponse("缺 X-Account-Id：请用「浏览器登录」重新导入（同时抓 token 和 accountId）", CODES.missingAccount)
   const modelId = textOf(body?.model)
   if (!isAudioModel(modelId)) {
     return errorResponse(`model 必须是作歌模型（tme-standard / mureka_9.5 / mureka_8），收到 ${modelId || "(空)"}`, CODES.invalidRequest)
@@ -321,12 +323,25 @@ export async function handleAudioSpeech({
     const taskId = await submitSongGeneration(ctx, confirmation)
     const song = await awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs })
     const upstreamAudio = await openSongAudio(ctx, song)
-    const { mime, stream } = await peekAudioStream(upstreamAudio)
+    // 头探测挂死保护：10s 读不到前 12 字节就报超时，别把连接悬着
+    const { mime, stream } = await Promise.race([
+      peekAudioStream(upstreamAudio),
+      new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error("音频头探测超时"), { status: 504 })), 10_000)),
+    ])
+    // CDN 回 200 错误页（HTML/JSON）时 MIME 判空 ⇒ 不能把网页当 mp3 转发（L8）
+    const ct = String(upstreamAudio.headers?.get?.("content-type") ?? "")
+    if (!mime && !ct.includes("audio")) {
+      throw Object.assign(new Error("作歌完成但上游返回的不是音频（疑似错误页）"), { status: 502 })
+    }
     return new Response(stream, { status: 200, headers: { "content-type": mime || DEFAULT_AUDIO_MIME } })
   } catch (e) {
     // 用户主动停止 ≠ 上游故障：报 499，别让 agent 去重试已放弃的扣费请求
-    if (signal?.aborted || e?.aborted || e?.name === "AbortError") {
+    if (signal?.aborted || e?.aborted) {
       return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
+    }
+    // 自有超时（withTimeout/头探测）触发的 AbortError ⇒ 504，不是用户取消
+    if (e?.name === "AbortError" && !signal?.aborted) {
+      return errorResponse("作歌上游响应超时", CODES.upstreamTimeout, { status: 504 })
     }
     if (e?.signIn === "expired") return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired" })
     const status = Number(e?.status) || 502

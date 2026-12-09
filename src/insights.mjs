@@ -56,7 +56,8 @@ export async function referralProgress(ctx) {
 
 /** 热点选题：当月热点事件 + 可用数 + prompt 模板（全只读） */
 export async function hotspotTopics(ctx) {
-  const month = new Date().toISOString().slice(0, 7)
+  // 月份按北京时间取（UTC 会在月初 8 点前取错月，L9）
+  const month = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }).slice(0, 7)
   const lines = []
   const ev = await get(P_HOTSPOT_EVENTS, { ...ctx, query: `?month=${month}` })
   if (ev.ok) {

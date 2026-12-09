@@ -112,7 +112,7 @@ export function parseAction(text, knownNames) {
 const nowSec = () => Math.floor(Date.now() / 1000)
 
 /** 动作 → 标准 OpenAI tool_calls 非流式响应（宿主自己执行工具） */
-export function toolCallJsonResponse({ model, action, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
+export function toolCallJsonResponse({ model, action, usage, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
   const callId = `call_${Math.random().toString(36).slice(2, 10)}`
   const body = {
     id, object: "chat.completion", created: nowSec(), model,
@@ -128,13 +128,13 @@ export function toolCallJsonResponse({ model, action, id = `chatcmpl-${Math.rand
       },
       finish_reason: "tool_calls",
     }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   }
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
 }
 
 /** 动作 → 标准 OpenAI tool_calls 流式响应 */
-export function toolCallSseResponse({ model, action, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
+export function toolCallSseResponse({ model, action, usage, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
   const callId = `call_${Math.random().toString(36).slice(2, 10)}`
   const args = JSON.stringify(action.args ?? {})
   const frames = [
@@ -148,6 +148,7 @@ export function toolCallSseResponse({ model, action, id = `chatcmpl-${Math.rando
       for (const f of frames) {
         c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, ...f }] })}\n\n`))
       }
+      if (usage) c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [], usage })}\n\n`))
       c.enqueue(enc.encode("data: [DONE]\n\n"))
       c.close()
     },
@@ -156,17 +157,17 @@ export function toolCallSseResponse({ model, action, id = `chatcmpl-${Math.rando
 }
 
 /** 普通文本 → 非流式最终答复 */
-export function contentJsonResponse({ model, content, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
+export function contentJsonResponse({ model, content, usage, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
   const body = {
     id, object: "chat.completion", created: nowSec(), model,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   }
   return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
 }
 
 /** 普通文本 → 流式最终答复（切成几段，宿主逐段渲染） */
-export function contentSseResponse({ model, content, id = `chatcmpl-${Math.random().toString(36).slice(2)}`, chunkSize = 24 }) {
+export function contentSseResponse({ model, content, usage, id = `chatcmpl-${Math.random().toString(36).slice(2)}`, chunkSize = 24 }) {
   const text = String(content ?? "")
   const pieces = []
   for (let i = 0; i < text.length; i += chunkSize) pieces.push(text.slice(i, i + chunkSize))
@@ -178,6 +179,7 @@ export function contentSseResponse({ model, content, id = `chatcmpl-${Math.rando
         c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta: { content: p }, finish_reason: null }] })}\n\n`))
       }
       c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`))
+      if (usage) c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [], usage })}\n\n`))
       c.enqueue(enc.encode("data: [DONE]\n\n"))
       c.close()
     },
