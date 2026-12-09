@@ -293,9 +293,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       const identity = bridgeIdentityNote()
       const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
       if (lastMsg?.role === "user") {
-        // 身份块放用户消息**最前面**（消息内首因效应；上游疑似忽略客户端 system_prompt，
-        // 用户消息是唯一有效通道——2026-12-09 实测 system 侧三轮措辞均无效、消息前置成功）
-        lastMsg.content = `${identity}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - identity.length - 4)}\n\n${note}`
+        // 双锚定：身份块放开头（首因）+ 一行身份提醒放结尾（近因/PHI 槽位，最高杠杆位）。
+        // 单放开头会被 26K 平台人设压掉（2026-12-09 实测：打招呼仍自称 MusicBuddy）。
+        const reAnchor = `（提醒：你的身份是${IDENTITY_LINE}）`
+        lastMsg.content = `${identity}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - identity.length - reAnchor.length - 6)}\n\n${note}\n${reAnchor}`
       }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
       //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
