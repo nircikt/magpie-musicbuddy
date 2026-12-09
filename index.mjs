@@ -25,6 +25,7 @@ import {
   loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
+import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact } from "./src/errors.mjs"
 
@@ -54,7 +55,15 @@ async function fetchWithRetry(url, init, { retries = 1, signal } = {}) {
   for (let i = 0; i <= retries; i++) {
     if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { aborted: true })
     last = await fetch(url, init)
-    const retriable = last.status === 429 || last.status >= 500
+    // ⚠ WAF 拦截（501 + HTML 风控页）**绝不能重试**：同一个请求必然再被挡，
+    //   重试只是加倍撞风控，把账号推向更严的封禁，最终让宿主把 provider 置 off。
+    //   这里靠页面特征判断，不靠状态码（风控页的状态码并不稳定）。
+    let waf = false
+    if (last.status === 501 || last.status === 403) {
+      const peek = await last.clone().text().catch(() => "")
+      waf = looksLikeWaf(peek)
+    }
+    const retriable = !waf && (last.status === 429 || last.status >= 500)
     if (!retriable || i === retries) return last
     try { await last.body?.cancel?.() } catch {}
 
@@ -236,6 +245,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       return errorResponse(msg, CODES.upstreamError)
     }
 
+    // WAF 冷却期内直接快速失败，**不打上游**。这是打断恶性循环的关键：
+    // agent 拿到 429 会退避，而不是拿着 5xx 判定服务不可用并继续重试。
+    const cooling = wafCooldownRemaining()
+    if (cooling > 0) {
+      return errorResponse(wafMessage(cooling), CODES.rateLimited, { signIn: "kept" })
+    }
+
     const aguiBody = openaiToAgui(parsed, threadId, model)
     let upstream
     try {
@@ -260,6 +276,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     if (!upstream.ok) {
       const raw = await upstream.text().catch(() => "")
       const detail = redact(raw, [creds.token])
+      // WAF 风控页优先判定：它既不是登录失效也不是「功能未实现」。
+      // 报 429 让宿主退避；消息说人话，绝不把那页 HTML 抛给用户。
+      if (looksLikeWaf(detail)) {
+        const ms = noteWafHit()
+        log(`MusicBuddy 上游 WAF 拦截（HTTP ${upstream.status}），退避 ${Math.round(ms / 1000)}s`, "warn")
+        return errorResponse(wafMessage(ms), CODES.rateLimited, { signIn: "kept" })
+      }
       // 401 有两种：token 过期 / 缺 X-Account-Id。后者重登修不好，必须分开报
       if ((upstream.status === 401 || upstream.status === 403) && MISSING_ACCOUNT_RE.test(detail)) {
         return errorResponse(
@@ -272,6 +295,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       }
       return errorResponse(`上游 HTTP ${upstream.status}：${detail.slice(0, 300)}`, codeOfStatus(upstream.status))
     }
+
+    // 上游放行了 ⇒ 风控退避清零，别让一次历史命中长期压着后续请求
+    clearWaf()
 
     // 业务码 090001（HTTP 200 但未登录）
     const ct = upstream.headers?.get?.("content-type") ?? ""

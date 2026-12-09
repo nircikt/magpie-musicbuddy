@@ -8,6 +8,7 @@ import { chargedPointsOf, recordBilling, billingSnapshot } from "./src/agui.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 import * as dailyUsage from "./src/daily-usage.mjs"
 import * as errors from "./src/errors.mjs"
+import * as WAF from "./src/waf.mjs"
 import * as C from "./src/constants.mjs"
 const { MAX_UPSTREAM_TOOLS } = C
 import { readFileSync } from "node:fs"
@@ -177,22 +178,53 @@ test("openaiToAgui: 无 user 消息时退化取最后一条并标注工具来源
 })
 
 // 真实故障（2026-12-09）：DSH 带 MCP 时工具 100+，上游硬上限 64，第 65 个整轮 400
-//   「tools 数量不能超过 64」。插件原来原样全量转发 ⇒ 每轮必 400。
-test("openaiToAgui: tools 截断到上游硬上限 64，超了不再 400", () => {
+//   「tools 数量不能超过 64」。0.1.6 先截断到 64；0.1.8 重构为**彻底不发** ���—
+//   上游完全忽略客户端工具，转发只有代价（400 风险 + 放大 body 与 WAF 检测面）。
+test("openaiToAgui: 彻底不发客户端 tools（上游忽略，转发只有代价）", () => {
   const many = Array.from({ length: 120 }, (_, i) => ({
     type: "function",
     function: { name: `tool_${i}`, description: "d", parameters: { type: "object", properties: {} } },
   }))
   const a = openaiToAgui({ messages: [{ role: "user", content: "hi" }], tools: many }, "t", "m")
-  assert.equal(a.tools.length, MAX_UPSTREAM_TOOLS)
-  assert.equal(MAX_UPSTREAM_TOOLS, 64, "上游实测上限就是 64（65 → 400）")
-  assert.equal(a.tools[0].name, "tool_0", "按序取前 64，保持原顺序")
-  assert.equal(a.tools[63].name, "tool_63")
+  assert.equal(a.tools.length, 0, "120 个工具 ⇒ 一个都不发")
+  assert.equal(MAX_UPSTREAM_TOOLS, 64, "上游实测上限仍是 64（65 → 400），常量保留作为事实记录")
 
-  // 不超限时原样保留，不做无谓改动
+  // 少量工具同样不发：上游忽略它们，发了只是放大 body 与风控面
   const few = many.slice(0, 10)
   const b = openaiToAgui({ messages: [{ role: "user", content: "hi" }], tools: few }, "t", "m")
-  assert.equal(b.tools.length, 10)
+  assert.equal(b.tools.length, 0)
+
+  // 请求体必须显著变小（这是重构的直接收益）
+  assert.ok(JSON.stringify(a).length < JSON.stringify({ ...a, tools: many }).length / 2, "剥离 tools 后请求体应显著缩小")
+})
+
+// WAF 识别与退避（2026-12-09 实测：上游被腾讯 WAF 拦截时回 501 + 整页 HTML，
+// 旧代码把它当普通 5xx 重试 + 映射成 not_implemented，恶性循环把 provider 拖 off）
+test("waf: 识别腾讯 WAF 拦截页（认特征串，不认状态码）", () => {
+  assert.ok(WAF.looksLikeWaf("<html><script>var waf = new WAF();</script><a href='https://waf.tencent.com/501page.html'>x</a></html>"))
+  assert.ok(WAF.looksLikeWaf("something WAF.TENCENT something"))
+  assert.equal(WAF.looksLikeWaf('{"ok":false,"error":{"type":"invalid_request","message":"tools 数量不能超过 64"}}'), false)
+  assert.equal(WAF.looksLikeWaf(""), false)
+})
+
+test("waf: 冷却指数退避、成功清零、封顶 5 分钟", () => {
+  WAF.resetWafForTest()
+  assert.equal(WAF.wafCooldownRemaining(), 0)
+  const first = WAF.noteWafHit()
+  assert.equal(first, 30000)
+  assert.ok(WAF.wafCooldownRemaining() > 0)
+  const second = WAF.noteWafHit()
+  assert.equal(second, 60000)
+  WAF.noteWafHit(); WAF.noteWafHit(); WAF.noteWafHit(); WAF.noteWafHit(); WAF.noteWafHit()
+  assert.equal(WAF.noteWafHit(), 300000, "封顶 5 分钟")
+  WAF.clearWaf()
+  assert.equal(WAF.wafCooldownRemaining(), 0, "成功一次即清零")
+})
+
+test("waf: 用户消息说人话，不含 HTML", () => {
+  const m = WAF.wafMessage(30000)
+  assert.ok(!/[<>]/.test(m), "绝不能把风控页 HTML 带给用户")
+  assert.ok(m.includes("30"))
 })
 
 test("parseAguiSSE: 解析多帧", async () => {

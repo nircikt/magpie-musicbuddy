@@ -237,23 +237,17 @@ export function openaiToAgui(body, threadId, modelId) {
   }
   if (systemText) state.system_prompt = systemText
 
-  // OpenAI tools → AG-UI tools。上游实测忽略客户端工具（只跑它自己的 skill_load / websearch），
-  // 但协议层收这三个字段，留着不影响调用，等上游开放就直接受益。
+  // ⚠⚠ **不发客户端 tools**（2026-12-09 重构）。
   //
-  // ⚠ 上游**硬上限 64 个**，第 65 个直接整轮 400：
-  //   {"type":"invalid_request","message":"tools 数量不能超过 64"}
-  //   （2026-12-09 实测：63/64 → 200；65/100 → 400。messages 无同类限制，200 轮仍 200）
-  //   DSH 这类 agent 带 MCP 时工具常有 100+ 个，原样转发等于每一轮都必 400。
-  //   这里按序截断到 64，并且只保留金牌工具（上游本就忽略，截断不损失真实能力）。
-  const tools = (Array.isArray(body?.tools) ? body.tools : [])
-    .map((t) => {
-      const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
-      if (!f?.name) return null
-      const out = { name: String(f.name), description: String(f.description ?? ""), parameters: f.parameters ?? { type: "object", properties: {} } }
-      return out
-    })
-    .filter(Boolean)
-    .slice(0, MAX_UPSTREAM_TOOLS)
+  //   上游是封闭 agent：实测它**完全忽略**客户端传来的 tools，只跑它自己的
+  //   skill_load / websearch。所以转发工具 schema 没有任何收益，只有三重代价：
+  //     1) 硬上限 64，第 65 个整轮 400（0.1.6 的原始故障）；
+  //     2) DSH 带 MCP 时 120+ 个工具的 schema 有数 KB～数十 KB，白白放大请求体，
+  //        也放大上游 WAF 的检测面（工具描述里全是 shell/注册表/kill 这类词）；
+  //     3) 让「工具能力」看起来存在，实际不存在，误导上层决策。
+  //   彻底不发是正解：请求体从 ~7KB 降到 ~300B，400 与风控面一起消失。
+  //   若上游哪天真的开放客户端工具，把这里改回映射 + slice(0, MAX_UPSTREAM_TOOLS) 即可。
+  const tools = []
 
   return {
     threadId,
