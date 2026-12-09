@@ -22,10 +22,11 @@ import {
   verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
+import { bridgeSystemSection, normalizeClientTools, parseAction, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact } from "./src/errors.mjs"
 
@@ -253,6 +254,36 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
 
     const aguiBody = openaiToAgui(parsed, threadId, model)
+
+    // 本地工具桥：客户端带了真实工具（DSH agent 模式）时启用。
+    // 上游忽略客户端 tools ⇒ 把工具清单写进 system_prompt，约定文本动作格式，
+    // 回来后翻译成标准 tool_calls 交宿主执行（权限/沙箱/差异展示全在宿主侧）。
+    const clientTools = Array.isArray(parsed.tools) ? parsed.tools : []
+    const bridgeOn = clientTools.length > 0 && magpie?.option?.(PROVIDER, "local-tools") !== false
+    if (bridgeOn) {
+      aguiBody.state.system_prompt = `${aguiBody.state.system_prompt ?? ""}\n\n${bridgeSystemSection(clientTools)}`.trim()
+      // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
+      //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
+      //   所以：最后一条 user 之后出现 tool 结果 ⇒ 本轮发**合并后的工具结果**。
+      const msgs = Array.isArray(parsed.messages) ? parsed.messages : []
+      let lastUserIdx = -1
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i]?.role === "user") { lastUserIdx = i; break }
+      }
+      const toolResults = msgs.slice(lastUserIdx + 1).filter((m) => m?.role === "tool")
+      if (toolResults.length > 0) {
+        // 上游每轮只读最后一条 ⇒ 多个工具结果必须合并成一条
+        const sections = toolResults.map((m) => {
+          const who = m.name ? `${m.name} ` : ""
+          return `【本地工具 ${who}执行结果】\n${flattenContent(m.content) || "(空)"}`
+        })
+        aguiBody.messages = [{
+          id: `toolturn_${Date.now()}`,
+          role: "user",
+          content: `${sections.join("\n\n")}\n\n请根据结果继续：需要下一步就再输出一个动作 JSON；任务已完成就输出普通文字总结，不要再输出 JSON。`,
+        }]
+      }
+    }
     let upstream
     try {
       upstream = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
@@ -317,6 +348,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
           return errorResponse(String(doc?.message ?? doc?.msg ?? "上游业务错误"), CODES.upstreamError)
         }
         // 上游直接回了 OpenAI 形状的 JSON（新版可能支持）—— 原样透传
+        // 桥接模式下仍要检查动作意图（罕见：上游直回 JSON 而非 SSE）
+        if (bridgeOn) {
+          const c = doc?.choices?.[0]?.message?.content
+          const act = typeof c === "string" ? parseAction(c, normalizeClientTools(clientTools).map((t) => t.name)) : null
+          if (act) {
+            return wantStream ? toolCallSseResponse({ model, action: act }) : toolCallJsonResponse({ model, action: act })
+          }
+        }
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
       }
       // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
@@ -324,6 +363,21 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     }
 
     const sid = sessionID || conversationKey
+    if (bridgeOn) {
+      // 桥接必须先聚合全文才能识别动作（流式逐段没法判断）
+      const agg = await translateAguiJson(upstream, { model, sessionID: sid })
+      const doc = await agg.json().catch(() => null)
+      if (!doc || doc.error) {
+        return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, { status: doc?.error?.status ?? 502 })
+      }
+      const content = String(doc?.choices?.[0]?.message?.content ?? "")
+      const action = parseAction(content, normalizeClientTools(clientTools).map((t) => t.name))
+      if (action) {
+        log(`本地工具桥：模型请求执行 ${action.tool}`, "info")
+        return wantStream ? toolCallSseResponse({ model, action }) : toolCallJsonResponse({ model, action })
+      }
+      return wantStream ? contentSseResponse({ model, content }) : contentJsonResponse({ model, content })
+    }
     return wantStream
       ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid })
       : translateAguiJson(upstream, { model, sessionID: sid })
@@ -410,6 +464,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
       // 契约里 auth.options 只支持布尔开关（default 只认 true/false），
       // 拿它当数字输入框用会被静默归一成 false。这里只留真有开关语义的。
       options: [
+        {
+          key: "local-tools",
+          label: "本地工具桥（agent 模式）",
+          labels: { en: "Local tool bridge (agent mode)" },
+          description: "客户端带工具（DSH agent）时，把工具清单写进提示词，把模型文本里的动作翻译成标准 tool_calls 交回客户端执行——MusicBuddy 因此能真正操作本地文件。纯聊天不受影响。",
+          descriptions: { en: "When the client sends tools (DSH agent mode), inject the tool list into the prompt and translate the model's text actions into standard tool_calls for the client to execute, so MusicBuddy can really operate local files. Pure chat is unaffected." },
+          default: true,
+          placement: "top",
+        },
         {
           key: "session-header",
           label: "附带会话头",

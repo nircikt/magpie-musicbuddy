@@ -9,6 +9,7 @@ import { findBrowser, cdpToken } from "./src/browser-login.mjs"
 import * as dailyUsage from "./src/daily-usage.mjs"
 import * as errors from "./src/errors.mjs"
 import * as WAF from "./src/waf.mjs"
+import * as TB from "./src/toolbridge.mjs"
 import * as C from "./src/constants.mjs"
 const { MAX_UPSTREAM_TOOLS } = C
 import { readFileSync } from "node:fs"
@@ -225,6 +226,148 @@ test("waf: 用户消息说人话，不含 HTML", () => {
   const m = WAF.wafMessage(30000)
   assert.ok(!/[<>]/.test(m), "绝不能把风控页 HTML 带给用户")
   assert.ok(m.includes("30"))
+})
+
+// ── 本地工具桥（0.1.9）：上游只回文本，插件把动作翻译成标准 tool_calls 交宿主执行 ──
+const BRIDGE_TOOLS = [
+  { type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: {} } } },
+  { type: "function", function: { name: "edit", description: "编辑文件", parameters: { type: "object", properties: {} } } },
+  { type: "function", function: { name: "pwsh", description: "跑命令", parameters: { type: "object", properties: {} } } },
+]
+
+test("toolbridge: normalizeClientTools 保序去重截断，兼容两种形状", () => {
+  const many = [
+    { type: "function", function: { name: "a", description: "x".repeat(500) } },
+    { type: "function", function: { name: "a", description: "dup" } },
+    { name: "b", description: "old shape" },
+    { nope: true },
+  ]
+  const out = TB.normalizeClientTools(many, { descCap: 10 })
+  assert.equal(out.length, 2)
+  assert.equal(out[0].name, "a")
+  assert.equal(out[0].description.length, 10)
+  assert.equal(out[1].name, "b")
+  assert.equal(TB.normalizeClientTools(many, { maxTools: 1 }).length, 1)
+  assert.equal(TB.normalizeClientTools(null).length, 0)
+})
+
+test("toolbridge: 桥接段含全部工具名与格式约定", () => {
+  const s = TB.bridgeSystemSection(BRIDGE_TOOLS)
+  for (const n of ["read", "edit", "pwsh"]) assert.ok(s.includes(n), `缺工具名 ${n}`)
+  assert.ok(s.includes('"tool"') && s.includes('"args"'), "缺动作格式约定")
+})
+
+test("toolbridge: parseAction 认围栏/夹带/裸 JSON，幻觉工具名丢弃", () => {
+  const known = ["read", "edit", "pwsh"]
+  const mk = (tool, args) => JSON.stringify({ tool, args })
+  assert.deepEqual(TB.parseAction(mk("read", { path: "C:\\a.txt" }), known), { tool: "read", args: { path: "C:\\a.txt" } })
+  assert.deepEqual(TB.parseAction("```json\n" + mk("edit", { file: "x" }) + "\n```", known), { tool: "edit", args: { file: "x" } })
+  assert.deepEqual(TB.parseAction(`好的，我来创建文件。\n${mk("read", { path: "/x" })}`, known), { tool: "read", args: { path: "/x" } })
+  // 旧字段名 arguments 也要认
+  assert.deepEqual(TB.parseAction(JSON.stringify({ tool: "read", arguments: { path: "y" } }), known), { tool: "read", args: { path: "y" } })
+  // 工具名不在客户端定义里 ⇒ 丢弃，当普通文本
+  assert.equal(TB.parseAction(mk("hack_the_planet", {}), known), null)
+  assert.equal(TB.parseAction("普通回答，没有 JSON。", known), null)
+  assert.equal(TB.parseAction("", known), null)
+  // args 不是对象 ⇒ 归一成 {}
+  assert.deepEqual(TB.parseAction(JSON.stringify({ tool: "read", args: "oops" }), known).args, {})
+})
+
+test("toolbridge: tool_calls 响应形状（非流式 + 流式）", async () => {
+  const act = { tool: "edit", args: { file: "a.md", content: "hi" } }
+  const j = await (await TB.toolCallJsonResponse({ model: "m", action: act })).json()
+  const tc = j.choices[0].message.tool_calls[0]
+  assert.equal(j.choices[0].finish_reason, "tool_calls")
+  assert.equal(tc.function.name, "edit")
+  assert.equal(JSON.parse(tc.function.arguments).file, "a.md")
+  assert.equal(tc.type, "function")
+
+  const sse = await TB.toolCallSseResponse({ model: "m", action: act }).text()
+  assert.ok(sse.includes('"tool_calls"'))
+  assert.ok(sse.includes('"finish_reason":"tool_calls"'))
+  assert.ok(sse.endsWith("data: [DONE]\n\n"))
+  // 流式帧里能完整还原参数
+  const argFrames = [...sse.matchAll(/data: (.*)/g)].map((m) => m[1])
+    .filter((s) => s !== "[DONE]").map((s) => JSON.parse(s))
+    .flatMap((f) => f.choices[0].delta.tool_calls ?? []).map((t) => t.function?.arguments ?? "").join("")
+  assert.equal(JSON.parse(argFrames).content, "hi")
+})
+
+test("toolbridge: 普通文本最终答复（非流式 + 流式）", async () => {
+  const j = await (await TB.contentJsonResponse({ model: "m", content: "做完了" })).json()
+  assert.equal(j.choices[0].message.content, "做完了")
+  assert.equal(j.choices[0].finish_reason, "stop")
+  const sse = await TB.contentSseResponse({ model: "m", content: "0123456789", chunkSize: 4 }).text()
+  const joined = [...sse.matchAll(/data: (.*)/g)].map((m) => m[1])
+    .filter((s) => s !== "[DONE]").map((s) => JSON.parse(s))
+    .map((f) => f.choices[0].delta.content ?? "").join("")
+  assert.equal(joined, "0123456789")
+  assert.ok(sse.includes('"finish_reason":"stop"'))
+})
+
+// 端到端：模型回动作 JSON ⇒ 网关层必须产出标准 tool_calls；模型回文本 ⇒ 普通答复
+test("契约: 本地工具桥端到端（动作→tool_calls，文本→答复）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    const payload = JSON.parse(init.body)
+    const bridged = String(payload.state?.system_prompt ?? "").includes("本地工具桥")
+    if (bridged) {
+      // 带工具 ⇒ 桥接段进了 system_prompt（r1/r2）；纯聊天（r3）没有
+      assert.ok(true)
+    }
+    const last = payload.messages[payload.messages.length - 1]?.content ?? ""
+    // 带工具：原始请求 ⇒ 动作 JSON，工具结果 ⇒ 总结；纯聊天 ⇒ 普通自我介绍
+    const text = bridged
+      ? (last.includes("执行结果") ? "文件已创建，任务完成。" : '{"tool":"read","args":{"path":"D:/tmp/x.md"}}')
+      : "你好，我是 MusicBuddy"
+    return new Response(sseOf(text), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = BRIDGE_TOOLS
+    // 第一轮：带工具的请求 → tool_calls
+    const r1 = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s1" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md" }], tools, stream: false }),
+    })
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].finish_reason, "tool_calls", `实际: ${JSON.stringify(j1).slice(0, 400)}`)
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, "read")
+    // 第二轮：工具结果回传 → 普通答复，且上游收到的是工具结果而非原始请求
+    const r2 = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s1" },
+      body: JSON.stringify({
+        model: "m", stream: false, tools,
+        messages: [
+          { role: "user", content: "帮我看看 D:/tmp/x.md" },
+          { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"D:/tmp/x.md"}' } }] },
+          { role: "tool", tool_call_id: "c1", name: "read", content: "# 标题\n正文" },
+        ],
+      }),
+    })
+    const j2 = await r2.json()
+    assert.equal(j2.choices[0].finish_reason, "stop", `实际: ${JSON.stringify(j2).slice(0, 200)}`)
+    assert.match(j2.choices[0].message.content, /任务完成/)
+    // 纯聊天（不带 tools）不受桥接影响
+    const r3 = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s2" },
+      body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "你好" }] }),
+    })
+    assert.match((await r3.json()).choices[0].message.content, /你好|好/)
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
 })
 
 test("parseAguiSSE: 解析多帧", async () => {

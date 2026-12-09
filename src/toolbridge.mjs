@@ -1,0 +1,186 @@
+// 本地工具桥：让 MusicBuddy 真正驱动**客户端（DSH）自己的工具**。
+//
+// 背景（2026-12-09 实测）：上游是封闭 agent，**完全忽略客户端传来的 tools**，
+// 只跑它自己的 skill_load/websearch。所以把 DSH 的工具原样转发没用，剥掉又导致
+// 「musicbuddy 只能聊天、不能动本地文件」。
+//
+// 缺的那块不是上游能力，而是**翻译**：上游只会输出文本，不会发 OpenAI tool_calls。
+// 本模块把「文本里的动作意图」翻译成标准 OpenAI tool_calls 交回宿主执行：
+//
+//   DSH(带真实工具定义) ──tools──▶ 插件
+//     插件把工具清单写进 system_prompt，并约定动作格式：
+//       需要工具时只输出 {"tool":"<客户端工具名>","args":{...}}
+//     上游回文本 → parseAction 识别动作
+//       ├─ 动作命中客户端工具 ⇒ 返回标准 tool_calls（finish_reason: tool_calls）
+//       │    ⇒ DSH 自己执行（自带权限/沙箱/差异展示），把结果发回来
+//       └─ 普通文本 ⇒ 原样作为最终答复
+//
+// 本地执行权留在宿主：插件不碰文件系统，权限/审批/撤销全走 DSH 原有机制。
+// 这也是为什么工具名必须**取自客户端真实定义**——模型幻觉出来的名字直接丢弃。
+
+const DEFAULT_MAX_TOOLS = 60
+const DEFAULT_DESC_CAP = 160
+
+/** OpenAI tools 数组 → [{name, description}]（保序、去重、截断） */
+export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
+  const out = []
+  const seen = new Set()
+  for (const t of Array.isArray(tools) ? tools : []) {
+    const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
+    const name = String(f?.name ?? "").trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    const desc = String(f?.description ?? "").replace(/\s+/g, " ").slice(0, descCap)
+    out.push({ name, description: desc })
+    if (out.length >= maxTools) break
+  }
+  return out
+}
+
+/** 拼进 state.system_prompt 的桥接段。放在客户端 system 之后，不参与截断。 */
+export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
+  const list = normalizeClientTools(clientTools, { maxTools, descCap })
+  const names = list.map((t) => `- ${t.name}${t.description ? `：${t.description}` : ""}`).join("\n")
+  return [
+    "# 本地工具桥（必须遵守）",
+    "你可以操作客户端的真实本地工具（文件读写、命令等，由客户端执行并回传结果）。可用工具：",
+    names || "（本次没有可用工具）",
+    "",
+    "规则：",
+    "1. 需要工具时，**只输出一个 JSON 对象**，不要任何其他文字：{\"tool\":\"<上面列表里的工具名>\",\"args\":{参数按工具定义}}",
+    "2. 工具名必须与上面列表完全一致；不确定的工具不要编造。",
+    "3. 客户端执行后会把结果发回来；看到结果后继续下一步，或在任务完成时输出普通文字总结。",
+    "4. 最终答复必须是普通文字，不要 JSON。",
+  ].join("\n")
+}
+
+/**
+ * 从上游文本里提取动作。只认**客户端真实存在**的工具名；
+ * 兼容 ```json 围栏、前后夹带说明文字两种常见形态。
+ */
+export function parseAction(text, knownNames) {
+  const s = String(text ?? "")
+  if (!s.trim()) return null
+  const known = new Set(Array.isArray(knownNames) ? knownNames.map(String) : [])
+  const tryParse = (raw) => {
+    try {
+      const o = JSON.parse(raw)
+      if (!o || typeof o !== "object" || Array.isArray(o)) return null
+      const name = String(o.tool ?? o.name ?? "")
+      if (!name || !known.has(name)) return null
+      const args = (o.args && typeof o.args === "object" && !Array.isArray(o.args)) ? o.args
+        : (o.arguments && typeof o.arguments === "object" && !Array.isArray(o.arguments)) ? o.arguments
+        : {}
+      return { tool: name, args }
+    } catch { return null }
+  }
+  // 1) 整段就是 JSON
+  const direct = tryParse(s.trim())
+  if (direct) return direct
+  // 2) 围栏块
+  for (const m of s.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) {
+    const a = tryParse(m[1].trim())
+    if (a) return a
+  }
+  // 3) 文本里嵌的第一个 JSON 对象（粗粒度花括号配对）
+  const start = s.indexOf("{")
+  if (start >= 0) {
+    let depth = 0, inStr = false, esc = false
+    for (let i = start; i < s.length; i++) {
+      const c = s[i]
+      if (inStr) {
+        if (esc) esc = false
+        else if (c === "\\") esc = true
+        else if (c === '"') inStr = false
+        continue
+      }
+      if (c === '"') inStr = true
+      else if (c === "{") depth++
+      else if (c === "}") {
+        depth--
+        if (depth === 0) {
+          const a = tryParse(s.slice(start, i + 1))
+          if (a) return a
+          break
+        }
+      }
+    }
+  }
+  return null
+}
+
+const nowSec = () => Math.floor(Date.now() / 1000)
+
+/** 动作 → 标准 OpenAI tool_calls 非流式响应（宿主自己执行工具） */
+export function toolCallJsonResponse({ model, action, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
+  const callId = `call_${Math.random().toString(36).slice(2, 10)}`
+  const body = {
+    id, object: "chat.completion", created: nowSec(), model,
+    choices: [{
+      index: 0,
+      message: {
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: callId, type: "function",
+          function: { name: action.tool, arguments: JSON.stringify(action.args ?? {}) },
+        }],
+      },
+      finish_reason: "tool_calls",
+    }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  }
+  return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+}
+
+/** 动作 → 标准 OpenAI tool_calls 流式响应 */
+export function toolCallSseResponse({ model, action, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
+  const callId = `call_${Math.random().toString(36).slice(2, 10)}`
+  const args = JSON.stringify(action.args ?? {})
+  const frames = [
+    { delta: { role: "assistant", tool_calls: [{ index: 0, id: callId, type: "function", function: { name: action.tool, arguments: "" } }] }, finish_reason: null },
+    { delta: { tool_calls: [{ index: 0, function: { arguments: args } }] }, finish_reason: null },
+    { delta: {}, finish_reason: "tool_calls" },
+  ]
+  const enc = new TextEncoder()
+  const stream = new ReadableStream({
+    start(c) {
+      for (const f of frames) {
+        c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, ...f }] })}\n\n`))
+      }
+      c.enqueue(enc.encode("data: [DONE]\n\n"))
+      c.close()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } })
+}
+
+/** 普通文本 → 非流式最终答复 */
+export function contentJsonResponse({ model, content, id = `chatcmpl-${Math.random().toString(36).slice(2)}` }) {
+  const body = {
+    id, object: "chat.completion", created: nowSec(), model,
+    choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  }
+  return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+}
+
+/** 普通文本 → 流式最终答复（切成几段，宿主逐段渲染） */
+export function contentSseResponse({ model, content, id = `chatcmpl-${Math.random().toString(36).slice(2)}`, chunkSize = 24 }) {
+  const text = String(content ?? "")
+  const pieces = []
+  for (let i = 0; i < text.length; i += chunkSize) pieces.push(text.slice(i, i + chunkSize))
+  if (!pieces.length) pieces.push("")
+  const enc = new TextEncoder()
+  const stream = new ReadableStream({
+    start(c) {
+      for (const p of pieces) {
+        c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta: { content: p }, finish_reason: null }] })}\n\n`))
+      }
+      c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`))
+      c.enqueue(enc.encode("data: [DONE]\n\n"))
+      c.close()
+    },
+  })
+  return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } })
+}
