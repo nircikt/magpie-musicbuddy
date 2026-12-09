@@ -1593,6 +1593,39 @@ test("SSE: 2MB 单帧按 1KB 切片不再 O(n²)（大帧优化）", async () =>
 })
 
 // ─── 上游单条用户消息 ~1 万字符硬上限（2026-12-09 实测：9503→200，10503→400 audit_blocked）───
+// ─── DSH 在真实用户消息后追加 <system-reminder> user 消息（指令/会话/技能/时间戳）───
+// 取「最后一条 user」会取到时间戳 reminder ⇒ 模型没收到指令，回打招呼（2026-12-09 22:01 真实故障）。
+test("选条: 跳过 <system-reminder> user 消息，取真实用户输入", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "system", content: "系统指令" },
+      { role: "user", content: "你能读取修改本地文件嘛" },
+      { role: "user", content: "<system-reminder> The following instructions are ACTIVE and MANDATORY for this session.</system-reminder>" },
+      { role: "user", content: "<system-reminder> Current working directory: D:\\test. Current file policy: danger-full-access.</system-reminder>" },
+      { role: "user", content: "Time sampled while preparing turn 1, step 1: 2026-12-09T21:58:58+08:00[Asia/Singapore] Browser time zone: Asia/Singapore." },
+    ],
+  }
+  const out = openaiToAgui(body, "tid", "m")
+  assert.equal(out.messages.length, 1)
+  assert.ok(out.messages[0].content.includes("你能读取修改本地文件嘛"), `实际: ${out.messages[0].content.slice(0, 120)}`)
+  assert.ok(!out.messages[0].content.includes("system-reminder"), "reminder 不应被转发")
+  assert.ok(!out.messages[0].content.includes("Time sampled"), "时间戳不应被转发")
+})
+
+test("选条: 全是 reminder 时退回最后一条 user（不炸）", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "user", content: "<system-reminder> instructions </system-reminder>" },
+      { role: "user", content: "<system-reminder> another reminder </system-reminder>" },
+    ],
+  }
+  const out = openaiToAgui(body, "tid", "m")
+  assert.equal(out.messages.length, 1)
+  assert.ok(out.messages[0].content.includes("another reminder"))
+})
+
 test("上限: capForUpstream 截断并标注，不超原样", () => {
   assert.equal(C.capForUpstream("短", 8000), "短")
   const big = "x".repeat(20000)

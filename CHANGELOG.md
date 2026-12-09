@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.2
+
+### Fixed —— 第一条指令被 DSH 注入消息顶掉，模型没收到就打招呼
+- 现象：DSH 会话第一条用户指令发出后，模型回「我是 MusicBuddy…刚才好像没收到你的
+  具体需求」+ 能力菜单打招呼；第二轮同样的问题又答对了。
+- 根因（session-1c384921 转录实证）：DSH 在真实用户消息**后面**追加多条 user 形态的
+  harness 注入消息（`<system-reminder>` 激活指令/会话信息/技能目录/时间戳）。
+  `openaiToAgui` 取「最后一条 user」时取到了时间戳 reminder，真正的指令根本没发给模型。
+- 修复：选条时跳过 harness 注入形态的 user 消息（`<system-reminder>` 开头 /
+  `Time sampled while preparing turn` / `Elapsed since the preceding` /
+  `Browser time zone for this request`）；全是注入消息才退回最后一条 user。
+- 回归：2 条新单测（注入消息序列选真实输入 / 全 reminder 退化不炸），全量 101/101 绿。
+
 ## 0.2.1a（commit d4ae36d）
 
 ### Fixed —— 被问权限时模型否认自己有文件能力

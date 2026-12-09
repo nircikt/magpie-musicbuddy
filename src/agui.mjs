@@ -206,10 +206,29 @@ export function openaiToAgui(body, threadId, modelId) {
   //   发全量历史对上游没有任何收益（它只读最后一条），只有污染。
   //   所以这里只挑最后一条 role==="user" 的原生用户消息；
   //   找不到时退化为最后一条非 system 消息（纯工具结尾的极端情况）。
+  //
+  //   ⚠ 2026-12-09 22:01 补丁：DSH 会在真实用户消息**后面**追加多条
+  //   `<system-reminder>` 形态的 user 消息（激活指令/会话信息/技能目录/时间戳）。
+  //   若照旧取「最后一条 user」，会取到时间戳 reminder，真正的用户指令根本
+  //   没发给模型 ⇒ 模型回「刚才好像没收到你的具体需求」+ 打招呼（真实故障）。
+  //   所以先跳过纯 reminder 的 user 消息；全是 reminder 才退回最后一条 user。
+  const isReminder = (m) => {
+    const s = flattenContent(m?.content).trim()
+    return s.startsWith("<system-reminder")
+      || s.startsWith("Time sampled while preparing turn")
+      || s.startsWith("Elapsed since the preceding")
+      || s.startsWith("Browser time zone for this request")
+  }
   let picked = null
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
-    if (m && m.role === "user") { picked = m; break }
+    if (m && m.role === "user" && !isReminder(m)) { picked = m; break }
+  }
+  if (!picked) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i]
+      if (m && m.role === "user") { picked = m; break }
+    }
   }
   if (!picked) {
     for (let i = messages.length - 1; i >= 0; i--) {
