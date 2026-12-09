@@ -262,6 +262,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
     const bridgeOn = clientTools.length > 0 && magpie?.option?.(PROVIDER, "local-tools") !== false
     if (bridgeOn) {
       aguiBody.state.system_prompt = `${aguiBody.state.system_prompt ?? ""}\n\n${bridgeSystemSection(clientTools)}`.trim()
+      // ⚠ 实测（0.1.9 首版端到端）：约定只写 system_prompt 时模型不理会
+      //   （「我无法读取本机磁盘路径」）。上游每轮**必读**最后一条用户消息，
+      //   所以动作约定必须同时附在用户消息里才可靠。
+      const note = bridgeSystemSection(clientTools)
+      const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
+      if (lastMsg?.role === "user") {
+        lastMsg.content = `${lastMsg.content}\n\n${note}`
+      }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
       //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
       //   所以：最后一条 user 之后出现 tool 结果 ⇒ 本轮发**合并后的工具结果**。
@@ -280,7 +288,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}) => {
         aguiBody.messages = [{
           id: `toolturn_${Date.now()}`,
           role: "user",
-          content: `${sections.join("\n\n")}\n\n请根据结果继续：需要下一步就再输出一个动作 JSON；任务已完成就输出普通文字总结，不要再输出 JSON。`,
+          content: `${sections.join("\n\n")}\n\n请根据结果继续：需要下一步就再输出一个动作 JSON；任务已完成就输出普通文字总结，不要再输出 JSON。\n\n${note}`,
         }]
       }
     }
