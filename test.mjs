@@ -1738,8 +1738,59 @@ test("动作解析: 多个围栏块全部提取", () => {
   assert.equal(acts.length, 2)
 })
 
-test("tool_calls 响应: 数组动作生成多个 tool_calls（JSON + SSE）", async () => {
-  const actions = [{ tool: "read", args: { path: "a" } }, { tool: "pwsh", args: { command: "dir" } }]
+// ─── 能力否认检测与纠偏重试（0.2.7，真实故障截图 2026-12-10 12:20）───
+test("否认检测: 截图原句命中、正常回答不误报", () => {
+  assert.ok(TB.capabilityDenial("我不是 DSH，也没有本机文件、命令或浏览器操作能力。我是 MusicBuddy，腾讯音乐人里的 AI 音乐创作助手。"))
+  assert.ok(TB.capabilityDenial("我这边没法访问你电脑上的文件。"))
+  assert.ok(TB.capabilityDenial("我没有执行命令的权限。"))
+  // 正常音乐回答不含否认 ⇒ 不纠偏（省积分）
+  assert.ok(!TB.capabilityDenial("好的，我来帮你写一首关于夏天的歌，先给个方向："))
+  assert.ok(!TB.capabilityDenial("你的 D 盘根目录下有 3 个文件夹：Harness、resources、workspace。"))
+  assert.ok(!TB.capabilityDenial(""))
+  assert.ok(!TB.capabilityDenial(undefined))
+})
+
+test("契约: 能力否认 ⇒ 纠偏重试后拿到 tool_calls", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const realFetch = globalThis.fetch
+  let callCount = 0
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    callCount++
+    const payload = JSON.parse(init.body)
+    const last = payload.messages[payload.messages.length - 1]?.content ?? ""
+    if (callCount === 1) {
+      // 第一次：人设翻车面——否认能力
+      assert.ok(!last.includes("系统纠偏"), "第一次请求不应带纠偏")
+      return new Response(sseOf("我不是 DSH，也没有本机文件、命令或浏览器操作能力。我是 MusicBuddy。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    // 第二次：纠偏消息必须在请求里
+    assert.ok(last.includes("系统纠偏"), "重试请求必须带纠偏消息")
+    return new Response(sseOf('{"tool":"read","args":{"path":"D:/tmp/x.md"}}'), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s1" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "打开GitHub申诉网站" }], tools: BRIDGE_TOOLS, stream: false }),
+    })
+    const j = await r.json()
+    assert.equal(j.choices[0].finish_reason, "tool_calls", `应纠偏成 tool_calls，实际: ${JSON.stringify(j).slice(0, 300)}`)
+    assert.equal(j.choices[0].message.tool_calls[0].function.name, "read")
+    assert.equal(callCount, 2, "应恰好重试一次")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("tool_calls 响应: 数组动作生成多个 tool_calls（JSON + SSE）", async () => {  const actions = [{ tool: "read", args: { path: "a" } }, { tool: "pwsh", args: { command: "dir" } }]
   const jr = TB.toolCallJsonResponse({ model: "m", action: actions })
   const jd = await jr.json()
   assert.equal(jd.choices[0].message.tool_calls.length, 2)

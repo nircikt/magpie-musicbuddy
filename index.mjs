@@ -27,7 +27,7 @@ import {
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
@@ -437,16 +437,61 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     const sid = sessionID || conversationKey
     if (bridgeOn) {
       // 桥接必须先聚合全文才能识别动作（流式逐段没法判断）
-      const agg = await translateAguiJson(upstream, { model, sessionID: sid })
-      const doc = await agg.json().catch(() => null)
+      const toolNames = normalizeClientTools(clientTools).map((t) => t.name)
+      const aggregate = async (resp) => {
+        const agg = await translateAguiJson(resp, { model, sessionID: sid })
+        return agg.json().catch(() => null)
+      }
+      const doc = await aggregate(upstream)
       if (!doc || doc.error) {
         return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, { status: doc?.error?.status ?? 502 })
       }
-      const content = String(doc?.choices?.[0]?.message?.content ?? "")
-      const actions = parseActions(content, normalizeClientTools(clientTools).map((t) => t.name))
+      let content = String(doc?.choices?.[0]?.message?.content ?? "")
+      let actions = parseActions(content, toolNames)
       if (actions.length) {
         log(`本地工具桥：模型请求执行 ${actions.map((a) => a.tool).join(", ")}`, "info")
         return wantStream ? toolCallSseResponse({ model, action: actions, usage: doc?.usage }) : toolCallJsonResponse({ model, action: actions, usage: doc?.usage })
+      }
+      // ⚠ 人设掷硬币输掉的面（0.2.7，真实故障截图）：模型自称 MusicBuddy 并否认
+      //   工具能力。纠偏重试一次（一次封顶）：翻车率 p ⇒ ~p²。
+      //   ⚠ 必须换**全新 thread**：旧 thread 里模型记得自己刚否认过，会加倍嘴硬
+      //   （实测同 thread 纠偏得到「我仍然是 MusicBuddy…反复发送不会改变」）。
+      //   重试失败则优雅降级——返回第一次的回答，总比报错好。
+      if (capabilityDenial(content)) {
+        log("本地工具桥：检测到能力否认，换新 thread 纠偏重试", "warn")
+        try {
+          const freshThread = await createSession(creds.token,
+            { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION },
+            creds.accountId, upstreamFetch, signal)
+          aguiBody.threadId = freshThread
+          aguiBody.messages[0].content = capForUpstream(
+            `${aguiBody.messages[0].content}\n\n${DENIAL_CORRECTION}`, MAX_FORWARDED_USER_CHARS)
+          const up2 = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
+            method: "POST",
+            headers: mbHeaders(creds.token, creds.accountId),
+            body: JSON.stringify(aguiBody),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
+            redirect: "error",
+          }, { signal })
+          if (up2.ok) {
+            const doc2 = await aggregate(up2)
+            if (doc2 && !doc2.error) {
+              const c2 = String(doc2.choices?.[0]?.message?.content ?? "")
+              const a2 = parseActions(c2, toolNames)
+              if (a2.length) {
+                log(`本地工具桥：纠偏后请求执行 ${a2.map((a) => a.tool).join(", ")}`, "info")
+                // 后续轮次续在干净 thread 上（旧 thread 已被否认记忆污染）
+                threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
+                return wantStream ? toolCallSseResponse({ model, action: a2, usage: doc2?.usage }) : toolCallJsonResponse({ model, action: a2, usage: doc2?.usage })
+              }
+              if (!capabilityDenial(c2)) {
+                content = c2
+                threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
+                doc2.usage && (doc.usage = doc2.usage)
+              }
+            }
+          }
+        } catch { /* 重试失败：返回第一次回答 */ }
       }
       return wantStream ? contentSseResponse({ model, content, usage: doc?.usage }) : contentJsonResponse({ model, content, usage: doc?.usage })
     }
