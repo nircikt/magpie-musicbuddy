@@ -17,14 +17,17 @@ import { mbFetch, mbHeaders } from "./credential.mjs"
 
 const PAGE_MOST = 100
 
-/** 厂商时间字符串 → 是否是今天（按本机时区判断，厂商与用户同时区） */
-function isToday(occurredTime, now = new Date()) {
+/** 厂商时间字符串 → 是否是今天。
+ *  ⚠ 日界必须按**北京时间**（厂商 occurredTime 是北京本地时间，checkin/insights 同口径）。
+ *  第七轮实证：按本机 getFullYear/getMonth/getDate 判断时，UTC 机器在北京 00:00–08:00
+ *  之间会把「今天」算成昨天（漏记今日消耗），UTC+9 以东机器则反向提前计日 ——
+ *  与签到的 Asia/Shanghai 日界不一致。中国无夏令时，+8h 后取 UTC 日期即北京日期。
+ *  导出仅供测试：日界口径回归。 */
+export function isToday(occurredTime, now = new Date()) {
   const s = String(occurredTime ?? "")
   if (s.length < 10) return false
-  const y = now.getFullYear()
-  const m = String(now.getMonth() + 1).padStart(2, "0")
-  const d = String(now.getDate()).padStart(2, "0")
-  return s.startsWith(`${y}-${m}-${d}`)
+  const bj = new Date(now.getTime() + 8 * 3600_000)
+  return s.startsWith(bj.toISOString().slice(0, 10))
 }
 
 /**

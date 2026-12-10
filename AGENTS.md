@@ -87,6 +87,8 @@ node scripts/contract-diff.mjs   # magpie 升级后比对内嵌契约
 | 没有 sessionID | `accountId\u0000hash(首条用户消息)` |
 | 两个都没有 | 每次新建会话（等于失忆） |
 
+**sessionID 从哪来（陷阱 #105）**：上表第一行的 `x-musicbuddy-session-id` 是 **magpie agent 会话**经 `chat.headers` 钩子注入的内部 sessionID，**不是**裸网关 curl 自带的客户端头。provider 配置无 `passHeaders`，网关不转发任意客户端自定义头；裸 curl 无 magpie session → 钩子提前返回 → `sessionID=""` → 落兜底键。所以**裸网关单消息 + 自定义 session 头做记忆探针会逐轮分叉失忆，是探针伪影不是回归**；记忆探针须用全量历史法（首条 user 恒定）或真实 agent 会话。
+
 **为什么不能简单共用 `default`**：多个无关对话会落到同一个 thread，上下文互相污染，
 等于把 A 会话的内容带进 B。
 

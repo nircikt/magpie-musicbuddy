@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.21 — 第七轮 backlog 清算（时区口径 / 缓存写回竞态 / WAF 一致性 / 死代码）
+
+第七轮系统性清算前六轮累积的「存疑无实证」backlog，逐项 mock 构造实证（全 mock、零真实上游）。修 5 项、查证排除 2 项：
+
+- **P2 daily-usage 日界时区口径**：isToday 按本机 getFullYear/getMonth/getDate 判断，厂商 occurredTime 却是北京时间 —— TZ=UTC/America/New_York 实证北京 00:00–08:00 之间「今日消耗」漏记（与签到 Asia/Shanghai 日界不一致），TZ=Australia/Sydney 实证反向提前计日。统一改北京日界（+8h 取 UTC 日期，中国无夏令时），四时区探针修后全一致。
+- **P2 usageCache/dailyCache 重登写回竞态**：在途 usage pending 期间重登（forgetAccount）清缓存，resolve 后无条件 set 把旧 token 余额/失败/今日消耗写回 ⇒ 新登录 30s/5s/60s 内吃旧值。成功/失败/daily 三处写回加 threadFor 同款守卫（仅本 pending 仍是登记的那个才落缓存）。
+- **P2 modelCache 重登写回竞态 + expired 误删新 pending**：在途 models pending 期间同 token 重登，失败兜底写回 ⇒ 新登录 30s 内吃陈旧兜底不重拉；expired 出口无条件 delete 还会删掉重登后新调用登记的 pending（并发去重失效、双打上游）。两处写回 + delete 加同款守卫。
+- **P2 纠偏重试 threadSet 重登竞态**：否认纠偏子请求（createSession+二次 chat）在途时重登，两处 threadSet 把旧 token 建的 freshThread 写回 ⇒ 新 token 下一轮命中旧会话。新增 globalThis.__mbAuthEpoch 重登代际（forgetAccount/refresh 时 +1），请求开始记代、写回前核对（无 pending 登记的异步写回用代际守卫）。
+- **P3 非流式桥动作放行漏清 WAF**：200 JSON 桥动作分支在 clearWaf 之前返回，hits 连击计数不复位 ⇒ 下次 WAF 命中冷却翻倍，违反「成功一次即清零」。clearWaf 移到桥分支之前（文本/SSE/动作三路同口径）。
+- **查证排除（非问题）**：① errorFrame type 硬编码 upstream_error —— ERROR-CODES v1 §5/§6 的固定帧格式与最小模板本就硬编码该 type（宿主判据是 status，程序判据是 code，type 只是厂商类别位）；契约基线 7308 行无任何 error.type 消费点。② pending 条目无 at 的 NaN 短路 —— 行为正确但脆弱，显式化：pending 判断前移 + TTL 检查加 Number.isFinite(hit.at)，行为不变（asked/refresh 加入在途、TTL、单飞均有回归锁定）。
+- **死代码删除**：credential sendSms/mobileLogin/qqExchange/wxExchange 全仓库零引用（含测试/导出面），与 0.2.13 删 dailyGrant 同口径删除；端点事实存档在注释与 constants.mjs（短信登录强制腾讯滑块，纯文本 prompt 走不通，登录一律走浏览器路径）。
+
+测试 219 → 228（+9：8 项红绿回归 + 1 项 pending 语义保持锁定）。check.mjs 全绿；改动文件 U+FFFD/BOM/NUL 零。
+
 ## 0.2.20 — 第六轮全面自检（thread 重登竞态 / 签到跨零点）
 
 第六轮代码猎查（insights 领奖/过期、钩子 fetch 注入一致性、errors 出口全覆盖、threadCache 并发写、非流式桥动作形状）+ 真机 4 探针（付费 3 次：同 session 三轮记忆；零 token：并发 8 路、异常头、洞察只读）。修 2 项：

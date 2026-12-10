@@ -147,6 +147,12 @@ const usageCache = (globalThis.__mbUsageCache ??= new Map())   // key -> { at, t
 const dailyCache = (globalThis.__mbDailyCache ??= new Map())   // key -> { at, value }  今日消耗（翻页取，比余额贵）
 const DAILY_TTL_MS = 60_000
 
+// 重登代际（第七轮）：accountId -> 代数，forgetAccount/refresh 时 +1。
+// 纠偏重试这类**没有 pending 登记**的异步写回，无法用「pending 仍是登记的那个」做守卫，
+// 用代际判断：请求开始时记一代，写回时代数变了（期间发生过重登）就不写。
+// 挂 globalThis 与四缓存同口径（多实例共用同一份代际）。
+const authEpoch = (globalThis.__mbAuthEpoch ??= new Map())
+
 // ── AG-UI 会话缓存 ────────────────────────────────────────────────────────
 // 上限 500 条 + 30 分钟 TTL：会话 id 由上游签发，攒着不管就是内存泄漏，
 // 而且换账号后旧条目永远不会再被读到。
@@ -196,6 +202,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
   // 旧额度是旧账号的数。thread 的键是 `${accountId}\u0000${sessionID}`，分隔符是 NUL。
   const forgetAccount = (acc, token = "") => {
     if (!acc) return
+    // 代际 +1：在途的纠偏重试等异步写回据此放弃落缓存（第七轮）
+    authEpoch.set(acc, (authEpoch.get(acc) ?? 0) + 1)
     for (const k of [...threadCache.keys()]) if (k.startsWith(`${acc}\u0000`)) threadCache.delete(k)
     modelCache.delete(`${acc}|${String(token ?? "").slice(-8)}`)
     usageCache.delete(acc)
@@ -276,6 +284,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         CODES.missingAccount,
       )
     }
+
+    // 记下本请求开始时的重登代际：纠偏重试的 threadSet 写回前核对，
+    // 期间发生过重登（代际变了）就放弃写回 —— 旧 token 建的 thread 不许进新登录的缓存（第七轮）
+    const epochAtStart = authEpoch.get(creds.accountId) ?? 0
 
     let parsed
     try { parsed = typeof body === "string" ? JSON.parse(body) : body } catch {
@@ -512,6 +524,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             CODES.upstreamError,
           )
         }
+        // 真业务 JSON 放行 ⇒ 风控退避清零。⚠ 必须在桥动作分支**之前**清（第七轮）：
+        // 动作放行同样是成功业务响应，此前只在文本透传前清，动作路径漏清 ⇒
+        // hits 连击计数不复位，下次 WAF 命中冷却翻倍，违反「成功一次即清零」。
+        clearWaf()
         // 上游直接回了 OpenAI 形状的 JSON（新版可能支持）—— 原样透传
         // 桥接模式下仍要检查动作意图（罕见：上游直回 JSON 而非 SSE）
         if (bridgeOn) {
@@ -521,7 +537,6 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             return wantStream ? toolCallSseResponse({ model, action: act, usage: doc?.usage }) : toolCallJsonResponse({ model, action: act, usage: doc?.usage })
           }
         }
-        clearWaf() // 真业务 JSON 放行 ⇒ 风控退避清零
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
       }
       // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
@@ -587,13 +602,20 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               const a2 = parseActions(c2, toolNames, toolIndex)
               if (a2.length) {
                 log(`本地工具桥：纠偏后请求执行 ${a2.map((a) => a.tool).join(", ")}`, "info")
-                // 后续轮次续在干净 thread 上（旧 thread 已被否认记忆污染）
-                threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
+                // 后续轮次续在干净 thread 上（旧 thread 已被否认记忆污染）。
+                // ⚠ 纠偏子请求在途时可能发生重登（forgetAccount/refresh 已清缓存并 bump 代际）：
+                //   旧 token 建的 freshThread 不得写回，否则新 token 下一轮命中旧会话（第七轮实证竞态）
+                if ((authEpoch.get(creds.accountId) ?? 0) === epochAtStart) {
+                  threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
+                }
                 return wantStream ? toolCallSseResponse({ model, action: a2, usage: doc2?.usage }) : toolCallJsonResponse({ model, action: a2, usage: doc2?.usage })
               }
               if (!capabilityDenial(c2)) {
                 content = c2
-                threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
+                // 同上：重登代际变了就放弃写回（第七轮）
+                if ((authEpoch.get(creds.accountId) ?? 0) === epochAtStart) {
+                  threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
+                }
                 doc2.usage && (doc.usage = doc2.usage)
               }
             }
@@ -654,18 +676,23 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // refresh: true 是宿主明确要重新拉（用户点了刷新），必须吃一次上游
         const key = `${creds.accountId}|${creds.token.slice(-8)}`
         const hit = modelCache.get(key)
-        if (!refresh && hit && Date.now() - hit.at < (hit.failed ? MODEL_FAIL_TTL_MS : MODEL_TTL_MS)) return hit.models
+        // pending 条目没有 at/ttl：显式先认 pending，不靠 Date.now()-undefined=NaN 短路（第七轮项6）。
+        // refresh=true 也加入在途结果，避免并发双打（与 usage 的 asked 同口径）。
         if (hit?.pending) return hit.pending
+        if (!refresh && hit && Number.isFinite(hit.at) && Date.now() - hit.at < (hit.failed ? MODEL_FAIL_TTL_MS : MODEL_TTL_MS)) return hit.models
 
         const pending = (async () => {
           try {
             const models = await loadModels(creds.token, creds.accountId, upstreamFetch, signal)
             const out = Object.keys(models).length ? models : snapshotModels()
-            modelCache.set(key, { at: Date.now(), models: out })
+            // ⚠ 重登（forgetAccount）可能已在途时清掉本 key：只有本 pending 仍是登记的那个才写回，
+            //   否则旧登录时代的目录/兜底会顶掉重登后的新鲜读取（第七轮实证竞态，与 threadFor 同款守卫）
+            if (modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models: out })
             return out
           } catch (e) {
             if (e?.signIn === "expired") {
-              modelCache.delete(key)
+              // 只删自己登记的那个 pending：重登后新调用可能已登记新 pending，误删会让并发去重失效
+              if (modelCache.get(key)?.pending === pending) modelCache.delete(key)
               throw Object.assign(new Error(e.message), { signIn: "expired" })
             }
             log(`模型目录拉取失败：${e?.message ?? e}`, "warn")
@@ -675,8 +702,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             const fallback = given?.models ?? snapshotModels()
             try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
             try { fallback[Symbol.for("magpie.fellBackWhy")] = `MusicBuddy 模型目录拉取失败：${e?.message ?? e}` } catch {}
-            // 失败短 TTL：兜底表带 fellBack 标记缓存 30s，故障期宿主反复调钩子不再反复打上游
-            modelCache.set(key, { at: Date.now(), models: fallback, failed: true })
+            // 失败短 TTL：兜底表带 fellBack 标记缓存 30s，故障期宿主反复调钩子不再反复打上游。
+            // 同样只在「本 pending 仍是登记的那个」时写回（重登清缓存后不得写回陈旧兜底）
+            if (modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models: fallback, failed: true })
             return fallback
           }
         })()
@@ -799,6 +827,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 重登/换号时把该账号的 thread 缓存清掉：新 token 复用旧 threadId，
         // 上游会把它当成别人的会话。
         if (creds.accountId) {
+          // 与 forgetAccount 同口径：清 thread 的同时 bump 代际，
+          // 在途纠偏重试的 threadSet 据此放弃写回（第七轮）
+          authEpoch.set(creds.accountId, (authEpoch.get(creds.accountId) ?? 0) + 1)
           const prefix = `${creds.accountId}\u0000`
           for (const k of [...threadCache.keys()]) if (k.startsWith(prefix)) threadCache.delete(k)
         }
@@ -920,11 +951,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         if (cooling > 0) return { error: wafMessage(cooling), windows: [], signIn: "kept" }
         const uKey = `${creds.accountId || creds.uid}`
         const hit = usageCache.get(uKey)
-        if (!asked && hit && Date.now() - hit.at < hit.ttl) return hit.value
         // 并发单飞（与 models 同口径）：宿主画卡片与刷新额度并发时，同账号不能
         // 各打一遍 points/流水/user-info（读负载翻倍、放大限流面）。
         // asked（用户点刷新）也加入在途结果，避免并发双打。
+        // pending 条目没有 at/ttl：显式先认 pending，不靠 Date.now()-undefined=NaN 短路（第七轮项6）
         if (hit?.pending) return hit.pending
+        if (!asked && hit && Number.isFinite(hit.at) && Date.now() - hit.at < hit.ttl) return hit.value
         const pending = (async () => {
         try {
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CURRENT}`, {
@@ -959,7 +991,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             // asked（用户点了刷新）不吃缓存，否则点了没反应
             if (asked || !t || Date.now() - t.at > DAILY_TTL_MS) {
               const got = await todayConsumption(creds.token, creds.accountId, { signal })
-              if (got) { t = { at: Date.now(), value: got }; dailyCache.set(tKey, t) }
+              // 写回守卫（第七轮）：重登可能已在翻页在途时清掉 daily|acc 与 usage pending，
+              // 只有本 pending 仍是登记的那个才落缓存，旧 token 的消耗不得写回
+              if (got) { t = { at: Date.now(), value: got }; if (usageCache.get(uKey)?.pending === pending) dailyCache.set(tKey, t) }
               else t = null
             }
             if (t) todayWin = dailyUsageWindow({ spent: t.value.spent, balance: avail, truncated: t.value.truncated })
@@ -1030,11 +1064,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               { id: "referral-claim", label: "领邀请奖励" },
             ],
           }
-          usageCache.set(uKey, { at: Date.now(), ttl: USAGE_OK_MS, value: out })
+          // ⚠ 重登（forgetAccount）可能已在途时清掉本 key：只有本 pending 仍是登记的那个才写回，
+          //   否则旧 token 的余额会顶掉新登录的读取（第七轮实证竞态，与 threadFor 同款守卫）
+          if (usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_OK_MS, value: out })
           return out
         } catch (e) {
           const fail = { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
-          usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
+          // 失败结果同样守卫：重登后不得把旧登录时代的失败缓存回去
+          if (usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
           return fail
         }
         })()

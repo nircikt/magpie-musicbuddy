@@ -7,8 +7,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import {
   ORIGIN, API_BASE, LOGIN_URL, CLIENT_VERSION,
-  HEADER_TOKEN, P_SMS_SEND, P_MOBILE_LOGIN,
-  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, P_POINTS_CURRENT,
+  HEADER_TOKEN, P_USER_INFO, P_POINTS_CURRENT,
 } from "./constants.mjs"
 import { EXPIRED_CODES } from "./errors.mjs"
 
@@ -172,66 +171,15 @@ export async function verifyToken(token, accountId = "", fetchImpl, signal) {
   return { ok: true, creds: { token, uid, accountId: acc, displayName, source: "paste" } }
 }
 
-// ─── 手机验证码登录 ──────────────────────────────────────────────────────────
-/** 发送短信验证码。type: 34=登录, 35=绑定（前端字面量） */
-export async function sendSms(phone, { type = 34, ticket = "", randstr = "", countryCode = "+86", fetchImpl = fetch } = {}) {
-  const res = await fetchImpl(`${ORIGIN}${P_SMS_SEND}`, {
-    method: "POST",
-    headers: mbHeaders(null),
-    body: JSON.stringify({ phone, type, ticket, randstr, countryCode }),
-    signal: AbortSignal.timeout(20_000),
-  })
-  const { doc, ok, code } = await parseMb(res)
-  return { ok, doc, code }
-}
-
-/** 手机号 + 验证码登录 → token */
-export async function mobileLogin(phone, identifycode, { fetchImpl = fetch } = {}) {
-  const res = await fetchImpl(`${ORIGIN}${P_MOBILE_LOGIN}`, {
-    method: "POST",
-    headers: mbHeaders(null),
-    body: JSON.stringify({ phone, identifycode }),
-    signal: AbortSignal.timeout(20_000),
-  })
-  const { doc, ok, code, expired } = await parseMb(res)
-  // token 可能在 data.token / data / token；前端把响应 data 当字符串 token
-  const token = typeof doc?.data === "string" ? doc.data : String(doc?.data?.token ?? doc?.token ?? "")
-  if (!ok || !token) return { ok: false, reason: `登录失败（code ${code}）`, doc }
-  const creds = { token, uid: createHash("sha256").update(token).digest("hex").slice(0, 12), phone, displayName: phone, source: "sms" }
-  return { ok: true, creds, doc, expired }
-}
-
-// ─── QQ / 微信授权码换 token ─────────────────────────────────────────────────
-/** QQcode → token：POST /passport/v1/qqunion/login {code, redirectUri, namespace:"musicbuddy"} */
-export async function qqExchange(code, redirectUri, { fetchImpl = fetch } = {}) {
-  const res = await fetchImpl(`${ORIGIN}${P_QQ_LOGIN}`, {
-    method: "POST",
-    headers: mbHeaders(null),
-    body: JSON.stringify({ code, redirectUri, namespace: "musicbuddy" }),
-    signal: AbortSignal.timeout(20_000),
-  })
-  let doc
-  try { doc = await res.json() } catch { doc = null }
-  const token = typeof doc?.data === "string" ? doc.data : String(doc?.data?.token ?? "")
-  if (!token) return { ok: false, reason: `QQ 换票失败（HTTP ${res.status}）`, doc }
-  const creds = { token, uid: createHash("sha256").update(token).digest("hex").slice(0, 12), displayName: "", source: "qq" }
-  return { ok: true, creds, doc }
-}
-
-/** 微信快捷登录 code → token：GET /passport/v1/wx/quickAppLogin?code&loginType=1&tenant=musician&namespace=musicbuddy */
-export async function wxExchange(code, { fetchImpl = fetch } = {}) {
-  const url = new URL(`${ORIGIN}${P_WX_QUICK}`)
-  url.searchParams.set("code", code)
-  url.searchParams.set("loginType", "1")
-  url.searchParams.set("tenant", "musician")
-  url.searchParams.set("namespace", "musicbuddy")
-  const res = await fetchImpl(url.toString(), { headers: mbHeaders(null), signal: AbortSignal.timeout(20_000) })
-  let doc
-  try { doc = await res.json() } catch { doc = null }
-  const token = typeof doc?.data === "string" ? doc.data : String(doc?.data?.token ?? "")
-  if (!token) return { ok: false, reason: `微信换票失败（HTTP ${res.status}）`, doc }
-  const creds = { token, uid: createHash("sha256").update(token).digest("hex").slice(0, 12), displayName: "", source: "wechat" }
-  return { ok: true, creds, doc }
-}
+// ─── 短信/QQ/微信换票原语已删（0.2.21，第七轮）────────────────────────────────
+// sendSms / mobileLogin / qqExchange / wxExchange 全仓库零引用（含测试与导出面），
+// 与 0.2.13 删 dailyGrant 同口径：不留没有调用方、没有测试覆盖的登录代码路径。
+// 端点存档（逆向事实，常量仍在 constants.mjs）：
+//   · POST /openapi/musicbuddy/sms/verifycode/sendByPhoneVerify（type 34=登录 35=绑定）
+//     —— 强制腾讯滑块 ticket/randstr，纯文本 prompt 走不通（实测 010001「消息校验凭据不能为空」）
+//   · POST /openapi/musicbuddy/mobile/login {phone, identifycode}
+//   · POST /passport/v1/qqunion/login {code, redirectUri, namespace:"musicbuddy"}
+//   · GET  /passport/v1/wx/quickAppLogin?code&loginType=1&tenant=musician&namespace=musicbuddy
+// 手机号/QQ/微信登录一律走「浏览器登录」（隔离 Chromium 完成滑块后 CDP 抓 token）。
 
 export { LOGIN_URL }

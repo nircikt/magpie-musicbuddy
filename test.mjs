@@ -2977,3 +2977,424 @@ test("契约: 宿主 stream_options.include_usage 透传（非桥接与桥接流
     threadCache.clear()
   }
 })
+
+// ─── 第七轮：存疑 backlog 清算（时区口径 / 写回竞态 / WAF 一致性 / pending 语义） ───
+
+const jsonRes = (doc) => new Response(JSON.stringify(doc), { status: 200, headers: { "content-type": "application/json" } })
+const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+
+test("第七轮: isToday 统一北京日界（与 checkin/insights 同口径，非 UTC+8 机器实证）", () => {
+  const { isToday } = dailyUsage
+  // 时刻 = 北京 2026-12-11 00:30。UTC 机器的本地日期还是 12-10：
+  // 用「本地 getters 给 UTC 日期、getTime 给真实时刻」的假 now 精确模拟 UTC 机器的 Date。
+  const instant = Date.parse("2026-12-10T16:30:00Z")
+  const utcNow = { getTime: () => instant, getFullYear: () => 2026, getMonth: () => 11, getDate: () => 10 }
+  assert.equal(isToday("2026-12-11 00:10:00", utcNow), true, "北京已是 12-11，UTC 机器不得按本地 12-10 漏记今日消耗")
+  assert.equal(isToday("2026-12-10 23:50:00", utcNow), false, "北京已过零点，12-10 的记录不算今天")
+  // 反向：时刻 = 北京 2026-12-10 21:30，悉尼机器本地已是 12-11 ⇒ 不得把北京今天的记录判成昨天
+  const instant2 = Date.parse("2026-12-10T13:30:00Z")
+  const sydNow = { getTime: () => instant2, getFullYear: () => 2026, getMonth: () => 11, getDate: () => 11 }
+  assert.equal(isToday("2026-12-10 21:00:00", sydNow), true, "悉尼机器本地日期超前，不得漏记北京今天")
+  assert.equal(isToday("2026-12-11 00:10:00", sydNow), false, "北京还没到 12-11，不得提前计入")
+  // 真 Date：同一时刻在任何机器时区答案一致（修前 UTC/America 时区会红）
+  const real = new Date(instant)
+  assert.equal(isToday("2026-12-11 00:10:00", real), true)
+  assert.equal(isToday("2026-12-10 23:50:00", real), false)
+  // 短串/空值防御不回退
+  assert.equal(isToday("", real), false)
+  assert.equal(isToday(null, real), false)
+})
+
+test("第七轮: 重登与在途 usage 竞态——旧 token 余额不得写回（成功路径）", async () => {
+  WAF.resetWafForTest()
+  const usageCache = globalThis.__mbUsageCache
+  const dailyCache = globalThis.__mbDailyCache
+  usageCache.clear(); dailyCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let releaseOld
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    const tok = init?.headers?.["tme-header-token"] ?? ""
+    if (u.includes("/api/points/current") && tok === "OLDTOK9999") {
+      await new Promise((r) => { releaseOld = r })   // 挂起：模拟在途额度读取
+      return jsonRes({ code: "0", data: { availablePoints: 111 } })
+    }
+    if (u.includes("/api/points/current")) return jsonRes({ code: "0", data: { availablePoints: 222 } })
+    if (u.includes("/user/info")) return jsonRes({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    if (u.includes("/api/points/consumptions")) return jsonRes({ code: "0", data: { items: [] } })
+    return jsonRes({ code: "0", data: {} })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const u1 = p.auth.usage(async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9", uid: "9" } }))
+    await tick()
+    assert.ok(usageCache.get("9")?.pending, "在途 pending 应已登记")
+    // 重登（粘贴路径 callback → persist → forgetAccount）
+    const a = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
+    await a.callback("NEWTOK9999")
+    assert.ok(!usageCache.has("9"), "重登必须清掉在途 usage key")
+    releaseOld()
+    const old = await u1
+    assert.equal(old.balance, "111 积分")   // 在途结果本身仍交给它的调用方
+    assert.ok(!usageCache.has("9"), "在途 resolve 不得把旧 token 余额写回（否则新 token 30s 内读旧值）")
+    assert.ok(!dailyCache.has("daily|9"), "今日消耗缓存同样不得写回")
+    // 新 token 立刻读：必须打上游拿 222，不能吃 111
+    const u2 = await p.auth.usage(async () => ({ access: "token:NEWTOK9999", metadata: { token: "NEWTOK9999", accountId: "9", uid: "9" } }))
+    assert.equal(u2.balance, "222 积分")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    usageCache.clear(); dailyCache.clear()
+  }
+})
+
+test("第七轮: 重登与在途 usage 竞态——失败结果也不得写回", async () => {
+  WAF.resetWafForTest()
+  const usageCache = globalThis.__mbUsageCache
+  const dailyCache = globalThis.__mbDailyCache
+  usageCache.clear(); dailyCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let releaseOld
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    const tok = init?.headers?.["tme-header-token"] ?? ""
+    if (u.includes("/api/points/current") && tok === "OLDTOK9999") {
+      await new Promise((r) => { releaseOld = r })
+      throw new Error("上游抖动")
+    }
+    if (u.includes("/api/points/current")) return jsonRes({ code: "0", data: { availablePoints: 222 } })
+    if (u.includes("/user/info")) return jsonRes({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    if (u.includes("/api/points/consumptions")) return jsonRes({ code: "0", data: { items: [] } })
+    return jsonRes({ code: "0", data: {} })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const u1 = p.auth.usage(async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9", uid: "9" } }))
+    await tick()
+    assert.ok(usageCache.get("9")?.pending)
+    const a = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
+    await a.callback("NEWTOK9999")
+    releaseOld()
+    const old = await u1
+    assert.match(String(old.error), /额度读取失败/)
+    assert.ok(!usageCache.has("9"), "失败结果也不得在重登后写回（否则新登录 5s 内吃旧失败）")
+    const u2 = await p.auth.usage(async () => ({ access: "token:NEWTOK9999", metadata: { token: "NEWTOK9999", accountId: "9", uid: "9" } }))
+    assert.equal(u2.balance, "222 积分")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    usageCache.clear(); dailyCache.clear()
+  }
+})
+
+test("第七轮: 重登与在途 models 竞态——失败兜底不得写回", async () => {
+  WAF.resetWafForTest()
+  const modelCache = globalThis.__mbModelCache
+  modelCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let releaseOld, modelsCalls = 0
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("/agui/models")) {
+      modelsCalls++
+      if (modelsCalls === 1) {
+        await new Promise((r) => { releaseOld = r })
+        throw new Error("上游抖动")
+      }
+      return jsonRes({ ok: true, models: [{ id: "fresh-model", label: "新目录", category: "text", costMultiplier: 1 }] })
+    }
+    if (u.includes("/user/info")) return jsonRes({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    return jsonRes({ code: "0", data: { availablePoints: 1 } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const authOld = { access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9" } }
+    const key = `9|${"OLDTOK9999".slice(-8)}`
+    const given = { models: { kept: { id: "kept", name: "上一份好目录" } } }
+    const m1 = p.provider.models(given, { auth: authOld })
+    await tick()
+    assert.ok(modelCache.get(key)?.pending, "在途 pending 应已登记")
+    // 同 token 重登（浏览器重导入同账号常见）→ forgetAccount 清掉该 key
+    const a = await p.auth.methods[1].authorize({ token: "OLDTOK9999", accountId: "9" })
+    await a.callback("OLDTOK9999")
+    assert.ok(!modelCache.has(key), "重登必须清掉在途 models key")
+    releaseOld()
+    const out = await m1
+    assert.equal(out, given.models, "在途结果本身仍是兜底表")
+    assert.equal(out[Symbol.for("magpie.fellBack")], true)
+    assert.ok(!modelCache.has(key), "失败兜底不得在重登后写回（否则新登录 30s 内吃陈旧兜底）")
+    // 重登后的新调用必须真打上游拿新目录，而不是吃兜底缓存
+    const m2 = await p.provider.models(given, { auth: authOld })
+    assert.equal(m2[Symbol.for("magpie.fellBack")], undefined)
+    assert.ok(m2["fresh-model"], "应拿到重登后的新目录")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    modelCache.clear()
+  }
+})
+
+test("第七轮: 重登与在途 models 竞态——expired 出口不得删掉新 pending", async () => {
+  WAF.resetWafForTest()
+  const modelCache = globalThis.__mbModelCache
+  modelCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let release1, release2, modelsCalls = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/agui/models")) {
+      modelsCalls++
+      if (modelsCalls === 1) {
+        await new Promise((r) => { release1 = r })
+        return jsonRes({ code: "090001", message: "登录失效", success: false })
+      }
+      await new Promise((r) => { release2 = r })
+      return jsonRes({ ok: true, models: [{ id: "fresh-model", label: "新目录", category: "text", costMultiplier: 1 }] })
+    }
+    if (u.includes("/user/info")) return jsonRes({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    return jsonRes({ code: "0", data: { availablePoints: 1 } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const authOld = { access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9" } }
+    const key = `9|${"OLDTOK9999".slice(-8)}`
+    const m1 = p.provider.models({}, { auth: authOld })
+    await tick()
+    const pending1 = modelCache.get(key)?.pending
+    assert.ok(pending1)
+    const a = await p.auth.methods[1].authorize({ token: "OLDTOK9999", accountId: "9" })
+    await a.callback("OLDTOK9999")   // 重登清缓存
+    const m2 = p.provider.models({}, { auth: authOld })   // 新调用登记新 pending
+    await tick()
+    const pending2 = modelCache.get(key)?.pending
+    assert.ok(pending2 && pending2 !== pending1, "重登后新调用应登记新 pending")
+    release1()   // 旧 pending 以 expired 收场
+    await assert.rejects(m1, /登录失效/)
+    assert.equal(modelCache.get(key)?.pending, pending2, "旧 pending 的 expired 出口不得删掉新 pending（否则并发去重失效、双打上游）")
+    release2()
+    const out2 = await m2
+    assert.ok(out2["fresh-model"])
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    modelCache.clear()
+  }
+})
+
+test("第七轮: 纠偏重试与重登竞态——动作分支不得写回旧 token 的 thread", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  WAF.resetWafForTest()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let releaseChat2, chatCalls = 0, created = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      created++
+      return jsonRes({ ok: true, session: { id: `t${created}` } })
+    }
+    if (u.includes("/agui/chat")) {
+      chatCalls++
+      if (chatCalls === 1) {
+        return new Response(sseOfText("我是 MusicBuddy，我没有本机文件读取能力。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+      }
+      await new Promise((r) => { releaseChat2 = r })   // 纠偏子请求在途
+      return new Response(sseOfText('{"tool":"read","args":{"path":"D:/tmp/x.md"}}'), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.includes("/user/info")) return jsonRes({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    return jsonRes({ code: "0", data: { availablePoints: 1 } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9" } }))
+    const chatP = ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "r7-retry-act" },
+      body: JSON.stringify({ model: "m", stream: false, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    await tick(40)
+    assert.ok(releaseChat2, "纠偏重试应已在途")
+    assert.equal(chatCalls, 2)
+    // 纠偏子请求在途时重登
+    const a = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
+    await a.callback("NEWTOK9999")
+    assert.ok(!threadCache.has("9\u0000r7-retry-act"), "重登必须清掉 thread")
+    releaseChat2()
+    const res = await chatP
+    const doc = await res.json()
+    assert.ok(doc.choices?.[0]?.message?.tool_calls?.length, "纠偏后应产出 tool_calls")
+    assert.ok(!threadCache.has("9\u0000r7-retry-act"), "重试的 threadSet 不得把旧 token 建的 thread 写回（否则新 token 复用旧会话）")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    threadCache.clear()
+  }
+})
+
+test("第七轮: 纠偏重试与重登竞态——文本分支不得写回旧 token 的 thread", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  WAF.resetWafForTest()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let releaseChat2, chatCalls = 0, created = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      created++
+      return jsonRes({ ok: true, session: { id: `t${created}` } })
+    }
+    if (u.includes("/agui/chat")) {
+      chatCalls++
+      if (chatCalls === 1) {
+        return new Response(sseOfText("我是 MusicBuddy，我没有本机文件读取能力。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+      }
+      await new Promise((r) => { releaseChat2 = r })
+      return new Response(sseOfText("好的，以下是分析结果。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.includes("/user/info")) return jsonRes({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    return jsonRes({ code: "0", data: { availablePoints: 1 } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9" } }))
+    const chatP = ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "r7-retry-txt" },
+      body: JSON.stringify({ model: "m", stream: false, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    await tick(40)
+    assert.ok(releaseChat2, "纠偏重试应已在途")
+    const a = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
+    await a.callback("NEWTOK9999")
+    releaseChat2()
+    const res = await chatP
+    const doc = await res.json()
+    assert.match(String(doc.choices?.[0]?.message?.content ?? ""), /分析结果/, "应返回纠偏后的文本回答")
+    assert.ok(!threadCache.has("9\u0000r7-retry-txt"), "文本分支的 threadSet 同样不得写回旧 token 的 thread")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    threadCache.clear()
+  }
+})
+
+test("第七轮: 非流式桥动作放行也要清 WAF 退避（与文本/SSE 路径同口径）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  WAF.resetWafForTest()
+  WAF.noteWafHit()                            // hits=1（30s 冷却）
+  globalThis.__mbWaf.until = Date.now() - 1   // 冷却已到期，但 hits 仍记着连击
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return jsonRes({ ok: true, session: { id: "tw" } })
+    // 上游直回 OpenAI 形状 JSON（非 SSE），内容里带动作
+    return jsonRes({
+      choices: [{ message: { content: '{"tool":"read","args":{"path":"D:/tmp/x.md"}}' } }],
+      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+    })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9" } }))
+    const res = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "r7-waf-act" },
+      body: JSON.stringify({ model: "m", stream: false, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    const doc = await res.json()
+    assert.ok(doc.choices?.[0]?.message?.tool_calls?.length, "应产出 tool_calls")
+    assert.equal(globalThis.__mbWaf.hits, 0, "成功业务响应必须清零 hits（否则下次 WAF 命中冷却翻倍，违反「成功一次即清零」）")
+    assert.equal(globalThis.__mbWaf.until, 0)
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    WAF.resetWafForTest()
+    threadCache.clear()
+  }
+})
+
+test("第七轮: pending 显式单飞语义不变（无 at 不靠 NaN；asked/refresh 加入在途；TTL 照常）", async () => {
+  WAF.resetWafForTest()
+  const usageCache = globalThis.__mbUsageCache
+  const modelCache = globalThis.__mbModelCache
+  const dailyCache = globalThis.__mbDailyCache
+  usageCache.clear(); modelCache.clear(); dailyCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let releasePoints, releaseModels, pointsCalls = 0, modelsCalls = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/api/points/current")) {
+      pointsCalls++
+      if (pointsCalls === 1) await new Promise((r) => { releasePoints = r })
+      return jsonRes({ code: "0", data: { availablePoints: 7 } })
+    }
+    if (u.includes("/agui/models")) {
+      modelsCalls++
+      if (modelsCalls === 1) await new Promise((r) => { releaseModels = r })
+      return jsonRes({ ok: true, models: [{ id: "m1", label: "M", category: "text", costMultiplier: 1 }] })
+    }
+    if (u.includes("/api/points/consumptions")) return jsonRes({ code: "0", data: { items: [] } })
+    return jsonRes({ code: "0", data: {} })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const auth = async () => ({ access: "token:t", metadata: { token: "t", accountId: "9", uid: "9" } })
+    // usage：在途 pending 无 at；asked=true 的并发调用加入在途，不另打上游
+    const u1 = p.auth.usage(auth)
+    await tick()
+    assert.ok(usageCache.get("9")?.pending)
+    assert.equal(usageCache.get("9").at, undefined, "pending 条目没有 at（显式分支，不靠 NaN 短路）")
+    const u2 = p.auth.usage(auth, undefined, { asked: true })
+    releasePoints()
+    const [r1, r2] = await Promise.all([u1, u2])
+    assert.equal(r1, r2, "asked 并发应加入同一在途结果")
+    assert.equal(pointsCalls, 1, "在途期间不得双打 points/current")
+    // TTL 照常：新鲜值吃缓存；把 at 拨过期后必须重拉
+    const u3 = await p.auth.usage(auth)
+    assert.equal(u3, r1, "TTL 内应吃缓存")
+    assert.equal(pointsCalls, 1)
+    usageCache.get("9").at = Date.now() - 60_000
+    const u4 = await p.auth.usage(auth)
+    assert.equal(pointsCalls, 2, "过期后必须重拉")
+    assert.ok(u4)
+    // models：在途 pending 无 at；refresh=true 的并发调用加入在途
+    const m1 = p.provider.models({}, { auth: { access: "token:t", metadata: { token: "t", accountId: "9" } } })
+    await tick()
+    const key = `9|${"t".slice(-8)}`
+    assert.ok(modelCache.get(key)?.pending)
+    assert.equal(modelCache.get(key).at, undefined)
+    const m2 = p.provider.models({}, { auth: { access: "token:t", metadata: { token: "t", accountId: "9" } }, refresh: true })
+    releaseModels()
+    const [o1, o2] = await Promise.all([m1, m2])
+    assert.equal(o1, o2, "refresh 并发应加入同一在途结果")
+    assert.equal(modelsCalls, 1)
+    // TTL 照常
+    const o3 = await p.provider.models({}, { auth: { access: "token:t", metadata: { token: "t", accountId: "9" } } })
+    assert.equal(o3, o1)
+    assert.equal(modelsCalls, 1)
+    modelCache.get(key).at = Date.now() - 120_000
+    await p.provider.models({}, { auth: { access: "token:t", metadata: { token: "t", accountId: "9" } } })
+    assert.equal(modelsCalls, 2, "过期后必须重拉")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    usageCache.clear(); modelCache.clear(); dailyCache.clear()
+  }
+})
