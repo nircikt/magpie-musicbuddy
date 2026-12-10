@@ -20,8 +20,10 @@
 const BASE_COOLDOWN_MS = 30_000
 const MAX_COOLDOWN_MS = 5 * 60_000
 
-let hits = 0
-let until = 0
+// ⚠ 账本挂 globalThis（与 agui.mjs 的计费账本同口径）：宿主可能在同一进程里
+//   各加载一份本插件（GUI + 网关），模块级 `let hits/until` 会让两个实例各退避各的，
+//   一个实例冷却、另一个还在打上游 —— 风控只会更严。
+const W = (globalThis.__mbWaf ??= { hits: 0, until: 0 })
 
 /**
  * 是否是腾讯 WAF 的拦截页。
@@ -35,21 +37,21 @@ export function looksLikeWaf(text) {
 
 /** 剩余冷却毫秒；0 表示可以正常请求。 */
 export function wafCooldownRemaining(now = Date.now()) {
-  return Math.max(0, until - now)
+  return Math.max(0, W.until - now)
 }
 
 /** 记一次 WAF 命中，设置/延长冷却。返回本次冷却毫秒。 */
 export function noteWafHit(now = Date.now()) {
-  hits += 1
-  const ms = Math.min(BASE_COOLDOWN_MS * 2 ** (hits - 1), MAX_COOLDOWN_MS)
-  until = now + ms
+  W.hits += 1
+  const ms = Math.min(BASE_COOLDOWN_MS * 2 ** (W.hits - 1), MAX_COOLDOWN_MS)
+  W.until = now + ms
   return ms
 }
 
 /** 请求成功 ⇒ 风控已放行，清零退避。 */
 export function clearWaf() {
-  hits = 0
-  until = 0
+  W.hits = 0
+  W.until = 0
 }
 
 /** 供测试重置内部状态。 */

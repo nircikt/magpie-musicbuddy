@@ -75,7 +75,15 @@ const PRIORITY_TOOL_SUFFIXES = [
 ]
 const isPriority = (name) => PRIORITY_TOOL_SUFFIXES.some((s) => name === s || name.endsWith("__" + s) || name.endsWith("." + s))
 
-/** OpenAI tools 数组 → [{name, description}]（优先工具置顶、保序、去重、截断） */
+/**
+ * OpenAI tools 数组 → [{name, description, props}]（优先工具置顶、保序、去重、截断）
+ *
+ * `props` = 该工具 schema 里的参数名数组（`parameters.properties` 的键）。
+ * 为什么必须带出来（0.2.12 真 bug）：本地指令路由过去一律用 `{path}` / `{url}` 造参数，
+ * 而宿主的 `read` 工具 schema 只认 **`file_path`（required）** —— 参数校验直接失败，
+ * 用户看到的是工具报错，比不路由更糟。路由需要知道每个工具真正接受什么键。
+ * `props` 为空数组或缺失都表示「schema 未知」，由调用方按老默认键处理。
+ */
 export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
   const all = []
   const seen = new Set()
@@ -85,7 +93,10 @@ export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, desc
     if (!name || seen.has(name)) continue
     seen.add(name)
     const desc = String(f?.description ?? "").replace(/\s+/g, " ").slice(0, descCap)
-    all.push({ name, description: desc })
+    const schemaProps = f?.parameters?.properties
+    const props = schemaProps && typeof schemaProps === "object" && !Array.isArray(schemaProps)
+      ? Object.keys(schemaProps) : []
+    all.push({ name, description: desc, props })
   }
   const pinned = all.filter((t) => isPriority(t.name))
   const rest = all.filter((t) => !isPriority(t.name))

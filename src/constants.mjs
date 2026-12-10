@@ -131,7 +131,11 @@ export const SDK = "@ai-sdk/openai-compatible"
 export const STATIC_MODEL_SPECS = [
   { id: DEFAULT_MODEL, name: "DeepSeek V4.1 Flash", category: "text", costMultiplier: 0.1 },
   { id: "glm-5.3", name: "GLM-5.3", category: "text", costMultiplier: 0.6 },
+  { id: "tokenhub-glm-5.3-flash-conversation", name: "GLM-5.3 Flash 对话", category: "text", costMultiplier: 0.12 },
+  { id: "tokenhub-kimi-k3.1-pro", name: "Kimi K3.1 Pro", category: "text", costMultiplier: 1.86 },
+  { id: "kimi-k2.8-preview", name: "Kimi K2.8 Preview", category: "text", costMultiplier: 0.9 },
   { id: "versea", name: "词海", category: "lyrics", costMultiplier: 0.1 },
+  { id: "wenqu", name: "文曲", category: "lyrics", costMultiplier: 0.1 },
 ]
 
 // 能聊天的类目；其余（music）是作歌端点，不进 chat 列表

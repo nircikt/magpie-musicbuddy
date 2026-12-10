@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.12
+
+### Fixed
+- **致命破损**：`upstreamFetch` 已改读 `globalThis.__mbFetchImpl`，但工厂里还残留 `injectedFetch = options.fetch`——ESM 严格模式下对未声明变量赋值，注入 fetch 的宿主一实例化就 ReferenceError。改为写 `globalThis.__mbFetchImpl`；多实例后者覆盖前者是预期（与 agui/waf 账本同口径），未注入时动态回落 `globalThis.fetch`，单测 mock 仍生效。
+- **P1 参数键对齐宿主 schema**：`normalizeClientTools` 每项带 `props`（`parameters.properties` 的键）；`routeLocalAction` 接受 `[{name,props}]`，读文件按 `file_path,path,target_file,file,filename,abs_path`、列目录按 `path,dir,directory,target_directory`、浏览器按 `url,href`、shell 按 `command,cmd,script` 选键。宿主 `read` 要 `file_path`，过去一律塞 `{path}` ⇒ 参数校验失败。schema 存在但无候选键时浏览器/读/列回落 pwsh，shell 无候选键返回 null；纯字符串数组保持老行为。index.mjs 接通 `normTools`，`parseActions` 仍吃字符串数组。
+- **thread 缓存真 LRU**：`threadGet` 命中先删再 set 重排（到期判断前置），`threadSet` 超额按队头 `keys().next().value` 循环淘汰；不再只改 `at` 不重排导致活跃会话被按插入顺序误删。
+- **WAF 冷却账本挂 globalThis**：`src/waf.mjs` 的 `hits/until` 改为 `globalThis.__mbWaf`，多实例共用同一份退避，不再各退避各的。
+- **静态兜底表补全**：补 `tokenhub-glm-5.3-flash-conversation`(0.12)、`tokenhub-kimi-k3.1-pro`(1.86)、`kimi-k2.8-preview`(0.9)、`wenqu`(0.1)；`staticModels()` 3 作歌 + 7 文本/歌词共 10 条，文本模型两条路径 `tool_call`/`capabilities.toolcall` 均 true，五类模态显式布尔。
+- **manifest 与文档**：package.json `magpie.providers` 补 `musicbuddy`（id/name/website，与 registry-entry.json 一致）；CHECKLIST 安装命令改 `github:nircikt/magpie-musicbuddy`；全仓扫描旧 GitHub 账号名，除 CHANGELOG 历史叙述外已统一为 nircikt。
+
+### Changed
+- 并入上一批已完成修复：WAF 冷却前置到 `threadFor` 之前（冷却期连会话创建都不打上游，429 带 Retry-After）；HTTP 200 + 非成功业务码走错误出口，不当正文透传；作歌 429 一路带 Retry-After；`scripts/contract-diff.mjs` 去掉写死的本机 magpie 路径（显式参数 > MAGPIE_EXE > PATH，Python 命令多候选）。该批当时 137 测试全绿。
+
+### Tests
+- `node --test test.mjs`：137 → **144**，fail 0。新增注入 fetch 多实例覆盖、真 LRU 淘汰、WAF globalThis 账本、静态表 10 条/文本 toolcall、P1 schema 选键/无候选键回落/宿主 read `file_path` 端到端零上游。
+- `node scripts/check.mjs` 全部通过；`node scripts/version.mjs check` PASS。
+
 ## 0.2.11
 
 ### 工具清单截断：媒体生成/识别工具钉住置顶

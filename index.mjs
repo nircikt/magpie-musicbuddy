@@ -4,7 +4,7 @@
 // 工厂钩子：config / provider.models / "chat.headers" / auth.{provider,icon,options,methods,refresh,loader,usage}
 // loader.fetch 把 OpenAI 请求翻译成 AG-UI，再把 AG-UI SSE 翻译回 OpenAI chunk。
 //
-// 契约依据（本机 magpie 0.1.5940 二进制内嵌的插件契约，见参考实现）：
+// 契约依据（本机 magpie 0.1.5560 二进制内嵌的插件契约，见参考实现）：
 //   · config 路径读 `limit.context` / `limit.output`，不读 `context` / `maxTokens`
 //   · provider.models 的返回值**原样**当 Model 用，要 `api` + `capabilities` 全套
 //   · usage 顶层 balance 只认字符串；窗口 balance 只认数字；没有 used 的窗口路由不计入
@@ -46,6 +46,11 @@ const MAX_CONCURRENCY = 8
 
 const MISSING_ACCOUNT_RE = /X-Account-Id/i
 
+// HTTP 200 + 业务码信封里的「成功码」白名单（J17：`code:"0"` / `"200"` / `"success"` 都是成功）。
+// 空串 = 没有 code 字段（上游直接回 OpenAI 形状 JSON），同样放行。
+// 其余码一律当错误出口，绝不把错误信封当正文透传。
+const SUCCESS_BIZ_CODES = new Set(["", "0", "200", "success", "ok"])
+
 // 模型目录缓存：60 秒。宿主短时间内会连续调 models 钩子。
 const MODEL_TTL_MS = 60_000
 
@@ -59,8 +64,10 @@ const MODEL_TTL_MS = 60_000
  */
 // 宿主注入的 fetch 优先（绕开 Bun 启动固化的代理，M8）；没注入时动态读 globalThis.fetch，
 // 单测 mock globalThis.fetch 才生效（捕获快照会让 mock 失效）。
-let injectedFetch = null
-const upstreamFetch = (url, init) => (injectedFetch ?? globalThis.fetch)(url, init)
+// ⚠ 0.2.12（D5）：注入点挂 globalThis，不再用模块级变量。宿主可能在同一进程里
+//   各加载一份本插件（GUI + 网关），模块级 `let injectedFetch` 会被后建实例覆盖，
+//   先建实例的请求就用错实现（账本已按同一口径挂 globalThis，见 agui.mjs）。
+const upstreamFetch = (url, init) => (globalThis.__mbFetchImpl ?? globalThis.fetch)(url, init)
 async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
   let last
   for (let i = 0; i <= retries; i++) {
@@ -120,29 +127,34 @@ const threadCache = new Map()
 function threadGet(key) {
   const hit = threadCache.get(key)
   if (!hit) return ""
-  if (Date.now() - hit.at > THREAD_TTL_MS) {
+  if (Number.isFinite(hit.at) && Date.now() - hit.at > THREAD_TTL_MS) {
     threadCache.delete(key)
     return ""
   }
-  // 命中即续期，让它按最近使用淘汰
-  hit.at = Date.now()
+  // 命中即续期并**重排**：Map 保持插入顺序，删掉再 set 把它挪到队尾（最新）。
+  // 只改 at 不重排时，threadSet 仍按插入顺序淘汰，活跃会话会被误删。
+  threadCache.delete(key)
+  threadCache.set(key, hit)
   return hit.id
 }
 
 function threadSet(key, id) {
   threadCache.set(key, { id, at: Date.now() })
-  if (threadCache.size > THREAD_MOST) {
-    // Map 保持插入顺序，先丢最旧的一批
-    let drop = threadCache.size - THREAD_MOST
-    for (const k of threadCache.keys()) {
-      if (drop-- <= 0) break
-      threadCache.delete(k)
-    }
+  // 真 LRU：从队头（最久未用）开始丢，而不是按最初插入顺序。
+  while (threadCache.size > THREAD_MOST) {
+    const oldest = threadCache.keys().next().value
+    if (oldest === undefined) break
+    threadCache.delete(oldest)
   }
 }
 
 export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) => {
-  if (typeof options?.fetch === "function") injectedFetch = options.fetch
+  // ⚠ 注入点必须写 globalThis：模块级 `let injectedFetch` 已删，ESM 严格模式下
+  //   残留赋值会直接 ReferenceError，插件连实例化都做不到。
+  //   多实例场景（GUI + 网关同进程各加载一份）后者覆盖前者是预期——账本口径
+  //   已与 agui.mjs / waf.mjs 统一挂 globalThis；没注入时 upstreamFetch 动态
+  //   回落 globalThis.fetch，单测 mock 仍然生效。
+  if (typeof options?.fetch === "function") globalThis.__mbFetchImpl = options.fetch
   const log = (message, level = "info") => {
     try { client?.app?.log?.({ service: PROVIDER, level, message }) } catch {}
   }
@@ -258,18 +270,33 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // 上移到 threadFor 之前，本地指令路由才能在创建上游会话之前返回。
     const clientTools = Array.isArray(parsed.tools) ? parsed.tools : []
     const bridgeOn = clientTools.length > 0 && magpie?.option?.(PROVIDER, "local-tools") !== false
-    const toolNames = bridgeOn ? normalizeClientTools(clientTools).map((t) => t.name) : []
+    // P1：本地指令路由需要工具自己的参数键（宿主 read 要 file_path，不是 path）。
+    // normalizeClientTools 每项带 props；parseActions 仍吃纯字符串数组，单独映射。
+    const normTools = bridgeOn ? normalizeClientTools(clientTools) : []
+    const toolNames = normTools.map((t) => t.name)
 
     // 本地指令路由（0.2.9）：上游人设已硬化，提示词对抗实测 6/6 被拒（2026-12-10）。
     // 对能从用户消息直接解析出目标的本机操作意图，插件自己合成标准 tool_calls：
     // 不调上游、零 token、不受上游人设影响。必须在 threadFor 之前返回——
     // 路由命中的请求不创建上游 session、不扣积分。解析不了照常走上游。
     if (bridgeOn) {
-      const routed = routeLocalAction(parsed.messages, toolNames)
+      const routed = routeLocalAction(parsed.messages, normTools)
       if (routed) {
         log(`本地指令路由：${routed.tool}（未调上游，零 token）`, "info")
         return wantStream ? toolCallSseResponse({ model, action: routed }) : toolCallJsonResponse({ model, action: routed })
       }
+    }
+
+    // WAF 冷却期内直接快速失败，**一个字节都不打上游**。这是打断恶性循环的关键：
+    // agent 拿到 429 会退避，而不是拿着 5xx 判定服务不可用并继续重试。
+    // ⚠ 必须在 threadFor 之前 —— 否则「没缓存会话」的那一轮仍会去上游建会话，
+    //   正好在冷却期里又撞一次风控（越退避越严）。
+    const cooling = wafCooldownRemaining()
+    if (cooling > 0) {
+      return errorResponse(wafMessage(cooling), CODES.rateLimited, {
+        signIn: "kept",
+        headers: { "retry-after": String(Math.max(1, Math.ceil(cooling / 1000))) },
+      })
     }
 
     // 创建/复用 AG-UI 会话
@@ -287,13 +314,6 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       const msg = `创建 MusicBuddy 会话失败：${e?.message ?? e}`
       log(msg, "warn")
       return errorResponse(msg, CODES.upstreamError)
-    }
-
-    // WAF 冷却期内直接快速失败，**不打上游**。这是打断恶性循环的关键：
-    // agent 拿到 429 会退避，而不是拿着 5xx 判定服务不可用并继续重试。
-    const cooling = wafCooldownRemaining()
-    if (cooling > 0) {
-      return errorResponse(wafMessage(cooling), CODES.rateLimited, { signIn: "kept" })
     }
 
     const aguiBody = openaiToAgui(parsed, threadId, model)
@@ -434,6 +454,17 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         }
         if (doc?.success === false || doc?.ok === false) {
           return errorResponse(String(doc?.message ?? doc?.msg ?? "上游业务错误"), CODES.upstreamError)
+        }
+        // ⚠ A1 防线：HTTP 200 + 业务码的**错误信封**不许当正文透传。
+        //   实测过的成功信封只有 `code:"0"`（另有 J17 记录的 "200"/"success" 变体）；
+        //   其余非空码（090013 接口禁用 / 05xxxx 审核类）说明这轮没有回答，
+        //   原样透传会让宿主/agent 把错误 JSON 当成模型的回答（静默失效）。
+        //   已知哨兵码之外才判错，避免把将来新增的成功码误杀。
+        if (bizCode && !SUCCESS_BIZ_CODES.has(bizCode)) {
+          return errorResponse(
+            `上游业务错误（code ${bizCode}）：${String(doc?.message ?? doc?.msg ?? "").slice(0, 200)}`,
+            CODES.upstreamError,
+          )
         }
         // 上游直接回了 OpenAI 形状的 JSON（新版可能支持）—— 原样透传
         // 桥接模式下仍要检查动作意图（罕见：上游直回 JSON 而非 SSE）
@@ -1087,5 +1118,5 @@ async function planOf(creds, signal) {
 
 export const _internal = {
   PROVIDER, credsOf, recordOf, successOf, errorResponse, snapshotModels,
-  openaiToAgui, threadCache, verifyToken, CODES, codeOfStatus,
+  openaiToAgui, threadCache, threadGet, threadSet, THREAD_MOST, verifyToken, CODES, codeOfStatus,
 }

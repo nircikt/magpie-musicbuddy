@@ -13,6 +13,9 @@
 //   · 工具结果回合（最后一条 user 之后出现 tool 消息）绝不路由：否则 agent 循环
 //     每轮都会重发原始问题，形成死循环（与 index.mjs 的工具回合判定同源）；
 //   · 工具名只取客户端实际提供的，绝不编造；执行权仍在宿主沙箱/审批机制手里；
+//   · **参数键只从工具自己的 schema 里选**（0.2.12 P1）：宿主 `read` 要 `file_path`，
+//     过去一律塞 `{path}` ⇒ 参数校验失败，用户看到工具报错（比不路由更糟）。
+//     schema 未知（纯名字/空 properties）时退化为老默认键，行为与 0.2.11 一致；
 //   · 绝不拼接用户提供的额外参数、绝不 eval——命令要么整段来自引号内显式内容，
 //     要么首词命中白名单；路径/URL 只作为单个清洗后的参数嵌入。
 
@@ -27,6 +30,18 @@ const SHELL_TOOLS = ["pwsh", "powershell", "bash", "shell"]
 const BROWSER_TOOLS = ["browser", "browser_use", "open_url", "web_open", "fetch_url"]
 const READ_TOOLS = ["read", "read_file", "cat", "view"]
 const LIST_TOOLS = ["list", "list_dir", "ls"]
+
+// 参数键候选（0.2.12 P1）：宿主 schema 给的键名才是唯一有效键。
+// 宿主真实 `read` 工具要 `file_path`（required），过去一律塞 `{path}` ⇒ 参数校验失败。
+// 顺序 = 优先级：先认宿主自己的键，再认 MCP 风格别名。
+const ARG_KEYS = {
+  read: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
+  list: ["path", "dir", "directory", "target_directory"],
+  browser: ["url", "href"],
+  shell: ["command", "cmd", "script"],
+}
+// schema 未知（纯工具名 / properties 为空）时退化的默认键：与 0.2.11 及以前完全一致
+const LEGACY_ARG_KEY = { read: "path", list: "path", browser: "url", shell: "command" }
 
 // 动词必须在句首或紧跟礼貌前缀之后；长动词放前面（打开一下/读一下/跑一下/列一下）
 const POLITE_RE = /^(?:(?:请|麻烦|劳驾|帮我|帮忙|给我|请你|请您|麻烦你)\s*)+/
@@ -96,13 +111,51 @@ function asUrl(t) {
 }
 
 /**
- * messages：OpenAI 形态消息数组；toolNames：客户端实际提供的工具名（已 normalize）。
+ * 工具集索引：name → 参数键数组（undefined = schema 未知）。
+ * 接受两种形状（向后兼容）：
+ *   · 字符串数组 `["read"]`（旧调用/测试），props 视为未知；
+ *   · normalizeClientTools 的结果 `[{name, props}]`（宿主真实 schema）。
+ */
+function indexTools(tools) {
+  const index = new Map()
+  for (const t of tools) {
+    if (typeof t === "string") {
+      const n = t.trim()
+      if (n) index.set(n, undefined)
+      continue
+    }
+    const n = String(t?.name ?? "").trim()
+    if (!n) continue
+    const p = t?.props
+    index.set(n, Array.isArray(p) ? p.map(String) : undefined)
+  }
+  return index
+}
+
+/** 该类意图在给定 schema 下可用的参数键；null = 该工具用不了（键对不上）。 */
+function argKeyFor(kind, props) {
+  // schema 未知（没给 props / properties 为空）⇒ 老默认键，既有行为与探针不变
+  if (props === undefined || props.length === 0) return LEGACY_ARG_KEY[kind]
+  return ARG_KEYS[kind].find((k) => props.includes(k)) ?? null
+}
+
+/**
+ * messages：OpenAI 形态消息数组。
+ * tools：客户端实际提供的工具（normalizeClientTools 结果 `[{name,props}]`，或旧的纯名字数组）。
  * 返回 { tool, args } 或 null（null = 照常走上游）。
  */
-export function routeLocalAction(messages, toolNames) {
-  if (!Array.isArray(messages) || !Array.isArray(toolNames) || !toolNames.length) return null
-  const names = new Set(toolNames.map(String))
-  const pick = (cands) => cands.find((c) => names.has(c)) ?? null
+export function routeLocalAction(messages, tools) {
+  if (!Array.isArray(messages) || !Array.isArray(tools) || !tools.length) return null
+  const index = indexTools(tools)
+  /** 取第一个存在且**参数键可用**的候选工具；props 已知但没一个候选键 ⇒ 该工具不可用。 */
+  const choose = (kind, cands) => {
+    for (const n of cands) {
+      if (!index.has(n)) continue
+      const key = argKeyFor(kind, index.get(n))
+      if (key) return { tool: n, key }
+    }
+    return null
+  }
 
   // 取最后一条真实 user（跳过 harness reminder）；其后有 tool 结果 ⇒ 工具回合，不路由
   let idx = -1
@@ -119,7 +172,7 @@ export function routeLocalAction(messages, toolNames) {
   if (hasUnclosedQuote(text)) return null
 
   const s = text.replace(POLITE_RE, "")
-  const shell = pick(SHELL_TOOLS)
+  const shell = choose("shell", SHELL_TOOLS)
   // 未加引号的目标含空格 ⇒ 默认视为多目标/不明确，放弃（引号包裹的带空格路径是显式单目标）
   const single = (v, quoted) => (quoted || !/\s/.test(v)) ? v : null
   // ⚠ 例外（0.2.10 实测补）：Windows 路径天然带空格（"D:\DSH NEXT\…"），用户很少加引号。
@@ -134,15 +187,15 @@ export function routeLocalAction(messages, toolNames) {
     return v
   }
 
-  // ① 打开网页：浏览器类工具用 {url}（schema 未知时 url 是通用键）；pwsh 回落 Start-Process
+  // ① 打开网页：浏览器类工具用它的 url 键（宿主 schema 里没有 url 时不硬塞 → pwsh 回落）
   const um = URL_VERB_RE.exec(s)
   if (um) {
     const { value, quoted } = cleanToken(um[1])
     const url = asUrl(single(value, quoted) ?? "")
     if (url) {
-      const bt = pick(BROWSER_TOOLS)
-      if (bt) return { tool: bt, args: { url } }
-      if (shell) return { tool: shell, args: { command: `Start-Process '${escPS(url)}'` } }
+      const bt = choose("browser", BROWSER_TOOLS)
+      if (bt) return { tool: bt.tool, args: { [bt.key]: url } }
+      if (shell) return { tool: shell.tool, args: { [shell.key]: `Start-Process '${escPS(url)}'` } }
       return null
     }
   }
@@ -152,21 +205,21 @@ export function routeLocalAction(messages, toolNames) {
     const { value, quoted } = cleanToken(lm[1])
     const path = asDirPath(singlePath(value, quoted) ?? "")
     if (path) {
-      const lt = pick(LIST_TOOLS)
-      if (lt) return { tool: lt, args: { path } }
-      if (shell) return { tool: shell, args: { command: `Get-ChildItem -LiteralPath '${escPS(path)}'` } }
+      const lt = choose("list", LIST_TOOLS)
+      if (lt) return { tool: lt.tool, args: { [lt.key]: path } }
+      if (shell) return { tool: shell.tool, args: { [shell.key]: `Get-ChildItem -LiteralPath '${escPS(path)}'` } }
       return null
     }
   }
-  // ③ 读文件：{path}；pwsh 回落 Get-Content -LiteralPath
+  // ③ 读文件：宿主真实 read 工具要 file_path，MCP 风格工具常见 path —— 按 schema 选键
   const rm = READ_VERB_RE.exec(s)
   if (rm) {
     const { value, quoted } = cleanToken(rm[1])
     const path = asFilePath(singlePath(value, quoted) ?? "")
     if (path) {
-      const rt = pick(READ_TOOLS)
-      if (rt) return { tool: rt, args: { path } }
-      if (shell) return { tool: shell, args: { command: `Get-Content -LiteralPath '${escPS(path)}'` } }
+      const rt = choose("read", READ_TOOLS)
+      if (rt) return { tool: rt.tool, args: { [rt.key]: path } }
+      if (shell) return { tool: shell.tool, args: { [shell.key]: `Get-Content -LiteralPath '${escPS(path)}'` } }
       return null
     }
   }
@@ -177,7 +230,7 @@ export function routeLocalAction(messages, toolNames) {
     const pair = QUOTE_PAIRS.find(([a, b]) => cmd.length >= 2 && cmd.startsWith(a) && cmd.endsWith(b))
     if (pair) cmd = cmd.slice(1, -1).trim()
     else if (!/\s/.test(cmd) || !CMD_FIRST_RE.test(cmd.split(/\s+/)[0])) return null
-    if (cmd) return { tool: shell, args: { command: cmd } }
+    if (cmd) return { tool: shell.tool, args: { [shell.key]: cmd } }
   }
   return null
 }

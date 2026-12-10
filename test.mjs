@@ -1174,6 +1174,73 @@ test("契约: 400 不重试（重试没有意义）", async () => {
   }
 })
 
+// ─── WAF 冷却期：一个字节都不打上游 ────────────────────────────────────────
+test("契约: WAF 冷却期内不打上游（连会话创建也拦，且带 Retry-After）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls++
+    return new Response(JSON.stringify({ ok: true, session: { id: "sid" } }),
+      { status: 200, headers: { "content-type": "application/json" } })
+  }
+  WAF.noteWafHit()
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "帮我看看今天的安排" }] }),
+    })
+    assert.equal(r.status, 429, "冷却期必须报 429 让宿主退避，不是 5xx")
+    const ra = Number(r.headers.get("retry-after"))
+    assert.ok(Number.isFinite(ra) && ra > 0, "429 必须带 Retry-After")
+    assert.equal(r.headers.get("x-magpie-sign-in"), "kept", "风控不是登录失效，别标 expired")
+    assert.equal(calls, 0, `冷却期一个字节都不该打上游，实际打了 ${calls} 次（含建会话）`)
+  } finally {
+    globalThis.fetch = origFetch
+    WAF.clearWaf()
+  }
+})
+
+// ─── A1 防线：200 + 非成功业务码不许当正文 ─────────────────────────────────
+test("契约: HTTP200 + 非成功业务码是错误，不许当正文透传（A1）", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  let mode = "bizError"
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "sid" } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (mode === "bizError") {
+      return new Response(JSON.stringify({ code: "090013", message: "接口禁用" }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(JSON.stringify({
+      code: "0", choices: [{ index: 0, message: { role: "assistant", content: "好" }, finish_reason: "stop" }],
+    }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const ld = await p.auth.loader(async () => ({ access: "token:t", metadata: { token: "t", accountId: "9" } }))
+    const req = () => ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "帮我看看今天的安排" }] }),
+    })
+    const bad = await req()
+    assert.notEqual(bad.status, 200, "错误信封被当成功正文 = 静默失效")
+    assert.equal(bad.status, 502)
+    assert.match((await bad.json()).error.message, /090013/)
+    // 成功码（code:"0"）仍然原样透传，不误杀
+    mode = "ok"
+    const good = await req()
+    assert.equal(good.status, 200)
+    assert.equal((await good.json()).choices[0].message.content, "好")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
 test("契约: 错误信息不回显凭据", () => {
   const { redact } = errors
   const tok = "abcdef1234567890abcdef1234567890"
@@ -2157,6 +2224,173 @@ test("契约: 本地指令路由受 local-tools 开关控制（关掉不路由�
     const j = await r.json()
     assert.equal(j.choices[0].finish_reason, "stop")
     assert.ok(calls >= 2, "开关关掉时应照常走上游")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+// ─── 0.2.12：注入 fetch / 真 LRU / WAF 账本 / 静态表 / P1 参数键 ──────────
+
+test("工厂: 注入 fetch 挂 globalThis，后建实例覆盖前者（多实例预期）", async () => {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, "__mbFetchImpl")
+  const prev = globalThis.__mbFetchImpl
+  const fetchA = async () => new Response("A")
+  const fetchB = async () => new Response("B")
+  try {
+    if (!had) delete globalThis.__mbFetchImpl
+    // 未注入时不能写全局：upstreamFetch 动态回落 globalThis.fetch，单测 mock 才生效
+    await MusicBuddyPlugin({})
+    assert.equal(globalThis.__mbFetchImpl, undefined)
+    await MusicBuddyPlugin({}, { fetch: fetchA })
+    assert.equal(globalThis.__mbFetchImpl, fetchA)
+    await MusicBuddyPlugin({}, { fetch: fetchB })
+    assert.equal(globalThis.__mbFetchImpl, fetchB, "多实例后建覆盖前者是预期口径")
+  } finally {
+    if (had) globalThis.__mbFetchImpl = prev
+    else delete globalThis.__mbFetchImpl
+  }
+})
+
+test("契约: thread 缓存是真 LRU（命中重排，淘汰最久未用）", () => {
+  const { threadCache, threadGet, threadSet, THREAD_MOST } = _internal
+  threadCache.clear()
+  try {
+    for (let i = 0; i < THREAD_MOST; i++) threadSet(`k${i}`, `t${i}`)
+    assert.equal(threadCache.size, THREAD_MOST)
+    // 访问最老一条：它必须被挪到队尾，下一轮淘汰的是次老那条
+    assert.equal(threadGet("k0"), "t0")
+    threadSet("overflow", "toverflow")
+    assert.equal(threadCache.size, THREAD_MOST, "超额后仍钉住上限")
+    assert.ok(threadCache.has("k0"), "刚命中的最老条目必须还在")
+    assert.ok(!threadCache.has("k1"), "没再访问的次老条目应被淘汰")
+    assert.ok(threadCache.has("overflow"))
+  } finally {
+    threadCache.clear()
+  }
+})
+
+test("waf: 冷却账本挂 globalThis.__mbWaf（多实例共用同一份退避）", () => {
+  const ledger = globalThis.__mbWaf
+  assert.ok(ledger && typeof ledger === "object", "WAF 账本必须在 globalThis")
+  const snapshot = { hits: ledger.hits, until: ledger.until }
+  try {
+    WAF.resetWafForTest()
+    const ms = WAF.noteWafHit()
+    assert.equal(globalThis.__mbWaf, ledger, "不能换成本地副本")
+    assert.equal(globalThis.__mbWaf.hits, 1, "noteWafHit 改的是 globalThis 账本")
+    assert.ok(globalThis.__mbWaf.until > Date.now() - 50)
+    assert.ok(globalThis.__mbWaf.until - ms <= Date.now() + 50)
+  } finally {
+    ledger.hits = snapshot.hits
+    ledger.until = snapshot.until
+  }
+})
+
+test("契约: 静态兜底表补全到 10 条（3 作歌 + 7 文本/歌词），文本模型 toolcall=true", () => {
+  const all = C.staticModels()
+  assert.equal(C.STATIC_MODEL_SPECS.length, 7)
+  assert.equal(Object.keys(all).length, 10, "3 个作歌 + 7 个聊天模型")
+  const added = {
+    "tokenhub-glm-5.3-flash-conversation": 0.12,
+    "tokenhub-kimi-k3.1-pro": 1.86,
+    "kimi-k2.8-preview": 0.9,
+    wenqu: 0.1,
+  }
+  for (const [id, rate] of Object.entries(added)) {
+    assert.ok(all[id], `静态兜底缺 ${id}`)
+    assert.equal(all[id].rate, rate, `${id} 倍率不对`)
+  }
+  for (const [id, m] of Object.entries(all)) {
+    const audioOnly = m.modalities?.output?.includes?.("audio") && !m.capabilities?.output?.text
+    if (audioOnly) continue
+    assert.equal(m.tool_call, true, `${id} 顶层 tool_call 必须为 true`)
+    assert.equal(m.capabilities?.toolcall, true, `${id} capabilities.toolcall 必须为 true`)
+    for (const k of ["text", "image", "audio", "video", "pdf"]) {
+      assert.equal(typeof m.capabilities?.input?.[k], "boolean", `${id} input.${k} 不是布尔`)
+      assert.equal(typeof m.capabilities?.output?.[k], "boolean", `${id} output.${k} 不是布尔`)
+    }
+  }
+})
+
+test("本地路由 P1: 参数键跟随宿主 schema（file_path/dir/href/script）", () => {
+  assert.deepEqual(
+    LA.routeLocalAction(U("读一下 D:\\a.txt"), [{ name: "read", props: ["file_path", "offset"] }]),
+    { tool: "read", args: { file_path: "D:\\a.txt" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U("列一下 D:\\projects\\"), [{ name: "list", props: ["dir"] }]),
+    { tool: "list", args: { dir: "D:\\projects\\" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U("打开 https://example.com"), [{ name: "browser", props: ["href"] }]),
+    { tool: "browser", args: { href: "https://example.com" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U('运行 "git status"'), [{ name: "pwsh", props: ["script"] }]),
+    { tool: "pwsh", args: { script: "git status" } },
+  )
+})
+
+test("本地路由 P1: schema 无候选键 ⇒ 读/列/打开回落 pwsh，shell 无键则 null", () => {
+  const shell = [{ name: "pwsh", props: ["cmd"] }]
+  assert.deepEqual(
+    LA.routeLocalAction(U("读一下 D:\\a.txt"), [{ name: "read", props: ["offset"] }, ...shell]),
+    { tool: "pwsh", args: { cmd: "Get-Content -LiteralPath 'D:\\a.txt'" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U("列一下 D:\\tmp\\"), [{ name: "list", props: ["depth"] }, ...shell]),
+    { tool: "pwsh", args: { cmd: "Get-ChildItem -LiteralPath 'D:\\tmp\\'" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U("打开 https://example.com"), [{ name: "browser", props: ["new_window"] }, ...shell]),
+    { tool: "pwsh", args: { cmd: "Start-Process 'https://example.com'" } },
+  )
+  assert.equal(LA.routeLocalAction(U('运行 "git status"'), [{ name: "pwsh", props: ["cwd"] }]), null)
+})
+
+test("契约: P1 宿主 read schema 用 file_path，本地路由零上游", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => { calls++; throw new Error("P1 本地路由命中时绝不应打上游") }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    // 真实宿主 schema：required 是 file_path，过去一律塞 {path} ⇒ 参数校验失败
+    const tools = [{
+      type: "function",
+      function: {
+        name: "read",
+        description: "读文件",
+        parameters: {
+          type: "object",
+          properties: { file_path: { type: "string" }, offset: { type: "number" } },
+          required: ["file_path"],
+        },
+      },
+    }]
+    const filePath = "D:\\DSH NEXT\\Harness\\workspace\\default-workspace\\KNOWN_ISSUES.md"
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "p1" },
+      body: JSON.stringify({
+        model: "m",
+        messages: [{ role: "user", content: `读一下 ${filePath}` }],
+        tools,
+        stream: false,
+      }),
+    })
+    const j = await r.json()
+    assert.equal(j.choices[0].finish_reason, "tool_calls", `实际: ${JSON.stringify(j).slice(0, 300)}`)
+    const tc = j.choices[0].message.tool_calls[0]
+    assert.equal(tc.function.name, "read")
+    const args = JSON.parse(tc.function.arguments)
+    assert.equal(args.file_path, filePath, "必须按宿主 schema 给 file_path")
+    assert.equal(args.path, undefined, "不能再塞宿主不认的 path")
+    assert.equal(calls, 0, "上游一次都不该打（含 sessions/create）")
+    assert.equal(threadCache.size, 0, "本地路由不建上游会话")
   } finally {
     globalThis.fetch = realFetch
     threadCache.clear()

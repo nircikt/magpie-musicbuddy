@@ -133,7 +133,10 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
     // 变成 status:200 让宿主把错误 JSON 当音频字节（S1）。
     const { doc, ok, expired, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
-    if (!res.ok) throw Object.assign(new Error(`作歌上游错误 ${res.status}（code ${code ?? ""}）`), { status: res.status })
+    // 429 的 Retry-After 要一路带到 errorResponse，否则宿主只能自己指数退避
+    const ra = Number(res.headers.get("retry-after"))
+    const retryAfter = Number.isFinite(ra) && ra > 0 ? ra : undefined
+    if (!res.ok) throw Object.assign(new Error(`作歌上游错误 ${res.status}（code ${code ?? ""}）`), { status: res.status, retryAfter })
     throw Object.assign(new Error(`作歌上游业务错误（code ${code ?? "未知"}）`), { status: 502 })
   }
   const collected = { confirmation: null, generateToolCallId: "", taskId: "", text: "", failure: null, finished: false }
@@ -346,6 +349,8 @@ export async function handleAudioSpeech({
     if (e?.signIn === "expired") return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired" })
     const status = Number(e?.status) || 502
     const code = status === 504 ? CODES.upstreamTimeout : status === 429 ? CODES.rateLimited : CODES.upstreamError
-    return errorResponse(e?.message ?? String(e), code, { status })
+    // 429 必带 Retry-After（契约 A3/N5）：宿主据此退避，而不是指数重试把风控放大
+    const headers = status === 429 ? { "retry-after": String(Math.max(1, Math.min(60, Number(e?.retryAfter) || 5))) } : undefined
+    return errorResponse(e?.message ?? String(e), code, { status, headers })
   }
 }

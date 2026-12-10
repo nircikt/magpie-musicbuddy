@@ -24,7 +24,7 @@
 | B1 | 发版 workflow 绿 | `gh run list --workflow=release.yml -L 1` | 最新一条是 `completed success`。失败就先看日志里是哪一步：单测／版本号对不上／正文抽取 |
 | B2 | Release 正文是这一版的内容 | `gh release view v<版本> --json body -q .body`，和 `node scripts/version.mjs notes` 的输出比对 | 两段一致；正文里只有本版小节，没有别版条目，也没混进 `## <版本>` 标题行 |
 | B3 | tag 指向发版那个 commit | `git rev-list -n1 v<版本>`；发版时记下的 `git rev-parse HEAD`；`gh release view v<版本> --json targetCommitish` | 三者是同一个 SHA（比前 7 位一致）。不一致说明 tag 打在旧的 commit 上，Release 内容与代码对不上 |
-| B4 | 装一次能用 | 新 profile 或另一台机器：`magpie plugin add github:Zey0829/magpie-musicbuddy`，然后 `magpie plugin list \| grep musicbuddy`、`magpie plugin login musicbuddy`、`magpie provider on musicbuddy`，发一轮对话 | list 里那一行带 `(magpie-musicbuddy <新版本>)`；`magpie quota musicbuddy --json` 能读到余额；对话有正文、结尾有 `[DONE]` |
+| B4 | 装一次能用 | 新 profile 或另一台机器：`magpie plugin add github:nircikt/magpie-musicbuddy`，然后 `magpie plugin list \| grep musicbuddy`、`magpie plugin login musicbuddy`、`magpie provider on musicbuddy`，发一轮对话 | list 里那一行带 `(magpie-musicbuddy <新版本>)`；`magpie quota musicbuddy --json` 能读到余额；对话有正文、结尾有 `[DONE]` |
 | B5 | 从旧版升上来不炸 | 已装旧版本的机器：`magpie plugin update`，再 `magpie plugin list \| grep musicbuddy` 和 `magpie provider on musicbuddy` | 版本号变成新的；重新 `provider on` 后对话照旧（升级会重载 kernel，provider 会掉，这是已知行为，不是 bug） |
 
 ## 一次完整的发版动作

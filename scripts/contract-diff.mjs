@@ -15,27 +15,59 @@ import { fileURLToPath } from "node:url"
 const root = join(dirname(fileURLToPath(import.meta.url)), "..")
 const SNAP = join(root, ".code", "contract", "snapshot.txt")
 const PY = join(root, "scripts", "extract-contract.py")
-const EXE = process.argv[3] || process.argv[2] || "C:\\Users\\85703\\AppData\\Local\\Programs\\magpie\\magpie.exe"
 const update = process.argv.includes("--update")
+
+/** magpie 可执行文件：显式参数 > MAGPIE_EXE 环境变量 > PATH 里能找到的 magpie。
+ *  ⚠ 不写死任何本机绝对路径（源码里留 C:\Users\<某人>\... 等于泄漏开发机路径，
+ *  换个机器/用户就直接 exit 2，契约基线永远建不起来）。 */
+function resolveExe() {
+  const arg = [process.argv[3], process.argv[2]].find((a) => a && !a.startsWith("--"))
+  if (arg) return arg
+  if (process.env.MAGPIE_EXE) return process.env.MAGPIE_EXE
+  const names = process.platform === "win32" ? ["magpie.exe"] : ["magpie"]
+  for (const dir of String(process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":")) {
+    if (!dir) continue
+    for (const name of names) {
+      const p = join(dir, name)
+      if (existsSync(p)) return p
+    }
+  }
+  return ""
+}
+
+const EXE = resolveExe()
 
 if (!existsSync(PY)) {
   console.error("缺 scripts/extract-contract.py")
   process.exit(2)
 }
-if (!existsSync(EXE)) {
-  console.error(`找不到 magpie 可执行文件：${EXE}\n用法：node scripts/contract-diff.mjs <magpie.exe>`)
+if (!EXE || !existsSync(EXE)) {
+  console.error(
+    `找不到 magpie 可执行文件${EXE ? `：${EXE}` : ""}\n` +
+    `用法：node scripts/contract-diff.mjs <magpie.exe>\n` +
+    `或用环境变量：$env:MAGPIE_EXE = "D:\\magpie\\magpie.exe"（也可把 magpie 放进 PATH）`,
+  )
   process.exit(2)
 }
 
 let raw
 const FULL = join(root, "scripts", "magpie-plugin-contract-full.txt")
 try {
-  execFileSync("python", [PY, EXE], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 })
+  // Windows 商店版 python 只是个别名（运行时什么都不输出），退到 python3 / py
+  let lastErr = null
+  for (const cmd of ["python", "python3", "py"]) {
+    try {
+      execFileSync(cmd, [PY, EXE], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 })
+      lastErr = null
+      break
+    } catch (e) { lastErr = e }
+  }
+  if (lastErr) throw lastErr
   // extract-contract.py 把正文写进同目录的 magpie-plugin-contract-full.txt，
   // stdout 只是摘要 —— 摘要比对毫无意义，必须读正文。
   raw = readFileSync(FULL, "utf8")
 } catch (e) {
-  console.error("抽取契约失败：", e?.message ?? e)
+  console.error("抽取契约失败（需要可用的 Python 3）：", e?.message ?? e)
   process.exit(2)
 }
 
