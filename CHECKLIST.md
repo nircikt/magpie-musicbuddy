@@ -13,7 +13,7 @@
 | A1 | 版本号已 bump | `node -p "require('./package.json').version"`，再看 `git diff -- package.json` | 打出的是目标版本；diff 里只有 `version` 一行变化，没有顺带的依赖/字段改动 |
 | A2 | CHANGELOG 已写，不是空骨架 | `node scripts/version.mjs check`；`node scripts/version.mjs notes` | 两条都 exit 0。`check` 有 WARN 就先看 WARN（空子节能过 check）；`notes` 抽出来的就是 Release 正文，读一遍通不通顺、有没有漏掉的改动 |
 | A3 | 测试全绿 | `node --test test.mjs`；`node scripts/check.mjs` | 两条都 exit 0；单测 `fail 0`；`check.mjs` 最后一行是「全部通过」。`check.mjs` 里契约基线那一项显示 SKIP 也可（`.code/` 不进 CI） |
-| A4 | 真机冒烟通过 | `node .code/smoke.mjs`（要登录态）；再在宿主里真发一轮流式对话 | smoke exit 0；对话流里 `completion_tokens` 不为 0、`finish_reason` 不是 `upstream_timeout`、最后有 `[DONE]`。单测上游是 mock，绿了不代表能用 |
+| A4 | 真机冒烟通过 | `node scripts/smoke.mjs`（要网关已登录；默认零 token 本地路由探针，加 `--paid` 再发一条付费 sanity）；再在宿主里真发一轮流式对话 | smoke exit 0；对话流里 `completion_tokens` 不为 0、`finish_reason` 不是 `upstream_timeout`、最后有 `[DONE]`。单测上游是 mock，绿了不代表能用 |
 | A5 | 契约 diff 无意外变化 | `node scripts/contract-diff.mjs` | exit 0 并打出「契约无变化」。有增删行就逐条确认是**本机 magpie 升级**引起的、与这次改动无关；确认后才 `--update`，而且单独提交，别和版本 commit 混在一起 |
 | A6 | 工作区干净、tag 没被占 | `git status --porcelain`；`git tag -l "v<版本>"` | 第一条无输出（release-notes 之类的临时文件别留着）；第二条无输出。tag 已存在就别复用，删 tag 另行授权 |
 

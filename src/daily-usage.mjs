@@ -22,12 +22,21 @@ const PAGE_MOST = 100
  *  第七轮实证：按本机 getFullYear/getMonth/getDate 判断时，UTC 机器在北京 00:00–08:00
  *  之间会把「今天」算成昨天（漏记今日消耗），UTC+9 以东机器则反向提前计日 ——
  *  与签到的 Asia/Shanghai 日界不一致。中国无夏令时，+8h 后取 UTC 日期即北京日期。
+ *  第九轮防御性硬化：现网格式是 "YYYY-MM-DD HH:mm:ss" 北京本地串（行为不变）；
+ *  若上游哪天改发带显式时区的 ISO 变体（Z / ±HH:MM 偏移），按瞬时换算到北京日再比，
+ *  不再拿 UTC 日期前缀误判（第八轮探针："2026-12-10T17:30:00Z" 是北京今天却判 false）。
  *  导出仅供测试：日界口径回归。 */
 export function isToday(occurredTime, now = new Date()) {
-  const s = String(occurredTime ?? "")
+  const s = String(occurredTime ?? "").trim()
   if (s.length < 10) return false
-  const bj = new Date(now.getTime() + 8 * 3600_000)
-  return s.startsWith(bj.toISOString().slice(0, 10))
+  const bjDay = (d) => new Date(d.getTime() + 8 * 3600_000).toISOString().slice(0, 10)
+  // 带显式时区（Z / ±HH:MM / ±HHMM）⇒ 按瞬时换算北京日；解析失败保守判 false
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const t = Date.parse(s)
+    return Number.isFinite(t) && bjDay(new Date(t)) === bjDay(now)
+  }
+  // 无时区串（现网格式 / 纯日期 / T 分隔无偏移）：厂商本地即北京，日期前缀就是北京日
+  return s.startsWith(bjDay(now))
 }
 
 /**

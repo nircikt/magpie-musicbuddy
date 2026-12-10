@@ -369,7 +369,13 @@ test("polish6: 死代码已删（QQ_APP_KEY/dailyGrant/未用导入），在用�
   assert.ok(!/\b(PROVIDER|PASSPORT_BASE|SESSION_TTL_MS|P_CHECK_PHONE)\b/.test(cred), "credential 未用导入已清")
   // MAX_UPSTREAM_TOOLS 有 agui.mjs 导入与 test.mjs 断言 → 不是死代码，必须保留
   assert.equal(C.MAX_UPSTREAM_TOOLS, 64)
-  assert.ok(readFileSync(new URL("src/agui.mjs", import.meta.url), "utf8").includes("MAX_UPSTREAM_TOOLS"))
+  // 第九轮：旧版只断言源码含 "MAX_UPSTREAM_TOOLS" 字符串——import 行本身就含它，
+  // 自满足、零行为约束。改成真实行为断言：客户端 tools 再多（哪怕超过 64 硬上限），
+  // openaiToAgui 的上游请求体 tools 恒 []（0.2.13 起彻底不发客户端工具）。
+  const manyTools = Array.from({ length: C.MAX_UPSTREAM_TOOLS + 1 }, (_, i) => ({
+    type: "function", function: { name: `t${i}`, parameters: {} },
+  }))
+  assert.deepEqual(openaiToAgui({ messages: [{ role: "user", content: "hi" }], tools: manyTools }, "th-polish", "m").tools, [])
   // thread 缓存相关常量不删（index.mjs 正在用 THREAD_TTL_MS/THREAD_MOST）
   const idx = readFileSync(new URL("index.mjs", import.meta.url), "utf8")
   assert.ok(idx.includes("THREAD_TTL_MS") && idx.includes("THREAD_MOST"))

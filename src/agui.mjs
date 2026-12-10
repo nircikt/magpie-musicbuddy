@@ -49,6 +49,17 @@ export function chargedPointsOf(ev) {
   return { points: cp, status: String(v.status ?? ""), updatedAt: Number(v.updatedAt ?? 0) }
 }
 
+/** 计费快照取舍（第九轮）：settled 是终态真值，**任何**晚到 pending 都不许回退它
+ *  （旧版 `cp.updatedAt >= billing.updatedAt` 会让 updatedAt 更新的 pending 覆盖 settled：
+ *   显示回退 pending；pending 估价更高时账本多记差额，pending 为 0 时真实扣分一分不记）。
+ *  跨状态只允许 pending→settled 升级；同状态取 updatedAt 更新的。 */
+const preferBilling = (prev, cp) => {
+  if (!prev) return cp
+  if (cp.status === "settled" && prev.status !== "settled") return cp
+  if (prev.status === "settled" && cp.status !== "settled") return prev
+  return cp.updatedAt >= (prev.updatedAt ?? 0) ? cp : prev
+}
+
 const uuid = () => randomUUID().replaceAll("-", "")
 const msgId = () => `message_${uuid()}`
 
@@ -188,6 +199,17 @@ function flattenContent(content) {
   return String(content)
 }
 
+/** 宿主追加的纯 reminder user 消息（激活指令/会话信息/时间戳），不是用户原话。
+ *  导出供 index.mjs 工具回合判定共用（第九轮）：两处判定必须同一口径，
+ *  否则夹在两条 tool 结果之间的 reminder 会把工具回合截断、丢掉前半结果。 */
+export const isReminderMessage = (m) => {
+  const s = flattenContent(m?.content).trim()
+  return s.startsWith("<system-reminder")
+    || s.startsWith("Time sampled while preparing turn")
+    || s.startsWith("Elapsed since the preceding")
+    || s.startsWith("Browser time zone for this request")
+}
+
 export function openaiToAgui(body, threadId, modelId) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
 
@@ -212,13 +234,7 @@ export function openaiToAgui(body, threadId, modelId) {
   //   若照旧取「最后一条 user」，会取到时间戳 reminder，真正的用户指令根本
   //   没发给模型 ⇒ 模型回「刚才好像没收到你的具体需求」+ 打招呼（真实故障）。
   //   所以先跳过纯 reminder 的 user 消息；全是 reminder 才退回最后一条 user。
-  const isReminder = (m) => {
-    const s = flattenContent(m?.content).trim()
-    return s.startsWith("<system-reminder")
-      || s.startsWith("Time sampled while preparing turn")
-      || s.startsWith("Elapsed since the preceding")
-      || s.startsWith("Browser time zone for this request")
-  }
+  const isReminder = isReminderMessage
   let picked = null
   let pickedIdx = -1
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -561,8 +577,8 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             }
             const cp = chargedPointsOf(ev)
             if (cp) {
-              // settled 优先；同状态取 updatedAt 更新的（记账推迟到终态，见 settleBilling）
-              if (!billing || cp.status === "settled" || cp.updatedAt >= (billing.updatedAt ?? 0)) billing = cp
+              // settled 优先且不可被晚到 pending 回退；同状态取 updatedAt 更新的（记账推迟到终态）
+              billing = preferBilling(billing, cp)
             }
           } else if (t === "RUN_FINISHED") {
             settleBilling()
@@ -723,7 +739,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
       }
       const cp = chargedPointsOf(ev)
       if (cp) {
-        if (!billing || cp.status === "settled" || cp.updatedAt >= (billing.updatedAt ?? 0)) billing = cp
+        billing = preferBilling(billing, cp)
       }
     }
   }

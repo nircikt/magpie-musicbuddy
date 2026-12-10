@@ -3398,3 +3398,213 @@ test("第七轮: pending 显式单飞语义不变（无 at 不靠 NaN；asked/re
     usageCache.clear(); modelCache.clear(); dailyCache.clear()
   }
 })
+
+// ─── 第九轮：存疑收口（任务级完成态 / 计费乱序 / reminder 交错 / ISO-Z 日界 / 纠偏泄漏）───
+const evs9 = (...events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
+const sse9 = (text) => new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } })
+
+test("第九轮: 任务级 PARTIAL_SUCCESS/SUCCEEDED 也是完成态（前端 Cfe 同一集合，不得烧到 deadline）", () => {
+  const song = { song_id: "s1", song_status: "SUCCESS", song_url: "https://cdn.example/a.mp3", is_deleted: false }
+  assert.equal(AU.generationOutcome({ task_status: "PARTIAL_SUCCESS", songs: [song] }).kind, "ready")
+  assert.equal(AU.generationOutcome({ task_status: "SUCCEEDED", songs: [song] }).kind, "ready")
+  // 失败优先：部分成功但有一首失败 ⇒ failed
+  const bad = { song_id: "s2", song_status: "FAILED", is_deleted: false }
+  assert.equal(AU.generationOutcome({ task_status: "PARTIAL_SUCCESS", songs: [song, bad] }).kind, "failed")
+  // 仍在生成不受影响
+  assert.equal(AU.generationOutcome({ task_status: "GENERATING", songs: [song] }).kind, "pending")
+})
+
+test("第九轮: 轮询遇任务级 PARTIAL_SUCCESS 出音频，不误报 504", async () => {
+  const quoteSse = evs9(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+    { type: "RUN_FINISHED" },
+  )
+  const confirmSse = evs9({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "t9" } }, { type: "RUN_FINISHED" })
+  const mp3 = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0, 0, 0, 0, 0, 0, 1, 2])
+  const mockFetch = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return jsonRes({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      return sse9(msg.role === "tool" ? confirmSse : quoteSse)
+    }
+    if (u.endsWith("/api/agui/generation-status")) {
+      return jsonRes({ ok: true, generation_task: { task_status: "PARTIAL_SUCCESS", songs: [{ song_id: "s", song_status: "SUCCESS", song_url: "https://cdn.example/a.mp3", is_deleted: false }] } })
+    }
+    return new Response(mp3, { status: 200, headers: { "content-type": "audio/mpeg" } })
+  }
+  const res = await AU.handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mockFetch, pollIntervalMs: 1, maxWaitMs: 60 })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("content-type"), "audio/mpeg")
+})
+
+test("第九轮: 计费 settled 不被晚到 pending 回退（流式，乱序帧）", async () => {
+  const before = billingSnapshot().total
+  const sse = evs9(
+    { type: "TEXT_MESSAGE_CONTENT", delta: "好" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 7, status: "settled", updatedAt: 100 } },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 9, status: "pending", updatedAt: 200 } },
+    { type: "RUN_FINISHED" },
+  )
+  const out = await translateAguiStream(sse9(sse), { model: "m", wantUsage: true, sessionID: "r9-billing-stream" }).text()
+  assert.match(out, /"charged_points":7/, "settled 真值不得被 updatedAt 更新的 pending 估价覆盖")
+  assert.match(out, /"billing_status":"settled"/)
+  assert.equal(billingSnapshot().total - before, 7, "账本记 settled 真值，不是 pending 估价")
+})
+
+test("第九轮: 计费 settled(300) 后到 pending(0) 不丢账（非流式）", async () => {
+  const before = billingSnapshot().total
+  const sse = evs9(
+    { type: "TEXT_MESSAGE_CONTENT", delta: "好" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 300, status: "settled", updatedAt: 1 } },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 0, status: "pending", updatedAt: 2 } },
+    { type: "RUN_FINISHED" },
+  )
+  const doc = await (await translateAguiJson(sse9(sse), { model: "m", sessionID: "r9-billing-json" })).json()
+  assert.equal(doc.usage.charged_points, 300)
+  assert.equal(doc.usage.billing_status, "settled")
+  assert.equal(billingSnapshot().total - before, 300, "覆盖成 pending 0 会让真实扣分一分不记")
+})
+
+test("第九轮: 计费正常序 pending→settled、settled 取新 updatedAt 行为不变", async () => {
+  const before = billingSnapshot().total
+  const sse = evs9(
+    { type: "TEXT_MESSAGE_CONTENT", delta: "好" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 5, status: "pending", updatedAt: 1 } },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 7, status: "settled", updatedAt: 2 } },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 8, status: "settled", updatedAt: 3 } },
+    { type: "RUN_FINISHED" },
+  )
+  const doc = await (await translateAguiJson(sse9(sse), { model: "m", sessionID: "r9-billing-order" })).json()
+  assert.equal(doc.usage.charged_points, 8)
+  assert.equal(doc.usage.billing_status, "settled")
+  assert.equal(billingSnapshot().total - before, 8)
+})
+
+test("第九轮: 桥工具回合 [Q,R1,reminder,R2] 不丢 R1（与 openaiToAgui 同口径跳过 reminder）", async () => {
+  WAF.resetWafForTest()
+  const { threadCache } = _internal
+  threadCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let captured = null
+  globalThis.fetch = async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return jsonRes({ code: "0", ok: true, session: { id: "t-r9" } })
+    captured = JSON.parse(init.body)
+    return sse9(evs9({ type: "RUN_STARTED" }, { type: "TEXT_MESSAGE_CONTENT", delta: "完成" }, { type: "RUN_FINISHED" }))
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: {} } } }]
+    await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s-r9" },
+      body: JSON.stringify({
+        model: "m", stream: false, tools,
+        messages: [
+          { role: "user", content: "对比这两个文件的内容" },
+          { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+          { role: "tool", tool_call_id: "c1", name: "read", content: "结果AAA" },
+          { role: "user", content: "<system-reminder>Time sampled while preparing turn 2, step 1: 2026-12-11</system-reminder>" },
+          { role: "tool", tool_call_id: "c2", name: "read", content: "结果BBB" },
+        ],
+      }),
+    })
+    assert.ok(captured)
+    const content = captured.messages[captured.messages.length - 1].content
+    assert.ok(content.includes("结果AAA"), "reminder 之前的工具结果 R1 不得丢")
+    assert.ok(content.includes("结果BBB"))
+    // 全是 reminder 的退化路径：仍按最后一条 user 判定（此处 reminder 后无 tool ⇒ 不触发工具回合）
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    threadCache.clear()
+    WAF.resetWafForTest()
+  }
+})
+
+test("第九轮: isToday 接受 ISO-Z/偏移变体，现网北京本地串行为不变", () => {
+  const { isToday } = dailyUsage
+  const now = new Date("2026-12-10T17:30:00Z") // 北京 2026-12-11 01:30
+  assert.equal(isToday("2026-12-10T17:30:00Z", now), true, "ISO-Z 瞬时=北京今天")
+  assert.equal(isToday("2026-12-11T00:30:00+08:00", now), true, "带 +08:00 偏移的北京今天")
+  assert.equal(isToday("2026-12-09T17:30:00Z", now), false, "北京昨天不算今天")
+  assert.equal(isToday("2026-12-11 00:10:00", now), true, "现网格式回归")
+  assert.equal(isToday("2026-12-10 23:50:00", now), false, "现网格式回归")
+  assert.equal(isToday("2026-12-11", now), true, "纯日期按北京本地日")
+  assert.equal(isToday("", now), false)
+  assert.equal(isToday(null, now), false)
+})
+
+test("第九轮: checkin 流水 ISO-Z 入账判已签，不多打 bootstrap", async () => {
+  WAF.resetWafForTest()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  // 北京今天 00:30 的瞬时取 ISO-Z 写法：UTC 日期恒为前一天 ⇒ 与运行时刻无关的确定性构造
+  const bjToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())
+  const isoZ = new Date(`${bjToday}T00:30:00+08:00`).toISOString()
+  let bootstrapCalls = 0
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/session/bootstrap")) { bootstrapCalls++; return jsonRes({ code: "0", ok: true }) }
+    if (u.includes("/api/points/consumptions")) {
+      return jsonRes({ code: "0", data: { items: [{ entryType: "GRANT", pointDelta: 1000, title: "每日登录MusicBuddy赠送", occurredTime: isoZ }] } })
+    }
+    return jsonRes({ code: "0", data: {} })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const auth = async () => ({ access: "token:t", metadata: { token: "t", accountId: "9", uid: "9" } })
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done", `ISO-Z 入账应判已签：${r.message}`)
+    assert.equal(r.credit, 1000)
+    assert.equal(bootstrapCalls, 0, "已签不得再触发 bootstrap")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    WAF.resetWafForTest()
+  }
+})
+
+test("第九轮: 纠偏重试上游非 2xx（流式 content-type）响应体必须取消释放", async () => {
+  WAF.resetWafForTest()
+  const { threadCache } = _internal
+  threadCache.clear()
+  const orig = globalThis.fetch
+  const prevImpl = globalThis.__mbFetchImpl
+  delete globalThis.__mbFetchImpl
+  let chatCalls = 0, cancelled = false
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return jsonRes({ code: "0", ok: true, session: { id: `t-r9-${Math.random()}` } })
+    chatCalls++
+    if (chatCalls === 1) {
+      return sse9(evs9({ type: "RUN_STARTED" }, { type: "TEXT_MESSAGE_CONTENT", delta: "我是 MusicBuddy，没有本机文件操作能力。" }, { type: "RUN_FINISHED" }))
+    }
+    const body = new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("data: {}\n\n")) }, cancel() { cancelled = true } })
+    return new Response(body, { status: 502, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: {} } } }]
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s-r9-leak" },
+      body: JSON.stringify({ model: "m", stream: false, tools, messages: [{ role: "user", content: "随便聊聊今天的天气" }] }),
+    })
+    assert.equal(res.status, 200, "重试失败应优雅降级返回第一次回答")
+    assert.equal(chatCalls, 2)
+    assert.equal(cancelled, true, "未消费的错误响应体必须 cancel（半开连接泄漏）")
+  } finally {
+    globalThis.fetch = orig
+    if (prevImpl !== undefined) globalThis.__mbFetchImpl = prevImpl
+    threadCache.clear()
+    WAF.resetWafForTest()
+  }
+})

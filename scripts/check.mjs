@@ -117,7 +117,7 @@ run("单测", process.execPath, ["--test", "test.mjs", "test-polish.mjs"])
 }
 
 // ── 7. 真机冒烟（可选）─────────────────────────────────────────────────────
-if (withSmoke) run("真机冒烟", process.execPath, [join(root, ".code", "smoke.mjs")])
+if (withSmoke) run("真机冒烟", process.execPath, [join(root, "scripts", "smoke.mjs")])
 
 console.log(fails.length ? `\n失败 ${fails.length} 项` : "\n全部通过")
 process.exit(fails.length ? 1 : 0)

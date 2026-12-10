@@ -1,6 +1,6 @@
 {
   "name": "magpie-musicbuddy",
-  "version": "0.2.22",
+  "version": "0.2.23",
   "description": "magpie provider plugin for MusicBuddy (Tencent Music AI creation platform) — AG-UI reverse proxy",
   "type": "module",
   "main": "index.mjs",
@@ -44,7 +44,7 @@
   },
   "scripts": {
     "test": "node --test test.mjs test-polish.mjs",
-    "smoke": "node .code/smoke.mjs",
+    "smoke": "node scripts/smoke.mjs",
     "contract": "node scripts/contract-diff.mjs",
     "check": "node scripts/check.mjs",
     "check:full": "node scripts/check.mjs --smoke"

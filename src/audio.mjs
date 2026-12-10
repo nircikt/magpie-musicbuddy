@@ -20,7 +20,12 @@ const GENERATE_RENDER = "render.generate_song"
 const KNOWN_CODES = new Set(Object.values(CODES))
 const COMPLETE_SONG_STATES = new Set(["COMPLETED", "DONE", "PARTIAL_SUCCESS", "SUCCEEDED", "SUCCESS"])
 const FAILED_SONG_STATES = new Set(["AUDITING_FAIL", "CANCELED", "CANCELLED", "ERROR", "FAIL", "FAILED"])
-const COMPLETE_TASK_STATES = new Set(["SUCCESS", "COMPLETED", "DONE"])
+// 第九轮：任务级完成集与歌曲级同源。前端逆向（evidence/main.pretty.txt L5376-5378 的
+// Cfe 枚举 + L8025 dD(n.taskStatus)）对**任务态**用的就是这同一个五态集合：
+// PARTIAL_SUCCESS / SUCCEEDED 也是任务完成。旧版任务集只收 SUCCESS/COMPLETED/DONE，
+// 任务态 PARTIAL_SUCCESS 且全部歌曲已成功时会一直 pending 到 10min deadline 误报 504。
+// 部分失败语义不受影响：generationOutcome 先判失败歌曲（FAILED_SONG_STATES 优先）。
+const COMPLETE_TASK_STATES = COMPLETE_SONG_STATES
 const PLACEHOLDER_MARK = "_PLACEHOLDER_"
 export const DEFAULT_POLL_INTERVAL_MS = 5000
 // 对方实现无限轮询；我们加总时长上限，防挂死任务把连接占到天荒地老

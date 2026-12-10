@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.23 — 第九轮全面自检（计费态覆盖 / 工具回合 reminder / 作歌完成态 / 日期时区硬化 / 纠偏泄漏 + CI 与冒烟入口修复）
+
+第九轮收口最后几条存疑 + handleChat/action 集成顺读，六项中五项实证为真 bug 全修（全 mock 红绿），另修 CI 与冒烟入口缺陷：
+
+- **P2 计费 settled 被晚到 pending 覆盖**：`cp.updatedAt >= billing.updatedAt` 让更新的 pending 覆盖 settled，违背「settled 优先」。实证两种有害后果：settled(7)→pending(9) usage 回退、账本多记；settled(300)→pending(0) 终态 points==recorded==0 **真实扣分 300 一分不记**。新增 preferBilling：跨状态只许 pending→settled 升级、settled 永不被 pending 回退、同状态取新 updatedAt，流式/非流式两处统一。
+- **P2 工具回合 reminder 截断丢消息**：index 工具回合判定 lastUserIdx 不跳 reminder、agui openaiToAgui 跳——两处口径分裂，`[Q, tool R1, reminder(user), tool R2]` 时只发 R2 丢 R1（本 DSH 会话自身就在工具结果批次间注入 user-role reminder，可达）。agui reminder 谓词提为模块级 isReminderMessage 导出，index 导入共用（含全 reminder 退化分支），单一真源。
+- **P2 作歌任务完成态缺 PARTIAL_SUCCESS/SUCCEEDED**：前端逆向完成态枚举含 PARTIAL_SUCCESS/SUCCEEDED 且任务态用同一集合，插件任务集缺这两态 ⇒ 任务态 PARTIAL_SUCCESS+歌曲全 success 时轮询烧到 deadline 误报 504。COMPLETE_TASK_STATES = COMPLETE_SONG_STATES（同源单真值，挂逆向证据），失败优先序不变。
+- **P3 isToday/checkin ISO-Z/偏移变体误判**：带显式时区后缀（Z/±HH:MM/±HHMM）的 occurredTime 按瞬时换算北京日（"2026-12-10T17:30:00Z"=北京今天却判 false，checkin 同构造误报 captcha 多打 bootstrap）；无时区串走原前缀路径，现网北京本地串行为逐条回归不变。checkin 改用同一 isToday（每次取 now 语义保持）。
+- **P3 纠偏重试 up2 非 2xx 流式错误体泄漏**：up2 非 2xx 且 content-type 流式时 fetchWithRetry 不做 clone peek，不 cancel 即半开连接泄漏（同第八轮 CDN 早退类）。补 cancel，优雅降级行为不变。
+- **测试强化**：polish:372 字符串存在性自满足断言改为真实行为断言（65 个客户端 tools 传入 openaiToAgui，上游请求体 tools 恒 []）。
+
+CI 与冒烟入口修复：① ci.yml/release.yml 单测步骤只跑 test.mjs（176 例）漏 test-polish.mjs（59+ 例历轮修复回归）→ 两文件都跑；② `npm run smoke`/`check:full`/check.mjs --smoke/CHECKLIST A4 引用的 `.code/smoke.mjs` 不存在（gitignored 从未提交）→ 新增 committed `scripts/smoke.mjs`（默认零 token 本地路由探针，--paid 可选付费 sanity），四处引用统一改指它。
+
+测试 235 → 244（+9 第九轮回归）。check.mjs 全绿。真机（0.2.22 装机，付费 1 次）：isToday 现网格式 true/ISO-Z 边界确认、本地路由 4/4、quota 自洽（81+10805=10886）、付费 sanity finish=stop usage 26354。
+
 ## 0.2.22 — 第八轮全面自检（作歌超时分类 / CDN 早退释放 / 风控归类 + 测试质量审计）
 
 第八轮聚焦第七轮新增代码复审（authEpoch/daily-usage isToday/缓存守卫交互，查证齐全一致无新 bug）、测试质量审计（228 例 0 假测试，brittle 钉为有意上游事实）、作歌轮询状态机与纠偏完整路径深审。修 3 项作歌链路 bug（全 mock 红绿；作歌扣费不可真机探针，验证以本地挂死服务器+mock CDN 实证）：

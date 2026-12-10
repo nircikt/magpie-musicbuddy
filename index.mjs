@@ -23,13 +23,13 @@ import {
   verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
 import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
-import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
+import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact } from "./src/errors.mjs"
@@ -402,10 +402,18 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
       //   原始 user 请求。若仍只发「最后一条 user」，每轮都会重发原始请求 ⇒ 死循环。
       //   所以：最后一条 user 之后出现 tool 结果 ⇒ 本轮发**合并后的工具结果**。
+      // ⚠ 第九轮：必须与 openaiToAgui 同口径跳过纯 reminder 的 user 消息。
+      //   宿主会把 reminder 插在两条 tool 结果之间（[Q, R1, reminder, R2]，DSH 实测），
+      //   旧版 lastUserIdx 落在 reminder 上 ⇒ 只收 R2、R1 永远丢失。
       const msgs = Array.isArray(parsed.messages) ? parsed.messages : []
       let lastUserIdx = -1
       for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i]?.role === "user") { lastUserIdx = i; break }
+        if (msgs[i]?.role === "user" && !isReminderMessage(msgs[i])) { lastUserIdx = i; break }
+      }
+      if (lastUserIdx === -1) {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          if (msgs[i]?.role === "user") { lastUserIdx = i; break }
+        }
       }
       const toolResults = msgs.slice(lastUserIdx + 1).filter((m) => m?.role === "tool")
       if (toolResults.length > 0) {
@@ -619,6 +627,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
                 doc2.usage && (doc.usage = doc2.usage)
               }
             }
+          } else {
+            // 第九轮：重试失败（非 2xx）时响应体没人消费——流式 content-type 的
+            // 错误响应 fetchWithRetry 不做 clone peek，不 cancel 就是半开连接泄漏
+            //（与第八轮 CDN 早退同口径）。降级返回第一次回答前必须释放。
+            try { await up2.body?.cancel() } catch {}
           }
         } catch { /* 重试失败：返回第一次回答 */ }
       }
@@ -1175,10 +1188,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const queryToday = async () => {
           // ⚠ 北京日期必须**每次查询时**取，不能在签到开头算一次复用：bootstrap + 500ms
           //   复核可能恰好跨过北京零点，入账落在次日，而开头算的 today 仍是旧日 ⇒
-          //   after 复核 startsWith(旧日) 匹配不上次日入账 ⇒ 明明到账却误报 captcha（第六轮实证）。
-          const today = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-          }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
+          //   after 复核匹配不上次日入账 ⇒ 明明到账却误报 captcha（第六轮实证）。
+          //   第九轮：日期判定改用 daily-usage.isToday（内部每次调用取 now，语义同上），
+          //   与今日消耗同口径，且接受 ISO-Z/偏移变体（现网北京本地串行为不变）。
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`, {
             headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
           })
@@ -1190,7 +1202,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           const daily = items.find((x) => {
             if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
             if (!/每日登录/.test(String(x?.title ?? ""))) return false
-            return String(x?.occurredTime ?? x?.businessDate ?? "").startsWith(today)
+            return isToday(x?.occurredTime ?? x?.businessDate ?? "")
           })
           return daily ? { credit: Number(daily.pointDelta) || 0 } : {}
         }

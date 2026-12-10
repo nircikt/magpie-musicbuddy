@@ -24,9 +24,9 @@ jobs:
         with:
           node-version: 24
 
-      # 1. 单测不绿就不发布
+      # 1. 单测不绿就不发布（两个测试文件都要跑：test-polish.mjs 含历轮修复回归）
       - name: 单测
-        run: node --test test.mjs
+        run: node --test test.mjs test-polish.mjs
 
       # 2. tag 和 package.json 必须同一个版本（防止给旧 commit 打错 tag）
       - name: tag 与 package.json 版本一致
