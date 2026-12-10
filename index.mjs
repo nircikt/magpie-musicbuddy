@@ -23,7 +23,7 @@ import {
   verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
@@ -40,6 +40,11 @@ const snapshotModels = () => staticModels()
 // 所以超时用常量，不放 options。
 const TIMEOUT_MS = 180_000
 const LOGIN_TIMEOUT_MS = 5 * 60_000
+
+// 桥接探测窗口（0.2.13）：流式请求先缓存前 ~400 字符文本探测动作信号。
+// 窗口内有动作 ⇒ 照旧聚合走 tool_calls；没有 ⇒ 真流式透传（首字节不再等全轮）。
+// 窗口之后才出现的动作按普通正文走 —— 宁可漏判不可错判（与本地路由同哲学）。
+const BRIDGE_PEEK_CHARS = 400
 
 // 站点账号行显示「并发 8」，这是上游给这个账号的事实额度
 const MAX_CONCURRENCY = 8
@@ -484,13 +489,26 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
     clearWaf() // SSE 放行 ⇒ 风控退避清零（200 风控页已在上面拦截，不会走到这）
     const sid = sessionID || conversationKey
+    const includeUsage = parsed?.stream_options?.include_usage === true
     if (bridgeOn) {
-      // 桥接必须先聚合全文才能识别动作（流式逐段没法判断）；toolNames 复用上方已算好的
+      // 桥接识别动作需要全文；0.2.13 改为有界探测窗口：流式请求先 peek 前
+      // ~BRIDGE_PEEK_CHARS 字符文本。窗口内有动作 / 流已结束 / 探测失败 ⇒
+      // 照旧聚合走原逻辑（tool_calls、纠偏重试、错误出口全部不变）；
+      // 窗口满仍无动作 ⇒ replay 交 translateAguiStream 真流式透传（复用翻译层，
+      // 错误帧/usage/取消语义不回退）。窗口后才出现的动作按正文走（已知取舍）。
       const aggregate = async (resp) => {
         const agg = await translateAguiJson(resp, { model, sessionID: sid })
         return agg.json().catch(() => null)
       }
-      const doc = await aggregate(upstream)
+      let source = upstream
+      if (wantStream) {
+        const probe = await peekAguiStream(upstream, { peekChars: BRIDGE_PEEK_CHARS })
+        if (!probe.signalled && !probe.ended && !probe.failed) {
+          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage })
+        }
+        source = probe.replay()
+      }
+      const doc = await aggregate(source)
       if (!doc || doc.error) {
         return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, { status: doc?.error?.status ?? 502 })
       }
@@ -544,7 +562,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       return wantStream ? contentSseResponse({ model, content, usage: doc?.usage }) : contentJsonResponse({ model, content, usage: doc?.usage })
     }
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage })
       : translateAguiJson(upstream, { model, sessionID: sid })
   }
 
@@ -1119,4 +1137,5 @@ async function planOf(creds, signal) {
 export const _internal = {
   PROVIDER, credsOf, recordOf, successOf, errorResponse, snapshotModels,
   openaiToAgui, threadCache, threadGet, threadSet, THREAD_MOST, verifyToken, CODES, codeOfStatus,
+  BRIDGE_PEEK_CHARS, peekAguiStream,
 }

@@ -2,7 +2,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
-import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent } from "./src/agui.mjs"
+import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent, peekAguiStream } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { chargedPointsOf, recordBilling, billingSnapshot } from "./src/agui.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
@@ -754,7 +754,15 @@ test("契约: 断流不许伪装成正常结束", async () => {
   const text = await out.text()
   assert.match(text, /被截断/)
   assert.match(text, /upstream_timeout/)
-  assert.ok(text.includes("data: [DONE]"))
+  // 0.2.13：错误走顶层 error 事件且不发 [DONE]（旧版补 [DONE] 被标准客户端当成功收尾）
+  assert.ok(!text.includes("data: [DONE]"), "截断后不许发 [DONE]")
+  const frames = text.split("\n\n").filter((f) => f.startsWith("data: ")).map((f) => JSON.parse(f.slice(6)))
+  const err = frames.find((f) => f.error)
+  assert.ok(err, "错误必须能从顶层 error 字段读到")
+  assert.equal(err.error.code, "upstream_timeout")
+  assert.equal(err.error.status, 504)
+  assert.ok(frames.some((f) => f.choices?.[0]?.finish_reason === "error"), "只读 choices 的客户端也要能看到异常终态")
+  assert.ok(!frames.some((f) => f.choices?.[0]?.finish_reason === "stop"), "截断不许伪装 stop")
 })
 
 test("契约: completion_tokens 不再恒 0", async () => {
@@ -2391,6 +2399,485 @@ test("契约: P1 宿主 read schema 用 file_path，本地路由零上游", asyn
     assert.equal(args.path, undefined, "不能再塞宿主不认的 path")
     assert.equal(calls, 0, "上游一次都不该打（含 sessions/create）")
     assert.equal(threadCache.size, 0, "本地路由不建上游会话")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+// ─── 0.2.13 流式桥探测窗口 + OpenAI SSE 兼容性 ─────────────────────────────────
+
+/** SSE 文本 → data 帧对象数组（跳过 [DONE]） */
+const sseFramesOf = (text) => text.split("\n\n")
+  .filter((f) => f.startsWith("data: ")).map((f) => f.slice(6))
+  .filter((s) => s !== "[DONE]").map((s) => JSON.parse(s))
+
+const sseOfText = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+
+/** 逐帧延迟的上游 SSE Response（模拟真实出字节奏；下游取消时安静退出） */
+const delayedSseResponse = (frames, gapMs) => {
+  const enc = new TextEncoder()
+  const body = new ReadableStream({
+    async start(c) {
+      try {
+        for (const f of frames) {
+          c.enqueue(enc.encode(`data: ${JSON.stringify(f)}\n\n`))
+          await new Promise((r) => setTimeout(r, gapMs))
+        }
+        c.close()
+      } catch { /* 下游已取消 */ }
+    },
+  })
+  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+}
+
+// ── ② 流式错误帧：顶层 error 事件，无 [DONE] ──
+
+test("契约: 流式 RUN_ERROR ⇒ 顶层 error 事件 + finish_reason:error，无 [DONE]", async () => {
+  const sse = 'data: {"type":"RUN_ERROR","message":"当前内容生成异常，请调整后重新发起","code":"safety_revoke"}\n\n'
+  const text = await translateAguiStream(new Response(sse), { model: "m" }).text()
+  assert.ok(!text.includes("[DONE]"), "错误后不许发 [DONE]（标准客户端会当成功收尾）")
+  const frames = sseFramesOf(text)
+  const err = frames.find((f) => f.error)
+  assert.ok(err, "错误必须能从顶层 error 字段读到")
+  assert.equal(err.error.code, "audit_blocked")
+  assert.equal(err.error.status, 400)
+  assert.match(err.error.message, /内容生成异常/)
+  assert.ok(frames.some((f) => f.choices?.[0]?.finish_reason === "error"), "只读 choices 的客户端也要能看到异常")
+  assert.ok(!frames.some((f) => f.choices?.[0]?.finish_reason === "stop"), "错误不许伪装 stop")
+})
+
+test("契约: 流式读流中断 ⇒ error 事件收尾，无 [DONE]", async () => {
+  const enc = new TextEncoder()
+  const body = new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"半截"}\n\n'))
+      c.error(new Error("连接断了"))
+    },
+  })
+  const text = await translateAguiStream(new Response(body), { model: "m" }).text()
+  assert.ok(!text.includes("[DONE]"))
+  const frames = sseFramesOf(text)
+  const err = frames.find((f) => f.error)
+  assert.ok(err, "解析失败也要有顶层 error 事件")
+  assert.equal(err.error.code, "upstream_timeout")
+  assert.match(err.error.message, /AG-UI 流解析失败/)
+})
+
+// ── ③ usage 形状 ──
+
+test("契约: include_usage=true ⇒ usage 独立 choices:[] 帧，finish 帧不挂 usage", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"你好"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const text = await translateAguiStream(new Response(sse), { model: "m", wantUsage: true, includeUsage: true }).text()
+  const frames = sseFramesOf(text)
+  const finish = frames.find((f) => f.choices?.[0]?.finish_reason === "stop")
+  assert.ok(finish)
+  assert.equal(finish.usage, undefined, "include_usage 开启时 finish 帧不挂 usage（OpenAI 规范）")
+  const uf = frames.find((f) => Array.isArray(f.choices) && f.choices.length === 0 && f.usage)
+  assert.ok(uf, "usage 必须走独立 choices:[] 帧")
+  assert.ok(uf.usage.completion_tokens > 0)
+  assert.ok(text.includes("data: [DONE]"))
+})
+
+test("契约: 未开 include_usage ⇒ usage 保持挂 finish 帧（宿主兼容）", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"你好"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m", wantUsage: true }).text())
+  const finish = frames.find((f) => f.choices?.[0]?.finish_reason === "stop")
+  assert.ok(finish.usage, "默认 finish 帧挂 usage，不破坏现有宿主")
+  assert.ok(!frames.some((f) => Array.isArray(f.choices) && f.choices.length === 0), "默认不发独立 usage 帧")
+})
+
+test("契约: usage.estimated=true 标注估算输出，prompt_tokens 保持上游真值", async () => {
+  const sse = [
+    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":26100}}',
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"一二三四五"}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  const u = frames.find((f) => f.usage)?.usage
+  assert.ok(u)
+  assert.equal(u.prompt_tokens, 26100, "prompt 是上游真值")
+  assert.equal(u.completion_tokens, Math.ceil(5 / 1.5), "completion 是 ceil(chars/1.5) 估算")
+  assert.equal(u.estimated, true, "估算必须显式标注")
+  const jd = await (await translateAguiJson(new Response(sse), { model: "m" })).json()
+  assert.equal(jd.usage.estimated, true)
+  assert.equal(jd.usage.prompt_tokens, 26100)
+})
+
+test("说明: toolbridge 本地应答 usage 形状（本批不改 toolbridge.mjs）", async () => {
+  // 本地打招呼/身份应答不传 usage ⇒ 没有任何 usage 帧（finish 帧也不挂）
+  const noU = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "你好" }).text())
+  assert.ok(!noU.some((f) => f.usage))
+  // 传 usage 时已是独立 choices:[] 帧（与 OpenAI 规范一致）；但无 estimated 标注，下一批对齐
+  const withU = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "x", usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }).text())
+  const uf = withU.find((f) => f.usage)
+  assert.deepEqual(uf.choices, [])
+  assert.equal(uf.usage.estimated, undefined, "toolbridge 未加 estimated（不改该文件，记录在案）")
+})
+
+// ── ④ 首帧 role ──
+
+test("契约: 流式首帧 delta 带 role:assistant，后续帧不带", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"甲"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"乙"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  const deltas = frames.filter((f) => f.choices?.[0]?.delta && Object.keys(f.choices[0].delta).length > 0)
+  assert.equal(deltas[0].choices[0].delta.role, "assistant")
+  assert.equal(deltas[0].choices[0].delta.content, "甲")
+  assert.equal(deltas[1].choices[0].delta.role, undefined, "后续帧不带 role")
+  assert.equal(deltas[1].choices[0].delta.content, "乙")
+})
+
+test("契约: reasoning 首帧同样带 role:assistant（只首帧）", async () => {
+  const sse = 'data: {"type":"REASONING_MESSAGE_CONTENT","delta":"想"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"答"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  const first = frames.find((f) => f.choices?.[0]?.delta?.reasoning_content)
+  assert.equal(first.choices[0].delta.role, "assistant")
+  const second = frames.find((f) => f.choices?.[0]?.delta?.content)
+  assert.equal(second.choices[0].delta.role, undefined)
+})
+
+test("说明: toolbridge contentSseResponse 首帧暂无 role（不改该文件，下一批对齐）", async () => {
+  const frames = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "你好" }).text())
+  const first = frames.find((f) => f.choices?.[0]?.delta?.content)
+  assert.equal(first.choices[0].delta.role, undefined, "本地应答 SSE 首帧 role 缺失是已知项")
+})
+
+// ── ① 探测窗口：peekAguiStream 单元性质 ──
+
+test("探测窗口: replay 与原始流等价（内容/usage/计费帧全保留）", async () => {
+  const sse = [
+    'data: {"type":"RUN_STARTED"}',
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"甲乙丙"}',
+    'data: {"type":"CUSTOM","name":"context_usage_updated","value":{"usedInputTokens":26100}}',
+    'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"chargedPoints":7,"status":"settled","updatedAt":1}}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const probe = await peekAguiStream(new Response(sse), { peekChars: 400 })
+  assert.equal(probe.ended, true, "短流在窗口内结束")
+  assert.equal(probe.signalled, false)
+  const doc = await (await translateAguiJson(probe.replay(), { model: "m" })).json()
+  const direct = await (await translateAguiJson(new Response(sse), { model: "m" })).json()
+  assert.equal(doc.choices[0].message.content, direct.choices[0].message.content)
+  assert.deepEqual(doc.usage, direct.usage, "usage/计费帧经 replay 不丢")
+})
+
+test("探测窗口: 动作信号在帧边界判定（裸 JSON / 围栏 / 跨帧拼接 / 不误报）", async () => {
+  const mk = (deltas) => deltas.map((d) => `data: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(d)}}`).join("\n\n") + "\n\n" + 'data: {"type":"RUN_FINISHED"}\n\n'
+  // 裸 JSON 跨帧切断：{"too + l":... 拼接后仍能识别
+  const p1 = await peekAguiStream(new Response(mk(['{"too', 'l":"read","args":{}}'])), { peekChars: 400 })
+  assert.equal(p1.signalled, true)
+  assert.equal((await (await translateAguiJson(p1.replay(), { model: "m" })).json()).choices[0].message.content, '{"tool":"read","args":{}}')
+  // ```json 围栏里的 tool JSON
+  const p2 = await peekAguiStream(new Response(mk(['```json\n{"tool":"read","args":{}}\n```'])), { peekChars: 400 })
+  assert.equal(p2.signalled, true)
+  await p2.replay().body.cancel()
+  // 普通文本不误报
+  const p3 = await peekAguiStream(new Response(mk(["普通回答，没有 JSON。"])), { peekChars: 400 })
+  assert.equal(p3.signalled, false)
+  assert.equal(p3.ended, true)
+  await p3.replay().body.cancel()
+  // 窗口满仍无信号 ⇒ 不 ended 不 signalled，调用方走真流式
+  const p4 = await peekAguiStream(new Response(mk(["字".repeat(500)])), { peekChars: 400 })
+  assert.equal(p4.signalled, false)
+  assert.equal(p4.ended, false)
+  assert.equal(p4.text.length, 500, "在帧级边界判断，不切字符")
+  await p4.replay().body.cancel()
+})
+
+test("探测窗口: 探测期读流失败 ⇒ replay 重抛，504/499 语义不回退", async () => {
+  const enc = new TextEncoder()
+  const mkBody = (err) => new ReadableStream({
+    start(c) {
+      c.enqueue(enc.encode('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"半"}\n\n'))
+      c.error(err)
+    },
+  })
+  const p1 = await peekAguiStream(new Response(mkBody(new Error("断了"))), { peekChars: 400 })
+  assert.equal(p1.failed, true)
+  const r1 = await translateAguiJson(p1.replay(), { model: "m" })
+  assert.equal(r1.status, 504)
+  assert.equal((await r1.json()).error.code, "upstream_timeout")
+  // 取消（AbortError）⇒ 499 invalid_request，与 translateAguiJson 现有语义一致
+  const abort = new DOMException("The operation was aborted.", "AbortError")
+  const p2 = await peekAguiStream(new Response(mkBody(abort)), { peekChars: 400 })
+  assert.equal(p2.failed, true)
+  const r2 = await translateAguiJson(p2.replay(), { model: "m" })
+  assert.equal(r2.status, 499)
+  assert.equal((await r2.json()).error.code, "invalid_request")
+})
+
+test("探测窗口: 无 RUN_FINISHED 的截断流经 replay 仍报 504", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"半截"}\n\n'
+  const probe = await peekAguiStream(new Response(sse), { peekChars: 400 })
+  assert.equal(probe.ended, true, "流尽也是 ended")
+  const r = await translateAguiJson(probe.replay(), { model: "m" })
+  assert.equal(r.status, 504)
+  assert.match((await r.json()).error.message, /被截断/)
+})
+
+// ── ① 探测窗口：桥接端到端 ──
+
+test("桥接探测: 无动作长文本 ⇒ 真流式，首字节早于全轮结束（门控回归锁）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  let release
+  const gate = new Promise((r) => { release = r })
+  let upstreamDone = false
+  const enc = new TextEncoder()
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    const body = new ReadableStream({
+      async start(c) {
+        try {
+          // 前 5 帧 × 100 字：探测窗口（400）在第 4 帧就满
+          for (let i = 0; i < 5; i++) c.enqueue(enc.encode(`data: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify("字".repeat(100))}}\n\n`))
+          await gate   // 剩余轮次被门控：旧全缓冲逻辑在这里拿不到首字节
+          c.enqueue(enc.encode(`data: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify("尾".repeat(100))}}\n\n`))
+          c.enqueue(enc.encode('data: {"type":"RUN_FINISHED"}\n\n'))
+          upstreamDone = true
+          c.close()
+        } catch { /* 下游已取消 */ }
+      },
+    })
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const req = loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "ttft" },
+      body: JSON.stringify({ model: "m", stream: true, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "写一篇长文介绍古典音乐的发展" }] }),
+    })
+    // 旧全缓冲：loader.fetch 在 gate 释放前不会返回 ⇒ 2s 超时即回归
+    const res = await Promise.race([req, new Promise((_, rej) => setTimeout(() => rej(new Error("首字节仍被全缓冲（回归）")), 2000))])
+    assert.equal(upstreamDone, false, "上游还没跑完，响应就该开始了")
+    const reader = res.body.getReader()
+    const dec = new TextDecoder()
+    let first = ""
+    while (!first.includes('"content"')) {
+      const { value, done } = await reader.read()
+      assert.ok(!done, "首字节前应已有正文帧")
+      first += dec.decode(value, { stream: true })
+    }
+    assert.equal(upstreamDone, false, "收到首字节时上游仍在门控中（真流式）")
+    release()
+    let rest = first
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      rest += dec.decode(value, { stream: true })
+    }
+    assert.ok(rest.includes("data: [DONE]"))
+    assert.ok(rest.includes('"finish_reason":"stop"'))
+    const joined = sseFramesOf(rest).map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
+    assert.equal(joined.length, 600, "全文 600 字一字不丢")
+  } finally {
+    release()
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("桥接探测: TTFT 前后对照（模拟生产 71/78 全缓冲场景）", async (t) => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const frames = Array.from({ length: 10 }, () => ({ type: "TEXT_MESSAGE_CONTENT", delta: "字".repeat(100) }))
+  frames.push({ type: "RUN_FINISHED" })
+  // 旧逻辑基线：聚合完整轮（translateAguiJson）才有第一个字节
+  const t0 = Date.now()
+  await translateAguiJson(delayedSseResponse(frames, 30), { model: "m" })
+  const oldMs = Date.now() - t0
+  // 新逻辑：桥接流式请求，窗口 400 字（第 4 帧）即出首字节
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return delayedSseResponse(frames, 30)
+  }
+  let newMs = -1
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const t1 = Date.now()
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "ttft2" },
+      body: JSON.stringify({ model: "m", stream: true, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "写一篇长文介绍古典音乐的发展" }] }),
+    })
+    const reader = res.body.getReader()
+    const dec = new TextDecoder()
+    let acc = ""
+    while (!acc.includes('"content"')) {
+      const { value, done } = await reader.read()
+      assert.ok(!done)
+      acc += dec.decode(value, { stream: true })
+    }
+    newMs = Date.now() - t1
+    while (true) { const { done } = await reader.read(); if (done) break }
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+  t.diagnostic(`TTFT 对照：旧全缓冲 ≈${oldMs}ms（10 帧×30ms 全轮），新探测窗口 ≈${newMs}ms（第 4 帧出首字节）`)
+  assert.ok(newMs >= 0 && newMs < oldMs, `新首字节 ${newMs}ms 应早于旧全缓冲 ${oldMs}ms`)
+})
+
+test("桥接探测: 延迟动作（窗口后才出现）按正文流式（已知取舍）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  const late = "前".repeat(500) + '{"tool":"read","args":{"path":"D:/tmp/x.md"}}'
+  // 真实出字节奏：500 字正文先到（窗口满），动作 JSON 在后续帧才出现
+  const lateSse = `data: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify("前".repeat(500))}}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify('{"tool":"read","args":{"path":"D:/tmp/x.md"}}')}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(lateSse, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "late" },
+      body: JSON.stringify({ model: "m", stream: true, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "写一篇长文介绍古典音乐的发展" }] }),
+    })
+    const text = await res.text()
+    assert.ok(!text.includes('"tool_calls"'), "窗口后的动作漏判为正文（宁可漏判不可错判）")
+    assert.ok(text.includes('"finish_reason":"stop"'))
+    const joined = sseFramesOf(text).map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
+    assert.equal(joined, late, "漏判的动作 JSON 原样作为正文，一字不丢")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("桥接探测: 窗口内动作 ⇒ 流式请求仍产出标准 tool_calls", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(sseOfText('{"tool":"read","args":{"path":"D:/tmp/x.md"}}'), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "act" },
+      body: JSON.stringify({ model: "m", stream: true, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    const text = await res.text()
+    assert.ok(text.includes('"finish_reason":"tool_calls"'), `实际: ${text.slice(0, 300)}`)
+    assert.ok(text.endsWith("data: [DONE]\n\n"))
+    const names = sseFramesOf(text).flatMap((f) => f.choices?.[0]?.delta?.tool_calls ?? []).filter((c) => c.function?.name).map((c) => c.function.name)
+    assert.deepEqual(names, ["read"])
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("桥接探测: 窗口内结束的短否认仍走纠偏重试（流式行为不回退）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  let callCount = 0
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    callCount++
+    const payload = JSON.parse(init.body)
+    const last = payload.messages[payload.messages.length - 1]?.content ?? ""
+    if (callCount === 1) {
+      assert.ok(!last.includes("系统纠偏"))
+      return new Response(sseOfText("我不是 DSH，也没有本机文件、命令或浏览器操作能力。我是 MusicBuddy。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    assert.ok(last.includes("系统纠偏"), "重试请求必须带纠偏消息")
+    return new Response(sseOfText('{"tool":"read","args":{"path":"D:/tmp/x.md"}}'), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "denial" },
+      body: JSON.stringify({ model: "m", stream: true, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    const text = await res.text()
+    assert.ok(text.includes('"finish_reason":"tool_calls"'), `短否认应纠偏成 tool_calls，实际: ${text.slice(0, 300)}`)
+    assert.equal(callCount, 2, "应恰好重试一次")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("桥接探测: 窗口内 RUN_ERROR ⇒ 错误出口语义不变（不当 200 正文）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response('data: {"type":"RUN_ERROR","message":"当前内容生成异常，请调整后重新发起","code":"safety_revoke"}\n\n', { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "err" },
+      body: JSON.stringify({ model: "m", stream: true, tools: BRIDGE_TOOLS, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    assert.equal(res.status, 400, "风控拦截仍是 400")
+    assert.equal((await res.json()).error.code, "audit_blocked")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("契约: 宿主 stream_options.include_usage 透传（非桥接与桥接流式两条路）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    const payload = JSON.parse(init.body)
+    const bridged = String(payload.state?.system_prompt ?? "").includes("本地工具桥")
+    return new Response(sseOfText(bridged ? "字".repeat(500) : "奏鸣曲式是一种曲式结构。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    for (const tools of [undefined, BRIDGE_TOOLS]) {
+      const res = await loader.fetch("http://x/v1/chat/completions", {
+        method: "POST",
+        headers: { "x-musicbuddy-session-id": `iu-${tools ? "b" : "n"}` },
+        body: JSON.stringify({ model: "m", stream: true, stream_options: { include_usage: true }, tools, messages: [{ role: "user", content: "介绍一下奏鸣曲式的发展历史" }] }),
+      })
+      const frames = sseFramesOf(await res.text())
+      const uf = frames.find((f) => Array.isArray(f.choices) && f.choices.length === 0 && f.usage)
+      assert.ok(uf, `${tools ? "桥接" : "非桥接"}流式都应有独立 usage 帧`)
+      assert.equal(uf.usage.estimated, true)
+      const finish = frames.find((f) => f.choices?.[0]?.finish_reason === "stop")
+      assert.equal(finish.usage, undefined)
+    }
   } finally {
     globalThis.fetch = realFetch
     threadCache.clear()

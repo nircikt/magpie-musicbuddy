@@ -457,13 +457,26 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
 /**
  * 把 AG-UI 上游 Response 翻译成 OpenAI SSE Response（流式）
  * 必须在 loader.fetch 里调用（magpie 期望 OpenAI 协议）
+ *
+ * 0.2.13 打磨：
+ *   · includeUsage（stream_options.include_usage=true）时 usage 走独立 choices:[] 帧
+ *     （OpenAI 规范）；未开启时保持 finish 帧挂 usage（宿主兼容）。
+ *   · 首个 delta 帧带 role:"assistant"（OpenAI 规范首帧），后续帧不带。
+ *   · 错误（RUN_ERROR / 截断 / 解析失败）改为**顶层 {"error":{...}} SSE 事件**，
+ *     不发 [DONE] —— 旧版把 error spread 进 finish_reason:"stop" 的合法 chunk 再补
+ *     [DONE]，标准 OpenAI 客户端只读 choices 会把错误显示成「正常结束的半截回答」。
+ *     保留一个 finish_reason:"error" 的 chunk，让只读 choices 的客户端也能看到异常。
+ *   · usage.completion_tokens 是 ceil(chars/1.5) 估算，加 estimated:true 标注；
+ *     prompt_tokens 仍是上游 context_usage_updated 的真值。
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "" }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false }) {
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     async start(controller) {
       let finished = false
+      let errored = false
       let sawContent = false
+      let sentRole = false
       let usedInput = 0
       let text = ""
       // 真实扣分来自 run_billing_summary（settled 优先）
@@ -479,6 +492,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       }
       // 上游只给 usedInputTokens，输出侧一个数都没有。报 0 等于告诉 agent
       // 这一轮没消耗上下文，长会话的记账会越滚越偏 —— 给一个有下界的估计值。
+      // estimated:true 明示 completion_tokens 非上游真值（宿主/用户可对账）。
       const usageOf = () => {
         if (!wantUsage) return null
         const completion = text ? Math.max(1, Math.ceil(text.length / 1.5)) : 0
@@ -486,10 +500,36 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           prompt_tokens: usedInput,
           completion_tokens: completion,
           total_tokens: usedInput + completion,
+          estimated: true,
           // 扩展：真实扣分（上游 run_billing_summary 的 chargedPoints）。
           // magpie 忽略未知字段，但排障与对账时能看到钱花在哪。
           ...(billing ? { charged_points: billing.points, billing_status: billing.status } : {}),
         }
+      }
+      // 首帧 delta 补 role:"assistant"，只首帧（后续帧带 role 反而不合规范）
+      const deltaFrame = (delta) => {
+        const d = sentRole ? delta : { role: "assistant", ...delta }
+        sentRole = true
+        controller.enqueue(enc.encode(sseFrame(chunk(id, model, d))))
+      }
+      // 正常结束帧：include_usage 开启时 usage 独立 choices:[] 帧（OpenAI 规范）
+      const finishFrame = (usage) => {
+        if (includeUsage) {
+          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop"))))
+          if (usage) controller.enqueue(enc.encode(sseFrame({
+            id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model,
+            choices: [], usage,
+          })))
+        } else {
+          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usage))))
+        }
+      }
+      // 错误出口：finish_reason:"error" 的 chunk（只读 choices 的客户端可见）
+      // + 顶层 error 事件（标准 OpenAI 客户端从 error 字段读）。调用方不发 [DONE]。
+      const errorOut = (message, code, usage = null) => {
+        errored = true
+        controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "error", usage))))
+        controller.enqueue(enc.encode(sseFrame(errorFrame(message, code))))
       }
       try {
         for await (const ev of parseAguiSSE(upstream.body)) {
@@ -497,17 +537,14 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             sawContent = true
             text += ev.delta
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, { content: ev.delta }))))
+            deltaFrame({ content: ev.delta })
           } else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             text += ev.delta
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, { reasoning_content: ev.delta }))))
+            deltaFrame({ reasoning_content: ev.delta })
           } else if (t === "RUN_ERROR") {
-            controller.enqueue(enc.encode(sseFrame({
-              ...chunk(id, model, {}, "stop"),
-              ...errorFrame(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message)),
-            })))
-            finished = true
             settleBilling()
+            errorOut(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message), usageOf())
+            finished = true
             break
           } else if (t === "CUSTOM") {
             // 平台自报的账单与上下文用量（实测事件名）
@@ -523,7 +560,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             }
           } else if (t === "RUN_FINISHED") {
             settleBilling()
-            controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usageOf()))))
+            finishFrame(usageOf())
             finished = true
             break
           }
@@ -533,24 +570,19 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           settleBilling()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
-          controller.enqueue(enc.encode(sseFrame({
-            ...chunk(id, model, {}, "stop", usageOf()),
-            ...errorFrame(
-              sawContent
-                ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
-                : "上游没有返回任何内容就结束了",
-              CODES.upstreamTimeout,
-            ),
-          })))
+          errorOut(
+            sawContent
+              ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
+              : "上游没有返回任何内容就结束了",
+            CODES.upstreamTimeout,
+            usageOf(),
+          )
         }
-        controller.enqueue(enc.encode("data: [DONE]\n\n"))
+        // [DONE] 只在正常结束发：错误后补 [DONE] 会被标准客户端当成功收尾
+        if (!errored) controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
         settleBilling()
-        controller.enqueue(enc.encode(sseFrame({
-          ...chunk(id, model, {}, "stop", usageOf()),
-          ...errorFrame(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout),
-        })))
-        controller.enqueue(enc.encode("data: [DONE]\n\n"))
+        errorOut(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout, usageOf())
       } finally {
         controller.close()
       }
@@ -564,6 +596,86 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       "x-accel-buffering": "no",
     },
   })
+}
+
+// ─── 桥接探测窗口（0.2.13）─────────────────────────────────────────────────────
+// 背景：桥接（bridgeOn）过去必须聚合完整轮才能识别动作 JSON，带 tools 的流式请求
+// 一个字节都收不到（生产 78 条里 71 条 ms-ttft<50ms 的全缓冲）。
+// 方案：有界探测窗口——逐帧读上游 SSE，缓存前 ~peekChars 字符的**文本增量**
+// （在帧级边界判断，不切字符），同时探测动作信号。窗口内确认有动作 ⇒ 调用方继续
+// 聚合走原 tool_calls 逻辑；窗口满了还没动作 ⇒ 调用方把 replay() 交给
+// translateAguiStream 真流式透传。窗口之后才出现的动作按普通正文走（宁可漏判
+// 不可错判，与本地路由同哲学；误报信号只会退回全缓冲，不会错判正文）。
+//
+// replay() 把已缓存事件重新序列化成 AG-UI SSE，再接上原生成器继续读——
+// 对 translateAguiJson / translateAguiStream 来说与原始上游 Response 等价，
+// 错误帧 / usage / 计费 / 取消语义全部复用现有翻译层，不另写一套拼帧。
+const ACTION_SIGNAL_RE = /\{\s*"(?:tool|name)"\s*:/
+const FENCE_SIGNAL_RE = /```(?:json)?\s*\{/
+const hasActionSignal = (text) => ACTION_SIGNAL_RE.test(text) || FENCE_SIGNAL_RE.test(text)
+
+/**
+ * 探测上游 AG-UI 流的前 peekChars 字符文本。
+ * 返回 { signalled, ended, failed, text, replay }：
+ *   · signalled —— 窗口内出现动作信号（调用方应聚合走 tool_calls 逻辑）
+ *   · ended     —— 窗口没满流就结束（RUN_FINISHED / RUN_ERROR / 流尽），
+ *                  短回答走原聚合路径，行为与旧版完全一致（含纠偏重试）
+ *   · failed    —— 探测期间读流失败（超时/取消），replay 会在缓存帧后重抛，
+ *                  由 translateAguiJson 的 catch 归一成 504/499（语义不变）
+ *   · replay()  —— 只能消费一次；返回与原始上游等价的 SSE Response。
+ *                  必须被消费（aggregate 或 translateAguiStream），否则上游连接不释放。
+ * 窗口只计 TEXT_MESSAGE_CONTENT 的字符（reasoning 不占窗口，动作在正文里）；
+ * maxEvents 是内存上限，reasoning 长流也不会无限缓存。
+ */
+export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 4096 } = {}) {
+  const gen = parseAguiSSE(upstream.body)
+  const buffered = []
+  let text = ""
+  let signalled = false
+  let ended = false
+  let failure = null
+  try {
+    while (buffered.length < maxEvents) {
+      const { value, done } = await gen.next()
+      if (done) { ended = true; break }
+      buffered.push(value)
+      const t = value?.type
+      // 终态帧：流已逻辑结束（后续可能还有计费帧，replay 会继续 drain）
+      if (t === "RUN_FINISHED" || t === "RUN_ERROR") { ended = true; break }
+      if (t === "TEXT_MESSAGE_CONTENT" && typeof value.delta === "string") {
+        text += value.delta
+        if (hasActionSignal(text)) { signalled = true; break }
+        if (text.length >= peekChars) break
+      }
+    }
+  } catch (e) {
+    failure = e   // 空闲超时 / 取消 / 读流失败：replay 时重抛，交给现有错误归一
+  }
+  const enc = new TextEncoder()
+  let replayed = false
+  const replay = () => {
+    if (replayed) throw new Error("peekAguiStream 的 replay 只能消费一次")
+    replayed = true
+    let i = 0
+    const stream = new ReadableStream({
+      async pull(c) {
+        try {
+          if (i < buffered.length) { c.enqueue(enc.encode(sseFrame(buffered[i++]))); return }
+          if (failure) throw failure
+          const { value, done } = await gen.next()
+          if (done) { c.close(); return }
+          c.enqueue(enc.encode(sseFrame(value)))
+        } catch (e) {
+          try { await gen.return() } catch {}
+          c.error(e)
+        }
+      },
+      // 下游提前 break（RUN_FINISHED/RUN_ERROR）⇒ 取消原生成器，释放上游连接
+      async cancel() { try { await gen.return() } catch {} },
+    })
+    return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } })
+  }
+  return { signalled, ended, failed: failure !== null, text, replay }
 }
 
 /** 非流式：聚合 AG-UI SSE → chat.completion JSON */
@@ -642,6 +754,8 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
       prompt_tokens: usedInput,
       completion_tokens: completion,
       total_tokens: usedInput + completion,
+      // completion_tokens 是 ceil(chars/1.5) 估算，非上游真值（prompt 是真值）
+      estimated: true,
       ...(billing ? { charged_points: billing.points, billing_status: billing.status } : {}),
     },
   }), { status: 200, headers: { "content-type": "application/json" } })

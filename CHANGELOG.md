@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.13
+
+### Added
+- **流式桥探测窗口（收益最大）**：bridgeOn 的流式请求不再聚合完整轮才出首字节。`src/agui.mjs` 新增 `peekAguiStream(upstream, { peekChars: 400 })`：逐帧读上游 SSE，缓存前 ~400 字符文本增量（帧级边界判断，不切字符），同时探测动作信号（`{"tool":` / `{"name":` / json 围栏开栏，跨帧拼接后判定）。窗口内有动作 / 流已在窗口内结束 / 探测失败 ⇒ `replay()` 接回原聚合逻辑（tool_calls、纠偏重试、错误出口全部不变，non-stream 与 stream 两条出口都覆盖）；窗口满仍无动作 ⇒ `replay()` 交 `translateAguiStream` 真流式透传（复用现有翻译层，不另写第二套 SSE 拼帧）。生产对照：78 条带 tools 请求里 71 条 ms-ttft<50ms 的全缓冲；单测模拟（10 帧 × 100 字 × 30ms/帧）旧逻辑首字节 ≈334ms（等全轮），新逻辑 ≈93ms（第 4 帧即出）。non-stream 请求照旧聚合返回正文 JSON。
+- **已知取舍（宁可漏判不可错判）**：窗口（前 400 字符文本）之后才出现的动作按普通正文流式透传，与本地指令路由同哲学；信号误报只会退回全缓冲（行为同旧版），不会把正文错判成动作。纠偏重试只覆盖窗口内结束的短回答；长流式回答的能力否认不再纠偏（记录在案）。窗口只计正文增量，reasoning 不占窗口（maxEvents=4096 帧兜底内存）。
+
+### Fixed
+- **流式错误帧被标准客户端吞掉（P2）**：RUN_ERROR / 截断 / 解析失败此前把 error spread 进 `finish_reason:"stop"` 的合法 chunk 再补 `[DONE]`，标准 OpenAI 客户端只读 choices 会把错误显示成「正常结束的半截回答」。现改为 `finish_reason:"error"` 的 chunk（只读 choices 的客户端可见异常）+ 顶层 `{"error":{message,type,code,status}}` SSE 事件，**不发 [DONE]**；`[DONE]` 只在正常结束发。错误码/状态映射不变（safety_revoke 仍 audit_blocked/400，截断仍 upstream_timeout/504）。
+- **usage 形状统一（P2/P3）**：`stream_options.include_usage:true` 时 usage 走独立 `choices:[]` 帧（OpenAI 规范），finish 帧不挂 usage；未开启时保持现有 finish 帧挂 usage（不破坏宿主）。usage 对象加 `estimated:true` —— completion_tokens 是 ceil(chars/1.5) 估算、非上游真值，prompt_tokens 保持上游 context_usage_updated 真值（流式与非流式两条路都标注）。
+- **首帧 role（P3）**：流式首个 delta 帧补 `role:"assistant"`（reasoning 首帧同样），后续帧不带。
+
+### Changed
+- index.mjs 桥接分支接探测窗口（`BRIDGE_PEEK_CHARS=400`，随 `_internal` 导出供测试）；include_usage 经非桥接与桥接两条流式路径透传。
+- **记录在案（本批不改对应文件）**：toolbridge.mjs 本地应答 SSE 首帧无 role、usage 无 estimated 标注（形状已用测试记录，下一批对齐）；constants.mjs 声明 `capabilities.temperature:true` 但采样参数（temperature/top_p 等）未转发上游，能力声明待下一批对齐。
+
+### Tests
+- `node --test test.mjs`：144 → **164**，fail 0。新增：RUN_ERROR/读流中断 ⇒ 顶层 error 事件且无 [DONE]、include_usage 开/关两形状、estimated 标注 + prompt 真值、首帧 role（文本/reasoning）、replay 与原始流等价（内容/usage/计费）、信号帧边界判定（跨帧拼接/围栏/不误报）、探测期失败 504/499 语义、截断流经 replay 仍 504、门控首字节回归锁（上游未跑完必须已出首字节）、TTFT 前后对照、延迟动作取舍、窗口内动作流式 tool_calls、短否认纠偏不回退、桥接 RUN_ERROR 出口语义、include_usage 双路径透传；toolbridge 形状说明 2 条。「断流不许伪装成正常结束」断言更新为新错误帧契约。
+- `node scripts/check.mjs` 全部通过；`node scripts/version.mjs check` PASS。
+
 ## 0.2.12
 
 ### Fixed
