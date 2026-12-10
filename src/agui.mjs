@@ -556,6 +556,25 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       try {
         for await (const ev of parseAguiSSE(upstream.body)) {
           const t = ev?.type
+          if (t === "CUSTOM") {
+            // 平台自报的账单与上下文用量（实测事件名）。
+            // ⚠ 计费帧不绑 RUN_FINISHED（MISSION F31；前端 Mz reducer 在 switch(type) 之前
+            //   预处理 billing，tTe 把 settled 合并进**已结束**的 run）：settled 常在终态之后
+            //   才结算下发，所以终态后仍继续吸收计费/上下文帧，不能见 RUN_FINISHED 就 break。
+            const name = String(ev?.name ?? "")
+            if (name === "context_usage_updated") {
+              const n = Number(ev?.value?.usedInputTokens)
+              if (Number.isFinite(n) && n > 0) usedInput = n
+            }
+            const cp = chargedPointsOf(ev)
+            if (cp) {
+              // settled 优先且不可被晚到 pending 回退；同状态取 updatedAt 更新的（记账推迟到终态）
+              billing = preferBilling(billing, cp)
+            }
+            continue
+          }
+          // RUN_FINISHED 之后只吸收计费/上下文；正文/错误/重复终态一律忽略（run 已成功收口）
+          if (finished) continue
           if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             sawContent = true
             text += ev.delta
@@ -568,27 +587,20 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             errorOut(ev.message || ev.code || "上游运行错误", codeOfRunError(ev.code, ev.message), usageOf())
             finished = true
             break
-          } else if (t === "CUSTOM") {
-            // 平台自报的账单与上下文用量（实测事件名）
-            const name = String(ev?.name ?? "")
-            if (name === "context_usage_updated") {
-              const n = Number(ev?.value?.usedInputTokens)
-              if (Number.isFinite(n) && n > 0) usedInput = n
-            }
-            const cp = chargedPointsOf(ev)
-            if (cp) {
-              // settled 优先且不可被晚到 pending 回退；同状态取 updatedAt 更新的（记账推迟到终态）
-              billing = preferBilling(billing, cp)
-            }
           } else if (t === "RUN_FINISHED") {
-            settleBilling()
-            finishFrame(usageOf())
+            // 不 break：继续 drain 晚到计费帧（settled 常在终态后结算），流尽再统一收口。
+            // 与 translateAguiJson 同口径（它读到流尽才 settle），避免流式漏记 settled 真值、
+            // 把 pending 估价（冻结分）当真实扣分记账。正文增量早已逐帧流式送达，收口仅晚到流尽。
             finished = true
-            break
           }
           // TOOL_CALL / ACTIVITY / STATE_* 等：上游工具在服务端执行，magpie 侧无对应结构，忽略
         }
-        if (!finished) {
+        if (finished) {
+          // 正常收口：RUN_FINISHED 后 drain 完晚到计费帧，按 settled 真值记账 + finish 帧。
+          // RUN_ERROR 也置 finished，但 errored 已真 ⇒ 不重复发 finish（errorOut 已发错误帧）。
+          settleBilling()
+          if (!errored) finishFrame(usageOf())
+        } else {
           settleBilling()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
@@ -604,16 +616,23 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         if (!errored) controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
         settleBilling()
-        // 用户取消（宿主 abort ⇒ 读流抛 AbortError）与上游故障分流，口径同 translateAguiJson：
-        // 499 取消不当 504 失败（agent 不该重试用户已放弃的请求）；
-        // 自有超时是 TimeoutError、空闲看门狗带 idle 标记，仍归 upstream_timeout/504。
-        const aborted = e?.name === "AbortError" && !e?.idle
-        errorOut(
-          aborted ? "请求已取消" : `AG-UI 流解析失败：${e?.message ?? e}`,
-          aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
-          usageOf(),
-          aborted ? 499 : undefined,
-        )
+        // run 已成功结束（RUN_FINISHED 已见）后，drain 晚到计费帧时的读流失败/取消/空闲超时
+        // 不应把成功轮翻成错误：正文早已流式送达，按成功收口（与旧版见 FIN 即 finish 同语义）。
+        if (finished && !errored) {
+          finishFrame(usageOf())
+          controller.enqueue(enc.encode("data: [DONE]\n\n"))
+        } else {
+          // 用户取消（宿主 abort ⇒ 读流抛 AbortError）与上游故障分流，口径同 translateAguiJson：
+          // 499 取消不当 504 失败（agent 不该重试用户已放弃的请求）；
+          // 自有超时是 TimeoutError、空闲看门狗带 idle 标记，仍归 upstream_timeout/504。
+          const aborted = e?.name === "AbortError" && !e?.idle
+          errorOut(
+            aborted ? "请求已取消" : `AG-UI 流解析失败：${e?.message ?? e}`,
+            aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
+            usageOf(),
+            aborted ? 499 : undefined,
+          )
+        }
       } finally {
         controller.close()
       }

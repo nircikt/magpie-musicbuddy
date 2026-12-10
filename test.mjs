@@ -3482,6 +3482,37 @@ test("第九轮: 计费正常序 pending→settled、settled 取新 updatedAt �
   assert.equal(billingSnapshot().total - before, 8)
 })
 
+test("第十轮: 流式吸收 RUN_FINISHED 之后晚到的 settled（计费不绑终态帧，F31）", async () => {
+  const before = billingSnapshot().total
+  const sse = evs9(
+    { type: "TEXT_MESSAGE_CONTENT", delta: "好" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 300, status: "pending", updatedAt: 1 } },
+    { type: "RUN_FINISHED" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 6, status: "settled", updatedAt: 2 } },
+  )
+  const out = await translateAguiStream(sse9(sse), { model: "m", wantUsage: true, sessionID: "r10-late-settled-stream" }).text()
+  assert.match(out, /"charged_points":6/, "终态帧后晚到的 settled 必须被吸收，不能记 pending 估价 300")
+  assert.match(out, /"billing_status":"settled"/)
+  assert.ok(out.includes("data: [DONE]"), "正常收口仍发 [DONE]")
+  assert.equal(billingSnapshot().total - before, 6, "账本记 settled 真值 6，不是 pending 冻结分 300")
+})
+
+test("第十轮: 晚到 settled 流式与非流式口径一致（parity 锁）", async () => {
+  const evs = evs9(
+    { type: "TEXT_MESSAGE_CONTENT", delta: "答" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 300, status: "pending", updatedAt: 1 } },
+    { type: "RUN_FINISHED" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 6, status: "settled", updatedAt: 2 } },
+  )
+  const doc = await (await translateAguiJson(sse9(evs), { model: "m", sessionID: "r10-parity-json" })).json()
+  const out = await translateAguiStream(sse9(evs), { model: "m", wantUsage: true, sessionID: "r10-parity-stream" }).text()
+  const frames = out.split("\n\n").filter((x) => x.startsWith("data: ") && x.slice(6) !== "[DONE]").map((x) => JSON.parse(x.slice(6)))
+  const su = frames.find((f) => f.usage)?.usage
+  assert.equal(su.charged_points, doc.usage.charged_points, "流式/非流式 charged_points 一致")
+  assert.equal(su.billing_status, doc.usage.billing_status, "流式/非流式 billing_status 一致")
+  assert.equal(su.charged_points, 6)
+})
+
 test("第九轮: 桥工具回合 [Q,R1,reminder,R2] 不丢 R1（与 openaiToAgui 同口径跳过 reminder）", async () => {
   WAF.resetWafForTest()
   const { threadCache } = _internal

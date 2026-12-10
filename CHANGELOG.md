@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.24 — 第十轮全面自检（流式终态后晚到 settled 漏记 —— 第九轮「零风险」的漏网边界）
+
+第十轮硬复验第九轮修复（用户点到「零风险收敛」留观项）：preferBilling 取舍矩阵 24 组穷举全合前端 tTe、COMPLETE_TASK_STATES 同源、isReminderMessage index/agui 同引用同语义——这三处确为零风险，但发现**第九轮漏网边界在「读取窗口」而非「取舍逻辑」**，已修：
+
+- **P2 流式终态后晚到 settled 漏记**：流式见 RUN_FINISHED 即 break 关窗，**终态帧之后**才结算下发的 settled 进不了窗口，preferBilling 再正确也取不到 ⇒ 把 pending 估价（冻结分 300）当真实扣分记账、usage 报 pending；非流式 drain 到流尽取 settled 6，两路径对同一输入分歧。mock 实证 `[pending300, FIN, settled6]` 流式修前 charged_points=300/pending/账本+300 → 修后 6/settled/+6（非流式恒 6）。依据 F31「billing 不绑 RUN_FINISHED，解析器要持续监听」+ 前端 Mz reducer 在 switch(type) 前预处理 billing、tTe 把 settled 合并进已结束 run。修复：CUSTOM 计费/上下文帧前置并 continue（终态后仍吸收），RUN_FINISHED 去 break 改置 finished=true 继续 drain，收口移到流尽后统一 settleBilling+finishFrame（与非流式同口径）；正文增量仍逐帧实时流式送达（TTFT 不回退）；catch 加「已成功轮 drain 期读流失败/取消」守卫不翻成错误。
+  - 口径说明：现网抓包（0.2.18 流式 59 帧）settled 在 FIN **之前**，本修复是对协议允许、前端已处理、F31 明文要求的帧序做硬化（mock 实证两路径分歧），非现网已观测故障。
+
+其余逐项穷举复验排除（给证据）：preferBilling 矩阵 24/24、终态四路径都经 preferBilling 无绕过直写、双 FIN 不双记、COMPLETE_TASK_STATES 与前端 Cfe 五态逐字一致、失败优先序穷举、isReminderMessage 19/19 同语义、insights 四类×9 畸形 70 检查零崩溃、waf 冷却数学（30/60/120/240/300 封顶、hits=2000 不溢出、until==now 到期）、handleChat 接缝 10/10。留观（不可达/fail-safe）：conversationKey 首条 reminder 分叉（宿主 reminder 恒追加末尾、instructions 走 system、agent 流 sessionID 优先）、toolbridge isLocalReminder 用 String(content) 对数组 reminder 分歧（真 reminder 是字符串）、insights messagesDigest 对数组 data 索引噪声（真形状是对象）、wantStream=true+200 JSON 成功透传（上游 chat 成功恒 SSE）。
+
+测试 244 → 246（+2：流式吸收 FIN 后晚到 settled 记 6/settled/账本+6；流式与非流式晚到 settled parity 锁）。check.mjs 全绿。真机（0.2.23 装机，付费 1 次）：smoke.mjs exit 0、routeLocalAction 5/5、quota 自洽（85+10801=10886）、sanity finish=stop usage 26395。
+
 ## 0.2.23 — 第九轮全面自检（计费态覆盖 / 工具回合 reminder / 作歌完成态 / 日期时区硬化 / 纠偏泄漏 + CI 与冒烟入口修复）
 
 第九轮收口最后几条存疑 + handleChat/action 集成顺读，六项中五项实证为真 bug 全修（全 mock 红绿），另修 CI 与冒烟入口缺陷：
