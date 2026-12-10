@@ -209,9 +209,11 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
 
     // ── ① config 钩子路径读的顶层平字段 ────────────────────────────
     reasoning: false,
-    // 上游不收客户端工具（实测：传了也不注入模型提示），声明 false 免得宿主
-    // 把工具塞进请求、再等一个永远不来的 tool_calls
-    tool_call: false,
+    // ⚠ 0.2.8 修正：这里曾是 false（0.1.9 之前上游不收客户端工具时留的），
+    //   后果是宿主认为「该模型不支持工具」，**根本不发 tools**，本地工具桥永远不触发
+    //   ——模型只能回「我没有本机权限／桥没注册」。0.1.9 起插件自己把动作翻译成标准
+    //   tool_calls，宿主侧看到的是正常工具调用，所以必须声明 true。
+    tool_call: true,
     attachment: false,
     modalities: { input: ["text"], output: ["text"] },
 
@@ -221,7 +223,7 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
       temperature: true,
       reasoning: false,
       attachment: false,
-      toolcall: false,
+      toolcall: true,
       // 五个模态键必须显式布尔：省掉 image ≠ 不支持，宿主会拿 models.dev 同名模型投票
       input: { text: true, image: false, audio: false, video: false, pdf: false },
       output: { text: true, image: false, audio: false, video: false, pdf: false },

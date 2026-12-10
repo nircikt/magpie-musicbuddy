@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.8
+
+### 真 bug：模型声明「不支持工具」导致工具桥永不触发
+- 现象：用户在插件卡片里开着「本地工具桥」，agent 里模型仍回「我这轮没有本机命令和文件读写权限（桥没注册）」。开关是开的，桥却根本没被调用。
+- 根因：src/constants.mjs 的模型条目把 tool_call / capabilities.toolcall 声明成 **false**（0.1.9 之前「上游不收客户端工具」的旧结论，连单测都钉死了 false）。宿主看到模型不支持工具 ⇒ **压根不把 tools 发过来** ⇒ clientTools 为空 ⇒ bridgeOn=false，桥形同不存在。
+- 修复：文本模型两条路径都声明 tool_call:true / capabilities.toolcall:true（作歌 audio-only 模型仍 false，它走 /v1/audio/speech）。0.1.9 起插件自己把文本动作翻译成标准 tool_calls，宿主侧就是正常工具调用。
+- 测试：改掉钉死 false 的旧断言，新增「文本模型必须声明支持工具」全目录断言，116 全绿。
+
 ## 0.2.7
 
 ### 能力否认纠偏重试（真实故障截图 2026-12-10 12:20）

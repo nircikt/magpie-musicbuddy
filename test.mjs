@@ -469,9 +469,13 @@ test("契约: provider.models 返回值原样当 Model 用，必须有 api + cap
       assert.equal(typeof caps.input?.[k], "boolean", `${id} capabilities.input.${k} 不是布尔`)
       assert.equal(typeof caps.output?.[k], "boolean", `${id} capabilities.output.${k} 不是布尔`)
     }
-    // 上游不收客户端工具：声明 false，免得宿主塞 tools 再等一个永远不来的 tool_calls
-    assert.equal(caps.toolcall, false)
-    assert.equal(m.tool_call, false)
+    // ⚠ 0.2.8 修正：这里曾钉死 toolcall=false（「上游不收客户端工具」的旧结论）。
+    //   后果：宿主认为模型不支持工具 → **不发 tools** → 本地工具桥永不触发 →
+    //   模型只能回「我没有本机权限／桥没注册」。0.1.9 起插件自己翻译成 tool_calls，
+    //   文本模型必须声明 true；作歌模型（audio-only）例外。
+    const audioOnly = m.modalities?.output?.includes?.("audio") && !caps.output?.text
+    assert.equal(caps.toolcall, !audioOnly, `${id} toolcall 声明错`)
+    assert.equal(m.tool_call, !audioOnly, `${id} 顶层 tool_call 声明错`)
   }
 })
 
@@ -1790,7 +1794,25 @@ test("契约: 能力否认 ⇒ 纠偏重试后拿到 tool_calls", async () => {
   }
 })
 
-test("tool_calls 响应: 数组动作生成多个 tool_calls（JSON + SSE）", async () => {  const actions = [{ tool: "read", args: { path: "a" } }, { tool: "pwsh", args: { command: "dir" } }]
+// ─── 模型能力声明（0.2.8 真 bug：toolcall=false 让宿主根本不发 tools，桥永不触发）───
+test("模型条目: 文本模型必须声明支持工具（否则宿主不发 tools，桥形同不存在）", () => {
+  const all = C.staticModels()
+  const ids = Object.keys(all)
+  assert.ok(ids.length > 0)
+  for (const id of ids) {
+    const m = all[id]
+    // 作歌模型（audio-only）例外：走 /v1/audio/speech，不收工具
+    if (m.modalities?.output?.includes?.("audio")) {
+      assert.equal(m.tool_call, false, `${id} 作歌模型不该声明工具`)
+      continue
+    }
+    assert.equal(m.tool_call, true, `${id} 顶层 tool_call 必须为 true`)
+    assert.equal(m.capabilities?.toolcall, true, `${id} capabilities.toolcall 必须为 true`)
+  }
+})
+
+test("tool_calls 响应: 数组动作生成多个 tool_calls（JSON + SSE）", async () => {
+  const actions = [{ tool: "read", args: { path: "a" } }, { tool: "pwsh", args: { command: "dir" } }]
   const jr = TB.toolCallJsonResponse({ model: "m", action: actions })
   const jd = await jr.json()
   assert.equal(jd.choices[0].message.tool_calls.length, 2)
