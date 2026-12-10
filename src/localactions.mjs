@@ -120,8 +120,19 @@ export function routeLocalAction(messages, toolNames) {
 
   const s = text.replace(POLITE_RE, "")
   const shell = pick(SHELL_TOOLS)
-  // 未加引号的目标含空格 ⇒ 多目标/不明确，一律放弃（引号包裹的带空格路径是显式单目标）
+  // 未加引号的目标含空格 ⇒ 默认视为多目标/不明确，放弃（引号包裹的带空格路径是显式单目标）
   const single = (v, quoted) => (quoted || !/\s/.test(v)) ? v : null
+  // ⚠ 例外（0.2.10 实测补）：Windows 路径天然带空格（"D:\DSH NEXT\…"），用户很少加引号。
+  //   只要整体是一个**显式绝对路径形状**（盘符或 UNC 开头），空格在路径里是正常字符，
+  //   不能当多目标否掉——否则最常见的 `列一下 D:\…\workspace\` 全部漏判。
+  //   仍拒绝：不以盘符/UNC 开头、或形状不像路径（无结尾分隔符且末段无扩展名）的带空格目标。
+  const singlePath = (v, quoted) => {
+    if (quoted) return v
+    if (!/\s/.test(v)) return v
+    if (!/^([A-Za-z]:[\\/]|\\\\)/.test(v)) return null
+    if (!/[\\/]$/.test(v) && !/\.[A-Za-z0-9]{1,10}$/.test(v)) return null
+    return v
+  }
 
   // ① 打开网页：浏览器类工具用 {url}（schema 未知时 url 是通用键）；pwsh 回落 Start-Process
   const um = URL_VERB_RE.exec(s)
@@ -139,7 +150,7 @@ export function routeLocalAction(messages, toolNames) {
   const lm = LIST_VERB_RE.exec(s)
   if (lm) {
     const { value, quoted } = cleanToken(lm[1])
-    const path = asDirPath(single(value, quoted) ?? "")
+    const path = asDirPath(singlePath(value, quoted) ?? "")
     if (path) {
       const lt = pick(LIST_TOOLS)
       if (lt) return { tool: lt, args: { path } }
@@ -151,7 +162,7 @@ export function routeLocalAction(messages, toolNames) {
   const rm = READ_VERB_RE.exec(s)
   if (rm) {
     const { value, quoted } = cleanToken(rm[1])
-    const path = asFilePath(single(value, quoted) ?? "")
+    const path = asFilePath(singlePath(value, quoted) ?? "")
     if (path) {
       const rt = pick(READ_TOOLS)
       if (rt) return { tool: rt, args: { path } }

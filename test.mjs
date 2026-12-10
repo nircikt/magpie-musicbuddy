@@ -1999,9 +1999,29 @@ test("本地路由反例: 工具集里没有对应工具（绝不编造工具名
   assert.equal(LA.routeLocalAction(U("打开 https://example.com"), []), null)
 })
 
-test("本地路由反例: 多目标 / 未加引号的带空格路径", () => {
+test("本地路由反例: 多目标", () => {
   assert.equal(LA.routeLocalAction(U("打开 https://a.com https://b.com"), ROUTE_TOOLS), null)
-  assert.equal(LA.routeLocalAction(U("读一下 D:\\My Docs\\a.txt"), ROUTE_TOOLS), null)
+  // 不以盘符/UNC 开头、形状也不像路径的带空格目标仍然放弃
+  assert.equal(LA.routeLocalAction(U("读一下 My Docs a.txt"), ROUTE_TOOLS), null)
+})
+
+// 0.2.10：Windows 路径天然带空格，用户很少加引号——之前被「多目标」闸门整类否掉，
+// 实测 `列一下 D:\DSH NEXT\Harness\workspace\default-workspace\` 漏判走上游撞人设。
+test("本地路由: 未加引号的带空格绝对路径仍按单目标解析", () => {
+  assert.deepEqual(
+    LA.routeLocalAction(U("读一下 D:\\DSH NEXT\\Harness\\workspace\\a.md"), ["read"]),
+    { tool: "read", args: { path: "D:\\DSH NEXT\\Harness\\workspace\\a.md" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U("列一下 D:\\DSH NEXT\\Harness\\workspace\\default-workspace\\"), ["list"]),
+    { tool: "list", args: { path: "D:\\DSH NEXT\\Harness\\workspace\\default-workspace\\" } },
+  )
+  assert.deepEqual(
+    LA.routeLocalAction(U("列一下 D:\\My Projects\\"), ["pwsh"]),
+    { tool: "pwsh", args: { command: "Get-ChildItem -LiteralPath 'D:\\My Projects\\'" } },
+  )
+  // 形状不像路径的带空格目标依旧拒绝（无结尾分隔符、末段无扩展名）
+  assert.equal(LA.routeLocalAction(U("列一下 D:\\My Projects"), ROUTE_TOOLS), null)
 })
 
 test("本地路由反例: 未闭合引号", () => {
