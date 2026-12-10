@@ -13,10 +13,11 @@ import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
-import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote } from "./src/toolbridge.mjs"
+import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
+import { translateAguiStream } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
-import { browserTokenLogin } from "./src/browser-login.mjs"
+import { browserTokenLogin, cdpToken } from "./src/browser-login.mjs"
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
@@ -632,4 +633,143 @@ test("polish12: 作歌 loader 冷却闸门 429 带 retry-after 头（与 chat �
     assert.ok(ra >= 1, "冷却闸门必须给 retry-after，宿主才能精确冷却")
     assert.equal(w.hits, 1, "闸门不得重复记账")
   })
+})
+
+test("polish13: 200 信封失效码优先于 missingAccount 文案（0.2.17 顺序修复）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ code: "0", ok: true, session: { id: "t1" } })
+    return json({ code: "090001", message: "账号 ID 对应的登录已失效" })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "今天天气如何" }] }),
+    })
+    assert.equal(r.status, 401, "090001 是登录失效，不能被文案匹配抢成 400 配置问题")
+    assert.equal(r.headers.get("x-magpie-sign-in"), "expired")
+  })))
+  threadCache.clear()
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ code: "0", ok: true, session: { id: "t2" } })
+    return json({ code: "0", success: true, message: "账号 ID 校验通过" })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "今天天气如何" }] }),
+    })
+    assert.notEqual(r.status, 400, "成功信带账号字样不得误杀成 missingAccount")
+  })))
+})
+
+// ─── ⑭ 第三轮代码猎查（code3）：核心工具置顶 / 目录拉取失败短 TTL / 流取消 499 / CDP 挂死 ───
+
+test("polish14: 核心工具（read/write/edit/glob/grep/pwsh）置顶，100+ 工具截断不丢", () => {
+  // DSH 工具顺序不保证核心在前：read/write 常排在 MCP 工具之后（本会话实测 read≈85 位）。
+  // 只钉媒体工具时，60 截断会把 read/write 整个丢掉 ⇒ 模型无法读写文件（0.2.11 图像故障同类）。
+  const filler = Array.from({ length: 100 }, (_, i) => ({ name: `mcp__filler__tool_${i}`, description: "d" }))
+  const core = ["read", "write", "edit", "glob", "grep", "pwsh"].map((n) => ({
+    name: n, description: "core", parameters: { type: "object", properties: { file_path: {}, offset: {}, limit: {}, content: {}, command: {}, pattern: {} } },
+  }))
+  const tools = [...filler, ...core, { name: "mcp__magpie-image__generate_image", description: "gen" }]
+  const out = normalizeClientTools(tools)
+  assert.ok(out.length <= 60)
+  for (const n of ["read", "write", "edit", "glob", "grep", "pwsh"]) {
+    assert.ok(out.some((t) => t.name === n), `核心工具 ${n} 必须在 60 截断后存活`)
+  }
+  assert.ok(out.some((t) => t.name === "mcp__magpie-image__generate_image"), "媒体置顶不回退")
+  const note = bridgeUserNote(tools)
+  for (const n of ["read", "write", "edit", "glob", "grep", "pwsh"]) {
+    assert.ok(note.includes(`- ${n}`), `note 预算截尾后必须仍含核心工具 ${n}`)
+  }
+})
+
+test("polish14: 模型目录失败短 TTL——连续失败不反复打上游，refresh:true 绕过", async () => {
+  const p = await MusicBuddyPlugin({})
+  let calls = 0
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async () => {
+    calls++
+    throw new Error("网络挂了")
+  }, async () => {
+    const auth = { access: "token:failttl-tok", metadata: { token: "failttl-tok", accountId: "91414" } }
+    const given = { models: { kept: { id: "kept", name: "上一份好目录" } } }
+    const out1 = await p.provider.models(given, { auth })
+    const out2 = await p.provider.models(given, { auth })
+    assert.equal(calls, 1, "失败短 TTL 内必须吃缓存，不能每次打上游（故障期放大撞风控）")
+    assert.equal(out2, out1)
+    assert.equal(out2[Symbol.for("magpie.fellBack")], true)
+    await p.provider.models(given, { auth, refresh: true })
+    assert.equal(calls, 2, "refresh:true 是用户明确刷新，必须绕过失败缓存")
+  })))
+})
+
+test("polish14: 流式读流 AbortError（用户取消）⇒ 499 取消帧，不是 504 解析失败", async () => {
+  const enc = new TextEncoder()
+  let n = 0
+  const body = new ReadableStream({
+    pull(c) {
+      n++
+      if (n === 1) { c.enqueue(enc.encode(`data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", delta: "半句" })}\n\n`)); return }
+      c.error(new DOMException("This operation was aborted", "AbortError"))
+    },
+  })
+  const resp = translateAguiStream(new Response(body), { model: "m" })
+  const text = await resp.text()
+  const frames = text.split("\n\n").filter((f) => f.startsWith("data: ")).map((f) => JSON.parse(f.slice(6)))
+  const err = frames.find((f) => f.error)
+  assert.ok(err, "必须有顶层 error 帧")
+  assert.equal(err.error.status, 499, "用户取消是 499，不是 504（agent 不该重试已放弃的请求）")
+  assert.equal(err.error.code, "invalid_request")
+  assert.ok(!text.includes("[DONE]"))
+})
+
+test("polish14: 流式读流 TimeoutError 仍 504 upstream_timeout（取消分类不误伤）", async () => {
+  const body = new ReadableStream({
+    pull(c) { c.error(new DOMException("signal timed out", "TimeoutError")) },
+  })
+  const resp = translateAguiStream(new Response(body), { model: "m" })
+  const text = await resp.text()
+  const frames = text.split("\n\n").filter((f) => f.startsWith("data: ")).map((f) => JSON.parse(f.slice(6)))
+  const err = frames.find((f) => f.error)
+  assert.ok(err)
+  assert.equal(err.error.status, 504)
+  assert.equal(err.error.code, "upstream_timeout")
+})
+
+test("polish14: CDP 连接中途关闭（登录窗口被关/浏览器崩溃）⇒ cdpToken 快速失败，不无限挂起", { timeout: 8000 }, async () => {
+  const OrigWS = globalThis.WebSocket
+  class FakeWS {
+    constructor() { this.ls = {}; setTimeout(() => this._fire("open", {}), 0) }
+    addEventListener(t, fn) { (this.ls[t] ??= []).push(fn) }
+    removeEventListener(t, fn) { this.ls[t] = (this.ls[t] ?? []).filter((f) => f !== fn) }
+    _fire(t, ev) { for (const fn of [...(this.ls[t] ?? [])]) fn(ev) }
+    send() { setTimeout(() => this._fire("close", {}), 10) }
+    close() {}
+  }
+  globalThis.WebSocket = FakeWS
+  try {
+    await assert.rejects(() => cdpToken("ws://127.0.0.1:9/devtools/page/x"), /CDP/)
+  } finally { globalThis.WebSocket = OrigWS }
+})
+
+test("polish15: 200 业务错误信封 message 回显 token 必须 redact（0.2.17）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ code: "0", ok: true, session: { id: "t9" } })
+    return json({ code: "050001", success: false, message: "审核失败 tok-SECRET-123 请重试" })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok-SECRET-123", metadata: { token: "tok-SECRET-123", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "今天天气如何" }] }),
+    })
+    const body = await r.text()
+    assert.ok(!body.includes("tok-SECRET-123"), "200 信封错误文本不得回显 token")
+  })))
 })

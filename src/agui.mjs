@@ -526,10 +526,10 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       }
       // 错误出口：finish_reason:"error" 的 chunk（只读 choices 的客户端可见）
       // + 顶层 error 事件（标准 OpenAI 客户端从 error 字段读）。调用方不发 [DONE]。
-      const errorOut = (message, code, usage = null) => {
+      const errorOut = (message, code, usage = null, status) => {
         errored = true
         controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "error", usage))))
-        controller.enqueue(enc.encode(sseFrame(errorFrame(message, code))))
+        controller.enqueue(enc.encode(sseFrame(errorFrame(message, code, { status }))))
       }
       try {
         for await (const ev of parseAguiSSE(upstream.body)) {
@@ -582,7 +582,16 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         if (!errored) controller.enqueue(enc.encode("data: [DONE]\n\n"))
       } catch (e) {
         settleBilling()
-        errorOut(`AG-UI 流解析失败：${e?.message ?? e}`, CODES.upstreamTimeout, usageOf())
+        // 用户取消（宿主 abort ⇒ 读流抛 AbortError）与上游故障分流，口径同 translateAguiJson：
+        // 499 取消不当 504 失败（agent 不该重试用户已放弃的请求）；
+        // 自有超时是 TimeoutError、空闲看门狗带 idle 标记，仍归 upstream_timeout/504。
+        const aborted = e?.name === "AbortError" && !e?.idle
+        errorOut(
+          aborted ? "请求已取消" : `AG-UI 流解析失败：${e?.message ?? e}`,
+          aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
+          usageOf(),
+          aborted ? 499 : undefined,
+        )
       } finally {
         controller.close()
       }

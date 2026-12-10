@@ -63,6 +63,10 @@ const SUCCESS_BIZ_CODES = new Set(["", "0", "200", "success", "ok"])
 
 // 模型目录缓存：60 秒。宿主短时间内会连续调 models 钩子。
 const MODEL_TTL_MS = 60_000
+// 失败短 TTL（0.2.17，第三轮猎查）：上游故障期宿主仍会反复调 models 钩子，
+// 失败不缓存时每次调用都打一次上游（各带 15s 超时），放大限流/风控面。
+// 失败兜底缓存 30 秒；refresh:true（用户明确刷新）绕过。
+const MODEL_FAIL_TTL_MS = 30_000
 
 /**
  * 上游请求出口（统一 WAF 判定 + 冷却记账）。
@@ -461,14 +465,17 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       try { doc = JSON.parse(text) } catch { /* 非 JSON，按未知内容处理 */ }
       if (doc) {
         const bizCode = String(doc?.code ?? "")
-        if (MISSING_ACCOUNT_RE.test(String(doc?.message ?? ""))) {
-          return errorResponse(`上游要求 X-Account-Id：${doc.message}。请用「浏览器登录」重新导入`, CODES.missingAccount)
-        }
+        // 0.2.17：失效码优先于 missingAccount 文案匹配（与 parseMb 同口径：parseMb 的
+        // missingAccount 只在 HTTP 401 成立）。否则 200 + 090001 且 message 带「账号 ID」
+        // 会被误报 400 配置问题，用户不重登永远修不好；成功信封带账号字样也不许误杀。
         if (EXPIRED_CODES.includes(bizCode)) {
           return errorResponse(`登录已失效（code ${bizCode}）`, CODES.sessionExpired, { signIn: "expired" })
         }
+        if (bizCode && !SUCCESS_BIZ_CODES.has(bizCode) && MISSING_ACCOUNT_RE.test(String(doc?.message ?? ""))) {
+          return errorResponse(`上游要求 X-Account-Id：${redact(String(doc.message), [creds.token])}。请用「浏览器登录」重新导入`, CODES.missingAccount)
+        }
         if (doc?.success === false || doc?.ok === false) {
-          return errorResponse(String(doc?.message ?? doc?.msg ?? "上游业务错误"), CODES.upstreamError)
+          return errorResponse(redact(String(doc?.message ?? doc?.msg ?? "上游业务错误"), [creds.token]), CODES.upstreamError)
         }
         // ⚠ A1 防线：HTTP 200 + 业务码的**错误信封**不许当正文透传。
         //   实测过的成功信封只有 `code:"0"`（另有 J17 记录的 "200"/"success" 变体）；
@@ -477,7 +484,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         //   已知哨兵码之外才判错，避免把将来新增的成功码误杀。
         if (bizCode && !SUCCESS_BIZ_CODES.has(bizCode)) {
           return errorResponse(
-            `上游业务错误（code ${bizCode}）：${String(doc?.message ?? doc?.msg ?? "").slice(0, 200)}`,
+            `上游业务错误（code ${bizCode}）：${redact(String(doc?.message ?? doc?.msg ?? ""), [creds.token]).slice(0, 200)}`,
             CODES.upstreamError,
           )
         }
@@ -494,7 +501,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
       }
       // 既不是 SSE 也不是 JSON：多半是网关错误页，别把它当模型回答
-      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${text.slice(0, 200)}`, CODES.upstreamError)
+      return errorResponse(`MusicBuddy 返回了非预期内容（content-type: ${ct || "无"}）：${redact(text, [creds.token]).slice(0, 200)}`, CODES.upstreamError)
     }
 
     clearWaf() // SSE 放行 ⇒ 风控退避清零（200 风控页已在上面拦截，不会走到这）
@@ -623,7 +630,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // refresh: true 是宿主明确要重新拉（用户点了刷新），必须吃一次上游
         const key = `${creds.accountId}|${creds.token.slice(-8)}`
         const hit = modelCache.get(key)
-        if (!refresh && hit && Date.now() - hit.at < MODEL_TTL_MS) return hit.models
+        if (!refresh && hit && Date.now() - hit.at < (hit.failed ? MODEL_FAIL_TTL_MS : MODEL_TTL_MS)) return hit.models
         if (hit?.pending) return hit.pending
 
         const pending = (async () => {
@@ -644,6 +651,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             const fallback = given?.models ?? snapshotModels()
             try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
             try { fallback[Symbol.for("magpie.fellBackWhy")] = `MusicBuddy 模型目录拉取失败：${e?.message ?? e}` } catch {}
+            // 失败短 TTL：兜底表带 fellBack 标记缓存 30s，故障期宿主反复调钩子不再反复打上游
+            modelCache.set(key, { at: Date.now(), models: fallback, failed: true })
             return fallback
           }
         })()

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.17 — 第三轮全面自检（目录/流式/登录收尾 + 错误分类顺序）
+
+第三轮代码猎查（模型目录、flattenContent、thread 键、流式看门狗/取消、errors、options）+ 真机 5 探针（付费 3 次：多轮记忆、流式取消）。修 6 项：
+
+- **P2 200 错误信封分类顺序**：`090001` 失效码 + message 带「账号 ID」曾被文案匹配抢成 400 配置问题（用户不重登永远修不好）。失效码判定前移、missingAccount 仅限非成功业务码（与 parseMb 同口径）；成功信封带账号字样不再误杀。
+- **P2 核心工具被 60 截断丢掉**：normalizeClientTools 只钉媒体后缀，DSH ~95 工具时 read/write/pwsh 排 60 名外整个丢失（模型无法读写文件）。CORE_TOOL_NAMES（read/write/edit/glob/grep/pwsh/list）按同名/`__`/`.` 后缀钉住，媒体仍置顶。
+- **P2 模型目录失败无短 TTL**：上游目录故障期宿主反复调 models 钩子每次都打上游（各 15s 超时）放大风控面。失败兜底带 fellBack 缓存 30s，`refresh:true` 绕过。
+- **P3 流式取消误报 504**：translateAguiStream catch 把 AbortError 一律报 upstream_timeout/504（agent 可能重试已放弃的请求）。非看门狗的 AbortError 改 499「请求已取消」，TimeoutError 仍 504。
+- **P3 登录窗口关闭后 CDP 永久挂起**：cdpSend 只监听 message，ws close/error 时 Promise 永不 settle（登录卡死 + Temp profile 残留）。补 close/error 监听 + 10s 超时 + send 同步抛错捕获。
+- **P3 200 信封错误文本回显 token**：非 2xx 路径有 redact，200 信封 message 直接进错误文本。四处补 redact（missingAccount/success:false/未知业务码/非 JSON 页）。
+
+测试 196 → 203（+7 回归，全部红绿验证）。真机（0.2.16 装机）：四类本地路由 usage 0、反例 5/5 放行、同 session 两轮暗号 ZX-4417 答对（thread 复用）、流式首帧后 abort 仅一条 499 无重试配对。宿主侧 `/v1/models` 扁平化（audio 报 tool_call:true、reasoning:true、input 添 image）依旧，属宿主投影层。
+
 ## 0.2.16 — 第二轮全面自检（剩余模块猎查 + 真机回归）
 
 第二轮代码猎查覆盖首轮未深审模块（audio/insights/daily-usage/browser-login/waf/钩子层）与 0.2.15 新改动，真机回归 6 探针（付费 3 次）。修 8 项：

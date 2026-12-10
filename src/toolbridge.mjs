@@ -77,7 +77,13 @@ const PRIORITY_TOOL_SUFFIXES = [
   "generation_result",
   "analyze_image",
 ]
-const isPriority = (name) => PRIORITY_TOOL_SUFFIXES.some((s) => name === s || name.endsWith("__" + s) || name.endsWith("." + s))
+// 0.2.17（第三轮猎查）：核心文件/命令工具同样钉住。客户端工具顺序不保证核心在前
+// （DSH 实测 read/write 排在 MCP 工具之后，约 85/95 位），只钉媒体工具时 60 截断
+// 会把 read/write/pwsh 整个丢掉 ⇒ 模型无法读写文件（0.2.11 图像工具故障同类）。
+const CORE_TOOL_NAMES = ["read", "write", "edit", "glob", "grep", "pwsh", "list"]
+const matchesTool = (name, s) => name === s || name.endsWith("__" + s) || name.endsWith("." + s)
+const isPriority = (name) => PRIORITY_TOOL_SUFFIXES.some((s) => matchesTool(name, s))
+const isCore = (name) => CORE_TOOL_NAMES.some((s) => matchesTool(name, s))
 
 /**
  * OpenAI tools 数组 → [{name, description, props}]（优先工具置顶、保序、去重、截断）
@@ -103,8 +109,9 @@ export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, desc
     all.push({ name, description: desc, props })
   }
   const pinned = all.filter((t) => isPriority(t.name))
-  const rest = all.filter((t) => !isPriority(t.name))
-  return [...pinned, ...rest].slice(0, maxTools)
+  const core = all.filter((t) => !isPriority(t.name) && isCore(t.name))
+  const rest = all.filter((t) => !isPriority(t.name) && !isCore(t.name))
+  return [...pinned, ...core, ...rest].slice(0, maxTools)
 }
 
 /** 工具清单一行：名字 + 参数键（宿主 schema 真键，模型不再猜）+ 短描述。

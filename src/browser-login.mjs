@@ -119,16 +119,32 @@ async function freePort() {
 
 function cdpSend(ws, id, method, params = {}) {
   return new Promise((resolve, reject) => {
+    // 0.2.17（第三轮猎查）：连接关闭/出错/超时都必须 settle。旧版只监听 message——
+    // 用户关掉登录窗口或浏览器崩溃时 ws 直接 close，Promise 永不 settle ⇒
+    // 登录流程无限挂起，finally cleanup 永远不跑（Temp profile 残留、宿主登录卡死）。
+    let settled = false
+    const finish = (fn, arg) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      ws.removeEventListener("message", onMessage)
+      ws.removeEventListener("close", onClose)
+      ws.removeEventListener("error", onClose)
+      fn(arg)
+    }
     const onMessage = (event) => {
       let msg
       try { msg = JSON.parse(String(event.data)) } catch { return }
       if (msg.id !== id) return
-      ws.removeEventListener("message", onMessage)
-      if (msg.error) reject(new Error(msg.error.message || "CDP error"))
-      else resolve(msg.result)
+      if (msg.error) finish(reject, new Error(msg.error.message || "CDP error"))
+      else finish(resolve, msg.result)
     }
+    const onClose = () => finish(reject, new Error("CDP 连接已关闭（登录窗口被关或浏览器已退出）"))
+    const timer = setTimeout(() => finish(reject, new Error("CDP 响应超时")), 10_000)
     ws.addEventListener("message", onMessage)
-    ws.send(JSON.stringify({ id, method, params }))
+    ws.addEventListener("close", onClose, { once: true })
+    ws.addEventListener("error", onClose, { once: true })
+    try { ws.send(JSON.stringify({ id, method, params })) } catch (e) { finish(reject, e) }
   })
 }
 
