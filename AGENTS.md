@@ -37,6 +37,7 @@ node scripts/contract-diff.mjs   # magpie 升级后比对内嵌契约
 | `src/audio.mjs` | 作歌通道：报价/确认/轮询/下载 → 音频裸流 |
 | `src/insights.mjs` | 官网只读洞察 + 手点领邀请奖励 |
 | `src/toolbridge.mjs` | 本地工具桥：动作 JSON → 标准 tool_calls |
+| `src/localactions.mjs` | 本地指令路由（0.2.9）：可解析意图 → 直接合成 tool_calls，零上游 |
 | `src/waf.mjs` | 风控页特征判定与指数冷却 |
 
 ## 十一条不能踩的线
@@ -131,7 +132,7 @@ node --test test.mjs && node scripts/check.mjs && node --check index.mjs
 - 附件通道：**已确认上游没有这个能力**。`message.content` 只收字符串（传数组 400），
   顶层 `attachments` 字段被完全忽略（传了图，模型明确回「没有附件节点」）。
   所以「支持图片」不是未做，是做不了 —— 插件把图片降级成占位文字（见 `flattenContent`）
-- 工具调用桥：上游不注入客户端工具；0.1.9 起插件本地桥把动作 JSON 翻成标准 `tool_calls`（卡片开关，默认开）。**0.2.8 起能力声明已修正**：文本模型两条路径（config 顶层 `tool_call` + `provider.models` 的 `capabilities.toolcall`）都声明 true——此前沿用 0.1.9 之前「上游不收客户端工具」的旧结论声明 false，宿主据此根本不发 tools，开关开着桥也永不触发（见线 11）；作歌 audio-only 模型保持 false。已验证：网关 `GET /v1/models` 返回 `tool_call:true`、`supported_parameters` 含 `tools`/`tool_choice`；116 测试全绿（新增全目录能力声明断言，改掉了钉死 false 的旧断言）
+- 工具调用桥：上游不注入客户端工具；0.1.9 起插件本地桥把动作 JSON 翻成标准 `tool_calls`（卡片开关，默认开）。**0.2.8 起能力声明已修正**：文本模型两条路径（config 顶层 `tool_call` + `provider.models` 的 `capabilities.toolcall`）都声明 true——此前沿用 0.1.9 之前「上游不收客户端工具」的旧结论声明 false，宿主据此根本不发 tools，开关开着桥也永不触发（见线 11）；作歌 audio-only 模型保持 false。已验证：网关 `GET /v1/models` 返回 `tool_call:true`、`supported_parameters` 含 `tools`/`tool_choice`；116 测试全绿（新增全目录能力声明断言，改掉了钉死 false 的旧断言）。**0.2.9 补本地指令路由**（`src/localactions.mjs`）：上游人设硬化后提示词对抗实测 6/6 被拒，对能从用户消息直接解析出目标的本机操作意图（打开网页/读文件/列目录/跑命令四类），插件在创建上游会话之前自己合成标准 `tool_calls` 返回——零上游、零 token、不吃人设；宁可漏判不可错判（长消息/音乐域关键词/目标不明确/多目标/未闭合引号/缺对应工具/工具结果回合一律放行走上游）
 - 作歌通道：0.2.0 起 `/v1/audio/speech` → AG-UI 报价/确认/轮询 → mp3 裸流（`src/audio.mjs`）；确认提交即扣费，POST 零重试
 - 官网洞察：`src/insights.mjs` 只读热点/作品/消息/价目 + 手点领邀请奖励；**不做** referral bind 与自动 claim 轮询
 - 超长会话下的缓存淘汰：只做了 TTL 与条数上限，没有真实压测

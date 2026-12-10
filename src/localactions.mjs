@@ -1,0 +1,172 @@
+// 本地指令路由（0.2.9）：对能从用户消息直接解析出目标的本机操作意图，
+// 插件自己合成标准 tool_calls 返回——不调上游、零 token、不受上游人设影响。
+//
+// 为什么存在（2026-12-10 实测）：上游服务端自注入 ~26K token 的 MusicBuddy 人设，
+// 且已对「以 DSH 身份输出 JSON 调用本机工具」硬化——提示词对抗（身份声明＋工具约定＋
+// 纠偏重试）6/6 全部被拒，模型明确说不照做。可解析意图只能做确定性路由；
+// 解析不了的照常走上游（音乐创作仍是它的本职，本地应答层/工具桥逻辑不变）。
+//
+// 已知取舍（宁可漏判不可错判）：
+//   · 只覆盖四类显式目标意图：打开网页 / 读文件 / 列目录 / 跑命令；
+//   · 长消息（>80 字符，通常是复合任务）、音乐域关键词、目标不明确、多目标、
+//     未闭合引号、工具集里没有对应工具 —— 一律 null，让请求照常走上游；
+//   · 工具结果回合（最后一条 user 之后出现 tool 消息）绝不路由：否则 agent 循环
+//     每轮都会重发原始问题，形成死循环（与 index.mjs 的工具回合判定同源）；
+//   · 工具名只取客户端实际提供的，绝不编造；执行权仍在宿主沙箱/审批机制手里；
+//   · 绝不拼接用户提供的额外参数、绝不 eval——命令要么整段来自引号内显式内容，
+//     要么首词命中白名单；路径/URL 只作为单个清洗后的参数嵌入。
+
+import { flattenContent } from "./agui.mjs"
+
+const MAX_CHARS = 80
+const MUSIC_RE = /歌|词|曲|编曲|伴奏|混音|母带|发行|宣推|热点|灵感|BGM|配乐|remix|翻唱/i
+
+// 候选工具名（按顺序取第一个存在的）。跑命令只允许 pwsh 系：command 键通用、
+// schema 可预期；run/exec 类工具 schema 未知，宁可漏判。
+const SHELL_TOOLS = ["pwsh", "powershell", "bash", "shell"]
+const BROWSER_TOOLS = ["browser", "browser_use", "open_url", "web_open", "fetch_url"]
+const READ_TOOLS = ["read", "read_file", "cat", "view"]
+const LIST_TOOLS = ["list", "list_dir", "ls"]
+
+// 动词必须在句首或紧跟礼貌前缀之后；长动词放前面（打开一下/读一下/跑一下/列一下）
+const POLITE_RE = /^(?:(?:请|麻烦|劳驾|帮我|帮忙|给我|请你|请您|麻烦你)\s*)+/
+const URL_VERB_RE = /^(?:打开一下|打开|访问|浏览|进入|open)\s*(.+)$/i
+const LIST_VERB_RE = /^(?:列一下|列出|列|ls|dir|看看有什么)\s*(.+)$/i
+const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|cat|open)\s*(.+)$/i
+const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
+
+// 无引号命令行的首词白名单（且必须含空格，单词命令不算「明显命令行」）
+const CMD_FIRST_RE = /^(?:Get-[A-Za-z]+|Set-[A-Za-z]+|dir|ls|cat|git|node|npm|python|pwsh|where|whoami|ipconfig|ping|curl|echo|Start-Process)$/i
+// 裸域名末段是常见文件扩展名时按文件对待（open README.md 不该被当成打开网页）
+const FILE_EXT_RE = /\.(?:md|txt|js|mjs|cjs|json|ts|py|html?|css|csv|log|ya?ml|xml|exe|dll|zip|png|jpe?g|gif|pdf|docx?|xlsx?|pptx?|sh|bat|ps1|c|cpp|h|java|go|rs|rb|php|sql|ini|toml|lock)$/i
+
+const QUOTE_PAIRS = [["\"", "\""], ["'", "'"], ["“", "”"], ["‘", "’"], ["「", "」"], ["『", "』"], ["`", "`"]]
+
+// DSH harness 注入的 reminder（与 agui.mjs isReminder 同源）：不算真实用户输入
+const isReminder = (m) => {
+  const s = flattenContent(m?.content).trim()
+  return s.startsWith("<system-reminder")
+    || s.startsWith("Time sampled while preparing turn")
+    || s.startsWith("Elapsed since the preceding")
+    || s.startsWith("Browser time zone for this request")
+}
+
+// 未闭合引号 ⇒ 整句不可信（宁可漏判）
+function hasUnclosedQuote(s) {
+  const n = (ch) => s.split(ch).length - 1
+  return n("\"") % 2 === 1 || n("'") % 2 === 1
+    || n("“") !== n("”") || n("‘") !== n("’") || n("「") !== n("」") || n("『") !== n("』")
+}
+
+// 去掉一层成对包裹引号（中英文）与句末标点；quoted 标记供「带空格路径只认引号包裹」用
+function cleanToken(raw) {
+  let s = String(raw ?? "").trim()
+  let quoted = false
+  for (const [a, b] of QUOTE_PAIRS) {
+    if (s.length >= 2 && s.startsWith(a) && s.endsWith(b)) { s = s.slice(1, -1).trim(); quoted = true; break }
+  }
+  s = s.replace(/[。，、；!?！？]+$/, "").trim()
+  return { value: s, quoted }
+}
+
+const escPS = (s) => s.replace(/'/g, "''")   // PowerShell 单引号转义
+
+// 绝对文件路径：盘符 / UNC；须带扩展名或内部分隔符；结尾分隔符是目录（留给列目录意图）
+function asFilePath(t) {
+  const drive = /^[A-Za-z]:[\\/]/.test(t)
+  if (!drive && !/^\\\\/.test(t)) return null
+  if (/[\\/]$/.test(t)) return null
+  const body = drive ? t.slice(3) : t.slice(2)
+  if (!/\.[A-Za-z0-9]{1,10}$/.test(t) && !/[\\/]/.test(body)) return null
+  return t
+}
+
+// 目录目标：以 \ 或 / 结尾的绝对路径，或纯盘符（D:\ / D:）
+function asDirPath(t) {
+  if (/^[A-Za-z]:[\\/]?$/.test(t)) return t
+  if (/[\\/]$/.test(t) && (/^[A-Za-z]:[\\/]/.test(t) || /^\\\\/.test(t) || t.startsWith("/"))) return t
+  return null
+}
+
+// URL：带 scheme 原样；裸域名补 https://（多目标/带空格在前面已被拦）
+function asUrl(t) {
+  if (/^https?:\/\/\S+$/i.test(t)) return t
+  if (/^[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?$/i.test(t) && !FILE_EXT_RE.test(t)) return `https://${t}`
+  return null
+}
+
+/**
+ * messages：OpenAI 形态消息数组；toolNames：客户端实际提供的工具名（已 normalize）。
+ * 返回 { tool, args } 或 null（null = 照常走上游）。
+ */
+export function routeLocalAction(messages, toolNames) {
+  if (!Array.isArray(messages) || !Array.isArray(toolNames) || !toolNames.length) return null
+  const names = new Set(toolNames.map(String))
+  const pick = (cands) => cands.find((c) => names.has(c)) ?? null
+
+  // 取最后一条真实 user（跳过 harness reminder）；其后有 tool 结果 ⇒ 工具回合，不路由
+  let idx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role === "user" && !isReminder(m)) { idx = i; break }
+  }
+  if (idx < 0) return null
+  for (let i = idx + 1; i < messages.length; i++) if (messages[i]?.role === "tool") return null
+
+  const text = flattenContent(messages[idx].content).trim()
+  if (!text || text.length > MAX_CHARS) return null   // 长消息通常是复合任务，交给模型
+  if (MUSIC_RE.test(text)) return null                // 音乐域闸门：创作请求不当系统指令
+  if (hasUnclosedQuote(text)) return null
+
+  const s = text.replace(POLITE_RE, "")
+  const shell = pick(SHELL_TOOLS)
+  // 未加引号的目标含空格 ⇒ 多目标/不明确，一律放弃（引号包裹的带空格路径是显式单目标）
+  const single = (v, quoted) => (quoted || !/\s/.test(v)) ? v : null
+
+  // ① 打开网页：浏览器类工具用 {url}（schema 未知时 url 是通用键）；pwsh 回落 Start-Process
+  const um = URL_VERB_RE.exec(s)
+  if (um) {
+    const { value, quoted } = cleanToken(um[1])
+    const url = asUrl(single(value, quoted) ?? "")
+    if (url) {
+      const bt = pick(BROWSER_TOOLS)
+      if (bt) return { tool: bt, args: { url } }
+      if (shell) return { tool: shell, args: { command: `Start-Process '${escPS(url)}'` } }
+      return null
+    }
+  }
+  // ② 列目录（先于读文件：结尾分隔符的目标是目录，不是文件）
+  const lm = LIST_VERB_RE.exec(s)
+  if (lm) {
+    const { value, quoted } = cleanToken(lm[1])
+    const path = asDirPath(single(value, quoted) ?? "")
+    if (path) {
+      const lt = pick(LIST_TOOLS)
+      if (lt) return { tool: lt, args: { path } }
+      if (shell) return { tool: shell, args: { command: `Get-ChildItem -LiteralPath '${escPS(path)}'` } }
+      return null
+    }
+  }
+  // ③ 读文件：{path}；pwsh 回落 Get-Content -LiteralPath
+  const rm = READ_VERB_RE.exec(s)
+  if (rm) {
+    const { value, quoted } = cleanToken(rm[1])
+    const path = asFilePath(single(value, quoted) ?? "")
+    if (path) {
+      const rt = pick(READ_TOOLS)
+      if (rt) return { tool: rt, args: { path } }
+      if (shell) return { tool: shell, args: { command: `Get-Content -LiteralPath '${escPS(path)}'` } }
+      return null
+    }
+  }
+  // ④ 跑命令：只允许 pwsh 系。引号内是显式指令原样取；无引号必须含空格且首词命中白名单
+  const xm = RUN_VERB_RE.exec(s)
+  if (xm && shell) {
+    let cmd = xm[1].trim().replace(/[。，、；!?！？]+$/, "").trim()
+    const pair = QUOTE_PAIRS.find(([a, b]) => cmd.length >= 2 && cmd.startsWith(a) && cmd.endsWith(b))
+    if (pair) cmd = cmd.slice(1, -1).trim()
+    else if (!/\s/.test(cmd) || !CMD_FIRST_RE.test(cmd.split(/\s+/)[0])) return null
+    if (cmd) return { tool: shell, args: { command: cmd } }
+  }
+  return null
+}

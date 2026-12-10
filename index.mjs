@@ -28,6 +28,7 @@ import {
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
 import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
@@ -253,6 +254,24 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       return `c${(h >>> 0).toString(36)}`
     })()
 
+    // 本地工具桥开关与工具名（0.2.9 上移）：纯读 parsed，无副作用。
+    // 上移到 threadFor 之前，本地指令路由才能在创建上游会话之前返回。
+    const clientTools = Array.isArray(parsed.tools) ? parsed.tools : []
+    const bridgeOn = clientTools.length > 0 && magpie?.option?.(PROVIDER, "local-tools") !== false
+    const toolNames = bridgeOn ? normalizeClientTools(clientTools).map((t) => t.name) : []
+
+    // 本地指令路由（0.2.9）：上游人设已硬化，提示词对抗实测 6/6 被拒（2026-12-10）。
+    // 对能从用户消息直接解析出目标的本机操作意图，插件自己合成标准 tool_calls：
+    // 不调上游、零 token、不受上游人设影响。必须在 threadFor 之前返回——
+    // 路由命中的请求不创建上游 session、不扣积分。解析不了照常走上游。
+    if (bridgeOn) {
+      const routed = routeLocalAction(parsed.messages, toolNames)
+      if (routed) {
+        log(`本地指令路由：${routed.tool}（未调上游，零 token）`, "info")
+        return wantStream ? toolCallSseResponse({ model, action: routed }) : toolCallJsonResponse({ model, action: routed })
+      }
+    }
+
     // 创建/复用 AG-UI 会话
     let threadId = ""
     try {
@@ -282,8 +301,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // 本地工具桥：客户端带了真实工具（DSH agent 模式）时启用。
     // 上游忽略客户端 tools ⇒ 把工具清单写进 system_prompt，约定文本动作格式，
     // 回来后翻译成标准 tool_calls 交宿主执行（权限/沙箱/差异展示全在宿主侧）。
-    const clientTools = Array.isArray(parsed.tools) ? parsed.tools : []
-    const bridgeOn = clientTools.length > 0 && magpie?.option?.(PROVIDER, "local-tools") !== false
+    // clientTools/bridgeOn/toolNames 已在 threadFor 之前算好（本地指令路由要用）。
     if (bridgeOn) {
       // 身份锚定放 system_prompt 最开头（正向声明，不用否定式——否定会强化旧人设）：
       // 服务端自注入 ~26K token 的 MusicBuddy 平台人设（2026-12-09 实测三轮否定式措辞无效）。
@@ -421,7 +439,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 桥接模式下仍要检查动作意图（罕见：上游直回 JSON 而非 SSE）
         if (bridgeOn) {
           const c = doc?.choices?.[0]?.message?.content
-          const act = typeof c === "string" ? parseActions(c, normalizeClientTools(clientTools).map((t) => t.name)) : []
+          const act = typeof c === "string" ? parseActions(c, toolNames) : []
           if (act.length) {
             return wantStream ? toolCallSseResponse({ model, action: act, usage: doc?.usage }) : toolCallJsonResponse({ model, action: act, usage: doc?.usage })
           }
@@ -436,8 +454,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     clearWaf() // SSE 放行 ⇒ 风控退避清零（200 风控页已在上面拦截，不会走到这）
     const sid = sessionID || conversationKey
     if (bridgeOn) {
-      // 桥接必须先聚合全文才能识别动作（流式逐段没法判断）
-      const toolNames = normalizeClientTools(clientTools).map((t) => t.name)
+      // 桥接必须先聚合全文才能识别动作（流式逐段没法判断）；toolNames 复用上方已算好的
       const aggregate = async (resp) => {
         const agg = await translateAguiJson(resp, { model, sessionID: sid })
         return agg.json().catch(() => null)

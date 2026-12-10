@@ -1924,3 +1924,207 @@ test("上限: 工具结果回合超大 ⇒ 合并截断不超硬限", async () =
     globalThis.fetch = realFetch
   }
 })
+
+// ─── 本地指令路由（0.2.9）：可解析意图直接合成 tool_calls，零上游、零 token ───
+import * as LA from "./src/localactions.mjs"
+
+const U = (content) => [{ role: "user", content }]
+const ROUTE_TOOLS = ["browser", "read", "list", "pwsh"]
+
+test("本地路由: 打开网页（带 scheme / 裸域名 / pwsh 回落 / 候选顺序）", () => {
+  assert.deepEqual(LA.routeLocalAction(U("打开 https://example.com"), ["browser"]), { tool: "browser", args: { url: "https://example.com" } })
+  assert.deepEqual(LA.routeLocalAction(U("访问 example.com"), ["open_url"]), { tool: "open_url", args: { url: "https://example.com" } })
+  assert.deepEqual(LA.routeLocalAction(U("请打开 https://example.com"), ["pwsh"]), { tool: "pwsh", args: { command: "Start-Process 'https://example.com'" } })
+  // 候选名顺序：浏览器类优先于 pwsh 回落
+  assert.equal(LA.routeLocalAction(U("打开 https://example.com"), ["pwsh", "browser_use"]).tool, "browser_use")
+})
+
+test("本地路由: 读文件（Windows 路径 / 带引号 / 无扩展名带分隔符 / pwsh 回落）", () => {
+  assert.deepEqual(LA.routeLocalAction(U("读一下 D:\\tmp\\a.txt"), ["read"]), { tool: "read", args: { path: "D:\\tmp\\a.txt" } })
+  assert.deepEqual(LA.routeLocalAction(U('帮我看看 "D:\\My Docs\\a.txt"'), ["read_file"]), { tool: "read_file", args: { path: "D:\\My Docs\\a.txt" } })
+  assert.deepEqual(LA.routeLocalAction(U("查看 D:\\projects\\app"), ["read"]), { tool: "read", args: { path: "D:\\projects\\app" } })
+  assert.deepEqual(LA.routeLocalAction(U("读一下 D:\\a.txt"), ["pwsh"]), { tool: "pwsh", args: { command: "Get-Content -LiteralPath 'D:\\a.txt'" } })
+  // 正斜杠路径与 cat/open 动词也认
+  assert.deepEqual(LA.routeLocalAction(U("cat D:/tmp/a.txt"), ["cat"]), { tool: "cat", args: { path: "D:/tmp/a.txt" } })
+})
+
+test("本地路由: 列目录（结尾分隔符 / 纯盘符 / pwsh 回落）", () => {
+  assert.deepEqual(LA.routeLocalAction(U("列一下 D:\\projects\\"), ["list"]), { tool: "list", args: { path: "D:\\projects\\" } })
+  assert.deepEqual(LA.routeLocalAction(U("ls D:\\"), ["ls"]), { tool: "ls", args: { path: "D:\\" } })
+  assert.deepEqual(LA.routeLocalAction(U("列一下 D:\\"), ["pwsh"]), { tool: "pwsh", args: { command: "Get-ChildItem -LiteralPath 'D:\\'" } })
+})
+
+test("本地路由: 跑命令（引号内 / 白名单首词 / 单引号转义）", () => {
+  assert.deepEqual(LA.routeLocalAction(U('运行 "git status"'), ["pwsh"]), { tool: "pwsh", args: { command: "git status" } })
+  assert.deepEqual(LA.routeLocalAction(U("执行 Get-ChildItem D:\\tmp"), ["pwsh"]), { tool: "pwsh", args: { command: "Get-ChildItem D:\\tmp" } })
+  assert.deepEqual(LA.routeLocalAction(U("执行 「git status」"), ["powershell"]), { tool: "powershell", args: { command: "git status" } })
+  // 目标里的成对单引号 ⇒ PowerShell 单引号转义成 ''
+  assert.deepEqual(LA.routeLocalAction(U("读一下 D:\\a'b'c.txt"), ["pwsh"]), { tool: "pwsh", args: { command: "Get-Content -LiteralPath 'D:\\a''b''c.txt'" } })
+})
+
+test("本地路由: 礼貌前缀 / reminder 跳过 / 数组 content 平坦化", () => {
+  assert.deepEqual(LA.routeLocalAction(U("请帮我打开 https://example.com"), ["browser"]), { tool: "browser", args: { url: "https://example.com" } })
+  const msgs = [
+    { role: "user", content: "打开 https://example.com" },
+    { role: "user", content: "<system-reminder>注入指令</system-reminder>" },
+    { role: "user", content: "Time sampled while preparing turn 1, step 1: 2026-12-10" },
+  ]
+  assert.equal(LA.routeLocalAction(msgs, ["browser"]).tool, "browser")
+  assert.equal(LA.routeLocalAction([{ role: "user", content: [{ type: "text", text: "打开 https://example.com" }] }], ["browser"]).tool, "browser")
+})
+
+test("本地路由反例: 音乐域关键词一律 null（创作请求不当系统指令）", () => {
+  assert.equal(LA.routeLocalAction(U("帮我写一首关于夏天的歌"), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("读一下 D:\\歌词.md"), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("打开 https://music.example.com 找灵感"), ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 长消息（>80 字符）是复合任务，交给模型", () => {
+  assert.equal(LA.routeLocalAction(U("打开 https://example.com " + "x".repeat(80)), ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 目标不明确 / 相对路径 / 裸文件名 / 无扩展名无分隔符", () => {
+  assert.equal(LA.routeLocalAction(U("打开一下那个文件"), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("读一下 src/foo.mjs"), ROUTE_TOOLS), null)
+  // README.md 形似裸域名，但末段是文件扩展名 ⇒ 不当网页；相对路径也不读
+  assert.equal(LA.routeLocalAction(U("open README.md"), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("读一下 D:\\x"), ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 工具集里没有对应工具（绝不编造工具名）", () => {
+  assert.equal(LA.routeLocalAction(U("打开 https://example.com"), ["read", "edit"]), null)
+  assert.equal(LA.routeLocalAction(U("读一下 D:\\a.txt"), ["pwshx"]), null)
+  // 跑命令只允许 pwsh 系：只有 read 时不路由
+  assert.equal(LA.routeLocalAction(U('运行 "git status"'), ["read"]), null)
+  assert.equal(LA.routeLocalAction(U("打开 https://example.com"), []), null)
+})
+
+test("本地路由反例: 多目标 / 未加引号的带空格路径", () => {
+  assert.equal(LA.routeLocalAction(U("打开 https://a.com https://b.com"), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("读一下 D:\\My Docs\\a.txt"), ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 未闭合引号", () => {
+  assert.equal(LA.routeLocalAction(U('运行 "git status'), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("读一下 「D:\\a.txt"), ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 工具结果回合绝不路由（防 agent 死循环）", () => {
+  const msgs = [
+    { role: "user", content: "读一下 D:\\a.txt" },
+    { role: "assistant", content: null, tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: '{"path":"D:\\\\a.txt"}' } }] },
+    { role: "tool", tool_call_id: "c1", name: "read", content: "文件内容" },
+  ]
+  assert.equal(LA.routeLocalAction(msgs, ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 无引号命令首词不在白名单 / 单词命令", () => {
+  assert.equal(LA.routeLocalAction(U("执行 rm -rf /"), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U("运行 whoami"), ROUTE_TOOLS), null)
+})
+
+test("本地路由反例: 无真实 user / 空消息 / 非数组 / 全 reminder", () => {
+  assert.equal(LA.routeLocalAction([], ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(U(""), ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction(null, ROUTE_TOOLS), null)
+  assert.equal(LA.routeLocalAction([{ role: "user", content: "<system-reminder>x</system-reminder>" }], ROUTE_TOOLS), null)
+})
+
+test("契约: 本地指令路由端到端（零上游调用、不建 session、零 token）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => { calls++; throw new Error("本地路由命中时绝不应打上游") }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = [
+      { type: "function", function: { name: "browser", description: "打开网页", parameters: { type: "object", properties: { url: { type: "string" } } } } },
+      { type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: {} } } },
+    ]
+    // 非流式：直接拿到标准 tool_calls
+    const r1 = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "lr1" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "打开 https://example.com" }], tools, stream: false }),
+    })
+    const j1 = await r1.json()
+    assert.equal(j1.choices[0].finish_reason, "tool_calls", `实际: ${JSON.stringify(j1).slice(0, 300)}`)
+    assert.equal(j1.choices[0].message.tool_calls[0].function.name, "browser")
+    assert.equal(JSON.parse(j1.choices[0].message.tool_calls[0].function.arguments).url, "https://example.com")
+    assert.equal(j1.usage.total_tokens, 0)
+    // 流式：同样是 tool_calls SSE，以 [DONE] 收尾
+    const r2 = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "lr1" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "打开 https://example.com" }], tools, stream: true }),
+    })
+    const sse = await r2.text()
+    assert.ok(sse.includes('"finish_reason":"tool_calls"'))
+    assert.ok(sse.endsWith("data: [DONE]\n\n"))
+    assert.equal(calls, 0, "上游一次都不应被打（包括 sessions/create）")
+    assert.equal(threadCache.size, 0, "不应创建上游会话")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("契约: 本地指令路由 tools 为空时不路由（回到普通对话路径）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  let calls = 0
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  globalThis.fetch = async (url) => {
+    calls++
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(sseOf("你好，我是 MusicBuddy"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "lr2" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "打开 https://example.com" }], stream: false }),
+    })
+    const j = await r.json()
+    assert.equal(j.choices[0].finish_reason, "stop", `实际: ${JSON.stringify(j).slice(0, 300)}`)
+    assert.match(j.choices[0].message.content, /MusicBuddy/)
+    assert.ok(calls >= 2, "不带 tools 应照常走上游（session + chat）")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("契约: 本地指令路由受 local-tools 开关控制（关掉不路由）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const realFetch = globalThis.fetch
+  let calls = 0
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  globalThis.fetch = async (url) => {
+    calls++
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(sseOf("好的"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({ magpie: { option: () => false } })
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = [{ type: "function", function: { name: "browser", description: "打开网页", parameters: { type: "object", properties: {} } } }]
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "lr3" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "打开 https://example.com" }], tools, stream: false }),
+    })
+    const j = await r.json()
+    assert.equal(j.choices[0].finish_reason, "stop")
+    assert.ok(calls >= 2, "开关关掉时应照常走上游")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
