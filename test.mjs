@@ -2127,9 +2127,12 @@ test("本地路由反例: 工具结果回合绝不路由（防 agent 死循环�
   assert.equal(LA.routeLocalAction(msgs, ROUTE_TOOLS), null)
 })
 
-test("本地路由反例: 无引号命令首词不在白名单 / 单词命令", () => {
+test("本地路由反例: 无引号命令首词不在白名单（0.2.15 起单词白名单命令放行）", () => {
   assert.equal(LA.routeLocalAction(U("执行 rm -rf /"), ROUTE_TOOLS), null)
-  assert.equal(LA.routeLocalAction(U("运行 whoami"), ROUTE_TOOLS), null)
+  // 0.2.15：单词命令首词命中白名单即本地路由（过去因「必须含空格」漏判烧 ~26K）
+  const w = LA.routeLocalAction(U("运行 whoami"), ROUTE_TOOLS)
+  assert.equal(w?.tool, "pwsh")
+  assert.deepEqual(w?.args, { command: "whoami" })
 })
 
 test("本地路由反例: 无真实 user / 空消息 / 非数组 / 全 reminder", () => {
@@ -2273,6 +2276,30 @@ test("契约: thread 缓存是真 LRU（命中重排，淘汰最久未用）", (
     assert.ok(threadCache.has("k0"), "刚命中的最老条目必须还在")
     assert.ok(!threadCache.has("k1"), "没再访问的次老条目应被淘汰")
     assert.ok(threadCache.has("overflow"))
+  } finally {
+    threadCache.clear()
+  }
+})
+
+test("契约: thread 命中续期 TTL（活跃会话不按创建时间过期失忆）", () => {
+  const { threadCache, threadGet, threadSet } = _internal
+  threadCache.clear()
+  try {
+    const TTL = 30 * 60_000 // index.mjs THREAD_TTL_MS
+    threadSet("alive", "t-alive")
+    // 回拨到 29 分钟前：未过期，应命中
+    threadCache.get("alive").at = Date.now() - (TTL - 60_000)
+    assert.equal(threadGet("alive"), "t-alive")
+    // 命中必须把 at 续期到≈now（0.2.12 改重排时曾丢掉续期：TTL 只按创建时间算，
+    // 活跃会话满 30 分钟后的下一轮新建 thread ⇒ 上游上下文丢失）
+    assert.ok(Date.now() - threadCache.get("alive").at < 5_000, "命中必须续期 TTL（at≈now）")
+    // 再回拨 29 分钟：续期过就仍应命中 —— 持续活跃的会话可以一直活
+    threadCache.get("alive").at = Date.now() - (TTL - 60_000)
+    assert.equal(threadGet("alive"), "t-alive", "活跃会话不得按创建时间 TTL 丢 thread")
+    // 真过期（31 分钟没访问）仍要清掉：续期不破坏 TTL 语义
+    threadCache.get("alive").at = Date.now() - (TTL + 60_000)
+    assert.equal(threadGet("alive"), "", "过期条目必须删除")
+    assert.ok(!threadCache.has("alive"))
   } finally {
     threadCache.clear()
   }

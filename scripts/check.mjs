@@ -29,7 +29,7 @@ function run(name, cmd, args) {
 // ── 1. 语法 ────────────────────────────────────────────────────────────────
 function walk(dir, out = [], { allFiles = false } = {}) {
   for (const n of readdirSync(dir)) {
-    if (n === "node_modules" || n === ".git" || n === ".code") continue
+    if (n === "node_modules" || n === ".git" || n === ".code" || n.startsWith("_tmp") || n === "__pycache__" || n === ".cache" || n === "tmp" || n === "temp" || n === "scratch") continue
     const p = join(dir, n)
     if (statSync(p).isDirectory()) walk(p, out, { allFiles })
     else if (allFiles ? [".mjs", ".md", ".json", ".yml", ".yaml", ".txt"].includes(extname(p)) : extname(p) === ".mjs") out.push(p)

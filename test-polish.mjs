@@ -13,6 +13,7 @@ import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
+import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote } from "./src/toolbridge.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 
 const json = (data, status = 200) =>
@@ -384,9 +385,74 @@ test("polish7: 采样参数未转发 ⇒ capabilities.temperature 声明 false�
 
 // ─── 文件卫生（本批改过的文件）──────────────────────────────────────────────
 
+// ─── ⑧ 0.2.15：桥参数键重映射 / 多目标闸门 / 单词命令 / verifyToken 注入链 ───
+
+const READ_SCHEMA = [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "number" }, limit: { type: "number" } }, required: ["file_path"] } } }]
+
+test("polish8: 桥路径 parseActions 按宿主 schema 重映射 path→file_path", () => {
+  const idx = new Map([["read", ["file_path", "offset", "limit"]]])
+  const acts = parseActions('{"tool":"read","args":{"path":"D:\\\\a.txt"}}', ["read"], idx)
+  assert.equal(acts.length, 1)
+  assert.deepEqual(acts[0].args, { file_path: "D:\\a.txt" })
+  // 键已在 props 里 ⇒ 不动
+  const keep = parseActions('{"tool":"read","args":{"file_path":"D:\\\\a.txt","limit":5}}', ["read"], idx)
+  assert.deepEqual(keep[0].args, { file_path: "D:\\a.txt", limit: 5 })
+  // 无 toolIndex ⇒ 老行为原样透传
+  const legacy = parseActions('{"tool":"read","args":{"path":"D:\\\\a.txt"}}', ["read"])
+  assert.deepEqual(legacy[0].args, { path: "D:\\a.txt" })
+  // props 未知（空数组）⇒ 原样
+  const unknown = parseActions('{"tool":"read","args":{"path":"x"}}', ["read"], new Map([["read", []]]))
+  assert.deepEqual(unknown[0].args, { path: "x" })
+  // 找不到同类候选键 ⇒ 不丢参数
+  const noMatch = remapActionArgs({ tool: "read", args: { weird: 1 } }, idx)
+  assert.deepEqual(noMatch.args, { weird: 1 })
+})
+
+test("polish8: 桥提示词清单带参数键（模型不再猜 path）", () => {
+  const sys = bridgeSystemSection(READ_SCHEMA)
+  const note = bridgeUserNote(READ_SCHEMA)
+  assert.match(sys, /read（参数：file_path, offset, limit）/)
+  assert.match(note, /read（参数：file_path, offset, limit）/)
+  assert.match(sys, /file_path，不是 path/)
+  assert.match(note, /file_path，不是 path/)
+})
+
+test("polish9: 多目标不再拼成假路径（放行走上游）", () => {
+  const tools = [{ name: "read", props: ["file_path"] }, { name: "list", props: ["path"] }, { name: "pwsh", props: ["command"] }]
+  assert.equal(routeLocalAction(U("读一下 D:\\a.md D:\\b.md"), tools), null)
+  assert.equal(routeLocalAction(U("列一下 D:\\a\\ D:\\b\\"), tools), null)
+  assert.equal(routeLocalAction(U("读一下 D:\\a.md C:\\b.md"), tools), null)
+  // 单个带空格绝对路径仍命中（0.2.10 例外不被破坏）
+  const one = routeLocalAction(U("读一下 D:\\DSH NEXT\\a.md"), tools)
+  assert.equal(one?.tool, "read")
+  assert.deepEqual(one?.args, { file_path: "D:\\DSH NEXT\\a.md" })
+})
+
+test("polish9: 无引号单词命令命中白名单即本地路由", () => {
+  const tools = [{ name: "pwsh", props: ["command"] }]
+  const r = routeLocalAction(U("跑一下 Get-Date"), tools)
+  assert.equal(r?.tool, "pwsh")
+  assert.deepEqual(r?.args, { command: "Get-Date" })
+  // 非白名单首词仍放行走上游
+  assert.equal(routeLocalAction(U("跑一下 删除所有文件"), tools), null)
+})
+
+test("polish10: verifyToken 缺省走注入链（不再原生 fetch）", async () => {
+  await withInjectedFetch(async (url) => {
+    const u = String(url)
+    if (u.endsWith("/user/info")) return json({ code: "0", data: { accountId: "42", displayName: "x" } })
+    if (u.endsWith("/api/points/current")) return json({ code: "0", data: { availablePoints: 1 } })
+    throw new Error(`意外请求 ${u}`)
+  }, async () => {
+    const r = await verifyToken("tok", "42")
+    assert.equal(r.ok, true)
+  })
+})
+
 test("polish: 本批改动文件无 U+FFFD / BOM / 裸 NUL", () => {
   const files = ["src/constants.mjs", "src/errors.mjs", "src/credential.mjs", "src/daily-usage.mjs",
-    "src/insights.mjs", "src/audio.mjs", "src/localactions.mjs", "test-polish.mjs"]
+    "src/insights.mjs", "src/audio.mjs", "src/localactions.mjs", "src/toolbridge.mjs", "src/agui.mjs",
+    "index.mjs", "scripts/check.mjs", "test-polish.mjs"]
   for (const f of files) {
     const buf = readFileSync(new URL(f, import.meta.url))
     assert.ok(!buf.includes(0), `${f} 有裸 NUL`)

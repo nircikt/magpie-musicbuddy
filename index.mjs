@@ -138,6 +138,9 @@ function threadGet(key) {
   }
   // 命中即续期并**重排**：Map 保持插入顺序，删掉再 set 把它挪到队尾（最新）。
   // 只改 at 不重排时，threadSet 仍按插入顺序淘汰，活跃会话会被误删。
+  // ⚠ at 必须同时刷新（0.2.12 改重排时曾把续期丢掉）：TTL 若只按创建时间算，
+  //   活跃会话满 30 分钟后的下一轮会命中过期分支 → 新建 thread → 上游上下文丢失（失忆）。
+  hit.at = Date.now()
   threadCache.delete(key)
   threadCache.set(key, hit)
   return hit.id
@@ -279,6 +282,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // normalizeClientTools 每项带 props；parseActions 仍吃纯字符串数组，单独映射。
     const normTools = bridgeOn ? normalizeClientTools(clientTools) : []
     const toolNames = normTools.map((t) => t.name)
+    // 0.2.15 P1：桥路径也要按宿主 schema 重映射参数键（模型猜 path，宿主 read 要 file_path）
+    const toolIndex = new Map(normTools.map((t) => [t.name, t.props]))
 
     // 本地指令路由（0.2.9）：上游人设已硬化，提示词对抗实测 6/6 被拒（2026-12-10）。
     // 对能从用户消息直接解析出目标的本机操作意图，插件自己合成标准 tool_calls：
@@ -475,7 +480,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 桥接模式下仍要检查动作意图（罕见：上游直回 JSON 而非 SSE）
         if (bridgeOn) {
           const c = doc?.choices?.[0]?.message?.content
-          const act = typeof c === "string" ? parseActions(c, toolNames) : []
+          const act = typeof c === "string" ? parseActions(c, toolNames, toolIndex) : []
           if (act.length) {
             return wantStream ? toolCallSseResponse({ model, action: act, usage: doc?.usage }) : toolCallJsonResponse({ model, action: act, usage: doc?.usage })
           }
@@ -513,7 +518,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, { status: doc?.error?.status ?? 502 })
       }
       let content = String(doc?.choices?.[0]?.message?.content ?? "")
-      let actions = parseActions(content, toolNames)
+      let actions = parseActions(content, toolNames, toolIndex)
       if (actions.length) {
         log(`本地工具桥：模型请求执行 ${actions.map((a) => a.tool).join(", ")}`, "info")
         return wantStream ? toolCallSseResponse({ model, action: actions, usage: doc?.usage }) : toolCallJsonResponse({ model, action: actions, usage: doc?.usage })
@@ -543,7 +548,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             const doc2 = await aggregate(up2)
             if (doc2 && !doc2.error) {
               const c2 = String(doc2.choices?.[0]?.message?.content ?? "")
-              const a2 = parseActions(c2, toolNames)
+              const a2 = parseActions(c2, toolNames, toolIndex)
               if (a2.length) {
                 log(`本地工具桥：纠偏后请求执行 ${a2.map((a) => a.tool).join(", ")}`, "info")
                 // 后续轮次续在干净 thread 上（旧 thread 已被否认记忆污染）
@@ -687,7 +692,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
                     onCapture: async ({ token, accountId, href }) => {
                       // AG-UI 全靠 X-Account-Id，没有它就等于没登录
                       if (!accountId) return { done: false, error: "还没读到账号 ID（musicBuddyHeaderToken:account），请在窗口里点一下进入主页" }
-                      const v = await verifyToken(token, accountId, fetch, signal)
+                      const v = await verifyToken(token, accountId, undefined, signal)
                       if (!v.ok) return { done: false, error: `令牌不可用：${v.reason}` }
                       const creds = { ...v.creds, source: "browser" }
                       const record = successOf(creds)

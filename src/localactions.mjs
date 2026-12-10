@@ -38,7 +38,7 @@ const LIST_TOOLS = ["list", "list_dir", "ls"]
 // 参数键候选（0.2.12 P1）：宿主 schema 给的键名才是唯一有效键。
 // 宿主真实 `read` 工具要 `file_path`（required），过去一律塞 `{path}` ⇒ 参数校验失败。
 // 顺序 = 优先级：先认宿主自己的键，再认 MCP 风格别名。
-const ARG_KEYS = {
+export const ARG_KEYS = {
   read: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
   list: ["path", "dir", "directory", "target_directory"],
   browser: ["url", "href"],
@@ -54,7 +54,8 @@ const LIST_VERB_RE = /^(?:列一下|列出|列|ls|dir|看看有什么)\s*(.+)$/i
 const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|cat|open)\s*(.+)$/i
 const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
 
-// 无引号命令行的首词白名单（且必须含空格，单词命令不算「明显命令行」）
+// 无引号命令行的首词白名单。0.2.15：允许无空格单词命令（Get-Date 这类高频 cmdlet
+// 过去因「必须含空格」漏判，每次烧 ~26K 走上游）；白名单已够窄，错判面可控。
 const CMD_FIRST_RE = /^(?:Get-[A-Za-z]+|Set-[A-Za-z]+|dir|ls|cat|git|node|npm|python|pwsh|where|whoami|ipconfig|ping|curl|echo|Start-Process)$/i
 // 裸域名末段是常见文件扩展名时按文件对待（open README.md 不该被当成打开网页）
 const FILE_EXT_RE = /\.(?:md|txt|js|mjs|cjs|json|ts|py|html?|css|csv|log|ya?ml|xml|exe|dll|zip|png|jpe?g|gif|pdf|docx?|xlsx?|pptx?|sh|bat|ps1|c|cpp|h|java|go|rs|rb|php|sql|ini|toml|lock)$/i
@@ -187,6 +188,10 @@ export function routeLocalAction(messages, tools) {
     if (quoted) return v
     if (!/\s/.test(v)) return v
     if (!/^([A-Za-z]:[\\/]|\\\\)/.test(v)) return null
+    // 0.2.15 P2：带空格目标里出现第二个盘符/UNC 前缀（或「空格+盘符:」）⇒ 多目标，
+    // 不能拼成一个假路径（「读一下 D:\a.md D:\b.md」曾被合成 file_path="D:\a.md D:\b.md"）。
+    if ((v.match(/[A-Za-z]:[\\/]/g) ?? []).length > 1) return null
+    if (/\s+(?:[A-Za-z]:[\\/]|\\\\)/.test(v)) return null
     if (!/[\\/]$/.test(v) && !/\.[A-Za-z0-9]{1,10}$/.test(v)) return null
     return v
   }
@@ -227,13 +232,13 @@ export function routeLocalAction(messages, tools) {
       return null
     }
   }
-  // ④ 跑命令：只允许 pwsh 系。引号内是显式指令原样取；无引号必须含空格且首词命中白名单
+  // ④ 跑命令：只允许 pwsh 系。引号内是显式指令原样取；无引号首词命中白名单（含单词命令）
   const xm = RUN_VERB_RE.exec(s)
   if (xm && shell) {
     let cmd = xm[1].trim().replace(/[。，、；!?！？]+$/, "").trim()
     const pair = QUOTE_PAIRS.find(([a, b]) => cmd.length >= 2 && cmd.startsWith(a) && cmd.endsWith(b))
     if (pair) cmd = cmd.slice(1, -1).trim()
-    else if (!/\s/.test(cmd) || !CMD_FIRST_RE.test(cmd.split(/\s+/)[0])) return null
+    else if (!CMD_FIRST_RE.test(cmd.split(/\s+/)[0])) return null
     if (cmd) return { tool: shell.tool, args: { [shell.key]: cmd } }
   }
   return null

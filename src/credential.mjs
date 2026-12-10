@@ -118,11 +118,13 @@ export async function parseMb(res) {
  *   用户只会看到登录成功却什么都发不出去。所以拿到 accountId 后必须再验一个
  *   **确实要求这个头**的端点（用 points/current，最轻）。
  */
-export async function verifyToken(token, accountId = "", fetchImpl = fetch, signal) {
+export async function verifyToken(token, accountId = "", fetchImpl, signal) {
   if (!token) return { ok: false, reason: "空令牌" }
+  // 0.2.15：缺省走统一注入链（mbFetch），宿主注入 fetch 的代理环境登录校验不再走原生 fetch
+  const f = mbFetch(fetchImpl)
   let doc, ok, expired, code
   try {
-    const res = await fetchImpl(`${API_BASE}${P_USER_INFO}`, {
+    const res = await f(`${API_BASE}${P_USER_INFO}`, {
       headers: mbHeaders(token, accountId),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     })
@@ -150,7 +152,7 @@ export async function verifyToken(token, accountId = "", fetchImpl = fetch, sign
 
   // 真验一次要求 X-Account-Id 的端点
   try {
-    const probe = await fetchImpl(`${API_BASE}${P_POINTS_CURRENT}`, {
+    const probe = await f(`${API_BASE}${P_POINTS_CURRENT}`, {
       headers: mbHeaders(token, acc),
       // 用户取消登录要立刻生效：第二探针同样尊重传入 signal（此前只挂 15s 超时，取消仍拖满）
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
