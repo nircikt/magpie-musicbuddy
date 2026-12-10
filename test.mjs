@@ -254,6 +254,20 @@ test("toolbridge: normalizeClientTools 保序去重截断，兼容两种形状",
   assert.equal(TB.normalizeClientTools(null).length, 0)
 })
 
+// 真实故障（2026-12-10）：DSH 工具 100+，桥清单截断前 60，generate_image 排 60 后
+//   被丢 ⇒ 模型回「里面没有图像生成这一项」。优先工具必须钉住置顶。
+test("toolbridge: 图像/媒体工具优先钉住，截断下仍留在清单", () => {
+  const filler = Array.from({ length: 100 }, (_, i) => ({ name: `tool_${i}`, description: "d" }))
+  const tools = [...filler, { name: "mcp__magpie-image__generate_image", description: "gen" }]
+  const out = TB.normalizeClientTools(tools) // 默认 maxTools=60
+  assert.ok(out.length <= 60)
+  assert.equal(out[0].name, "mcp__magpie-image__generate_image", "图像工具必须置顶保留")
+  const note = TB.bridgeUserNote(tools)
+  assert.ok(note.includes("mcp__magpie-image__generate_image"), "用户消息桥注必须含图像工具")
+  const sys = TB.bridgeSystemSection(tools)
+  assert.ok(sys.includes("mcp__magpie-image__generate_image"), "system 桥段必须含图像工具")
+})
+
 test("toolbridge: 桥接段含全部工具名与格式约定", () => {
   const s = TB.bridgeSystemSection(BRIDGE_TOOLS)
   for (const n of ["read", "edit", "pwsh"]) assert.ok(s.includes(n), `缺工具名 ${n}`)

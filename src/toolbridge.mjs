@@ -61,9 +61,23 @@ export function localPersonaAnswer(messages) {
   return ""
 }
 
-/** OpenAI tools 数组 → [{name, description}]（保序、去重、截断） */
+/**
+ * 优先钉住的工具（按后缀匹配）：图像/媒体生成与识别。
+ * 真实故障 2026-12-10：DSH 工具 100+，桥清单截断到前 60，
+ * mcp__magpie-image__generate_image 排在 60 之后被丢 ⇒ 模型回「没有图像生成这一项」。
+ * 把这些工具置顶，保证任何截断下都留在清单里。
+ */
+const PRIORITY_TOOL_SUFFIXES = [
+  "generate_image",
+  "generate_video",
+  "generation_result",
+  "analyze_image",
+]
+const isPriority = (name) => PRIORITY_TOOL_SUFFIXES.some((s) => name === s || name.endsWith("__" + s) || name.endsWith("." + s))
+
+/** OpenAI tools 数组 → [{name, description}]（优先工具置顶、保序、去重、截断） */
 export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
-  const out = []
+  const all = []
   const seen = new Set()
   for (const t of Array.isArray(tools) ? tools : []) {
     const f = t?.type === "function" && t.function ? t.function : (t?.name ? t : null)
@@ -71,10 +85,11 @@ export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, desc
     if (!name || seen.has(name)) continue
     seen.add(name)
     const desc = String(f?.description ?? "").replace(/\s+/g, " ").slice(0, descCap)
-    out.push({ name, description: desc })
-    if (out.length >= maxTools) break
+    all.push({ name, description: desc })
   }
-  return out
+  const pinned = all.filter((t) => isPriority(t.name))
+  const rest = all.filter((t) => !isPriority(t.name))
+  return [...pinned, ...rest].slice(0, maxTools)
 }
 
 /** 拼进 state.system_prompt 的桥接段。放在客户端 system 之后，不参与截断。 */

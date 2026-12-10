@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.11
+
+### 工具清单截断：媒体生成/识别工具钉住置顶
+- 真实故障（2026-12-10，另一会话定位）：DSH 客户端工具 100+，桥清单截断到前 60，mcp__magpie-image__generate_image 排在 60 之后被丢，模型回「里面没有图像生成这一项」。
+- 修复：normalizeClientTools 按后缀（generate_image / generate_video / generation_result / analyze_image）把媒体工具置顶，再保序去重截断；任何截断预算下关键工具都留在清单。
+- 测试 134 → 135（100 filler + 1 generate_image，断言截断后仍在）。
+
 ## 0.2.10
 
 ### 本地指令路由：放行未加引号的带空格绝对路径
