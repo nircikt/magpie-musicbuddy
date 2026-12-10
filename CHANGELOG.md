@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.22 — 第八轮全面自检（作歌超时分类 / CDN 早退释放 / 风控归类 + 测试质量审计）
+
+第八轮聚焦第七轮新增代码复审（authEpoch/daily-usage isToday/缓存守卫交互，查证齐全一致无新 bug）、测试质量审计（228 例 0 假测试，brittle 钉为有意上游事实）、作歌轮询状态机与纠偏完整路径深审。修 3 项作歌链路 bug（全 mock 红绿；作歌扣费不可真机探针，验证以本地挂死服务器+mock CDN 实证）：
+
+- **P2 作歌自有超时漏成 502**：withTimeout（15s/30s/180s）触发时 fetch 以 **TimeoutError** 拒绝，catch 只认 AbortError ⇒ 超时落 502 upstream_error+英文原文，宿主按 502 指数重试可能重发**已提交扣费**的作歌请求（确认提交即扣 ~300 分不可撤销）。补 TimeoutError→504 upstream_timeout「作歌上游响应超时」，词表 code 保留（只认词表字符串，防 DOMException 数字 code/UND_ERR_* 混入）。
+- **P3 CDN 早退泄漏响应体**：CDN 直连回非 2xx（403/404 防盗链）走兜底通道时早退 return null 不取消响应体，未消费 body 半开挂到 GC，频繁作歌累积泄漏（第二轮只修了头探测/错误页两处，此早退漏网）。早退前 cancel body。
+- **P3 作歌风控归类错**：RUN_ERROR code:"safety_revoke" 被包成裸 Error 丢 code ⇒ 落 502 而非 chat 同口径的 400 audit_blocked，宿主对同一内容反复重试扣费作歌。补 codeOfRunError/STATUS_OF 归类（一般 RUN_ERROR 仍 502 语义保留）。
+
+测试 228 → 235（+7：3 红绿修 bug + 4 行为锁——取消 499 不误伤、轮询 deadline 504、取消停轮、import 代际回归锁）。check.mjs 全绿。真机（0.2.21 装机，付费 1 次）：routeLocalAction 边界矩阵 12 条 11 符（裸目录无尾分隔符漏判为 0.2.10 文档化取舍）、isToday 三时区全同 BAD_COUNT=0、quota 形状自洽（78+10808=10886）。README 修正 `magpie provider list`（不存在）→ `magpie providers`，补 0.2.9 本地指令路由说明。
+
 ## 0.2.21 — 第七轮 backlog 清算（时区口径 / 缓存写回竞态 / WAF 一致性 / 死代码）
 
 第七轮系统性清算前六轮累积的「存疑无实证」backlog，逐项 mock 构造实证（全 mock、零真实上游）。修 5 项、查证排除 2 项：

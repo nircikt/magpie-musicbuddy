@@ -10,11 +10,14 @@ import {
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
 import { createSession, parseAguiSSE } from "./agui.mjs"
-import { CODES, errorResponse } from "./errors.mjs"
+import { CODES, errorResponse, codeOfRunError, STATUS_OF } from "./errors.mjs"
 import { looksLikeWaf, noteWafHit, wafCooldownRemaining, wafMessage } from "./waf.mjs"
 
 const GENERATE_TOOL = "generate_song"
 const GENERATE_RENDER = "render.generate_song"
+// 错误词表内的合法 code 集合（第八轮）：catch 里只放行词表字符串，防 DOMException 数字 code /
+// 网络层 UND_ERR_* 混进错误信封。
+const KNOWN_CODES = new Set(Object.values(CODES))
 const COMPLETE_SONG_STATES = new Set(["COMPLETED", "DONE", "PARTIAL_SUCCESS", "SUCCEEDED", "SUCCESS"])
 const FAILED_SONG_STATES = new Set(["AUDITING_FAIL", "CANCELED", "CANCELLED", "ERROR", "FAIL", "FAILED"])
 const COMPLETE_TASK_STATES = new Set(["SUCCESS", "COMPLETED", "DONE"])
@@ -174,7 +177,12 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
       const taskId = findTaskId(ev?.value)
       if (taskId) collected.taskId = taskId
     } else if (type === "RUN_ERROR") {
-      collected.failure ??= new Error(String(ev?.message ?? ev?.error ?? "上游 RUN_ERROR"))
+      // 第八轮：与 chat 路径同口径归类（codeOfRunError）。safety_revoke 是内容被风控拦
+      // （400 audit_blocked），不是上游故障——裸 Error 落 502 会让宿主对同一内容反复
+      // 重试作歌（报价/确认轮都是扣费动作），换哪个号都一样被拦。
+      const msg = String(ev?.message ?? ev?.error ?? "上游 RUN_ERROR")
+      const code = codeOfRunError(ev?.code, msg)
+      collected.failure ??= Object.assign(new Error(msg), { status: STATUS_OF[code] ?? 502, code })
     } else if (type === "RUN_FINISHED") {
       collected.finished = true
     }
@@ -256,7 +264,12 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
 async function openAudioBody(url, { headers, signal, fetchImpl }) {
   try {
     const res = await fetchImpl(url, { headers, signal: withTimeout(signal, 30_000) })
-    if (!res.ok || !res.body) return null
+    if (!res.ok || !res.body) {
+      // 第八轮：早退必须释放未消费的响应体，否则这条连接半开挂到 GC
+      //（CDN 403/404 走兜底通道时，直连那条连接就泄漏了；与头探测/错误页路径同口径）。
+      try { await res.body?.cancel() } catch {}
+      return null
+    }
     return res
   } catch (e) {
     if (signal?.aborted) throw e
@@ -384,13 +397,21 @@ export async function handleAudioSpeech({
     if (signal?.aborted || e?.aborted) {
       return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
     }
-    // 自有超时（withTimeout/头探测）触发的 AbortError ⇒ 504，不是用户取消
-    if (e?.name === "AbortError" && !signal?.aborted) {
+    // 自有超时（withTimeout/头探测）⇒ 504，不是用户取消。
+    // ⚠ AbortSignal.timeout 触发时 fetch 以 **TimeoutError**（DOMException）拒绝，
+    //   不是 AbortError（第八轮本地挂死服务器实证）；只认 AbortError 会把自有超时
+    //   漏成 502 upstream_error + 英文原文，宿主按 502 重试可能已提交扣费的作歌请求。
+    if ((e?.name === "AbortError" || e?.name === "TimeoutError") && !signal?.aborted) {
       return errorResponse("作歌上游响应超时", CODES.upstreamTimeout, { status: 504 })
     }
     if (e?.signIn === "expired") return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired" })
     const status = Number(e?.status) || 502
-    const code = status === 504 ? CODES.upstreamTimeout : status === 429 ? CODES.rateLimited : CODES.upstreamError
+    // 第八轮：错误对象带已知 code（如 RUN_ERROR 归一出的 audit_blocked）后原样保留，
+    // 不再被状态码兜底覆盖成 upstream_error。只认词表内的字符串 code（DOMException.code
+    // 是数字、网络错误 code 是 UND_ERR_*，都不许进错误信封）。
+    const knownCode = typeof e?.code === "string" && KNOWN_CODES.has(e.code) ? e.code : null
+    const code = knownCode
+      ?? (status === 504 ? CODES.upstreamTimeout : status === 429 ? CODES.rateLimited : CODES.upstreamError)
     // 429 必带 Retry-After（契约 A3/N5）：宿主据此退避，而不是指数重试把风控放大
     const headers = status === 429 ? { "retry-after": String(Math.max(1, Math.min(60, Number(e?.retryAfter) || 5))) } : undefined
     return errorResponse(e?.message ?? String(e), code, { status, headers })

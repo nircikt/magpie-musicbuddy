@@ -997,3 +997,153 @@ test("polish18: 浏览器进程秒退（非零码）⇒ 立即报错，不空转
   )
   assert.ok(Date.now() - t0 < 4000, "必须秒级失败，而不是等满 6s deadline（生产是 5 分钟）")
 })
+
+// ─── 第八轮代码猎查（code8）：audio 超时分类 / CDN 早退释放 / RUN_ERROR 归类 / 轮询出口 / import 代际 ───
+
+const C8_ARGS = { token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, pollIntervalMs: 1, maxWaitMs: 300 }
+const c8Evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
+const C8_QUOTE = c8Evs(
+  { type: "RUN_STARTED" },
+  { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+  { type: "RUN_FINISHED" },
+)
+const C8_CONFIRM = c8Evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "card", value: { task_id: "task-1" } }, { type: "RUN_FINISHED" })
+const c8ChatMock = (extra) => async (url, init = {}) => {
+  const u = String(url)
+  if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+  if (u.endsWith("/api/agui/chat")) {
+    const msg = JSON.parse(init.body).messages[0]
+    return new Response(msg.role === "tool" ? C8_CONFIRM : C8_QUOTE, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  return extra(u, init)
+}
+
+test("code8: audio 自有超时是 TimeoutError ⇒ 504 upstream_timeout，不是 502 英文原文", async () => {
+  // 实证（本地挂死服务器）：AbortSignal.timeout 触发时 fetch 以 name="TimeoutError" 拒绝，
+  // 不是 AbortError。旧 catch 只认 AbortError ⇒ 自有超时漏成 502 upstream_error，
+  // 宿主按 502 重试可能已提交扣费的作歌请求。
+  const throwTimeout = async () => { throw new DOMException("The operation was aborted due to timeout", "TimeoutError") }
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: throwTimeout })
+  assert.equal(res.status, 504, "自有超时必须 504，不是 502（宿主会重试 502）")
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.upstreamTimeout)
+  assert.match(doc.error.message, /超时/, "消息说人话，不抛英文原文")
+})
+
+test("code8: 用户取消仍 499，TimeoutError 分类不误伤（signal 已 aborted 优先）", async () => {
+  const ac = new AbortController(); ac.abort()
+  const throwAbort = async () => { throw new DOMException("aborted", "AbortError") }
+  const r1 = await handleAudioSpeech({ ...C8_ARGS, signal: ac.signal, fetchImpl: throwAbort })
+  assert.equal(r1.status, 499, "用户取消是 499")
+  const throwTimeout = async () => { throw new DOMException("timed out", "TimeoutError") }
+  const r2 = await handleAudioSpeech({ ...C8_ARGS, signal: ac.signal, fetchImpl: throwTimeout })
+  assert.equal(r2.status, 499, "signal 已 aborted 时即抛 TimeoutError 也按取消归 499")
+})
+
+test("code8: CDN 非 2xx 早退必须取消响应体（兜底通道成功也不泄漏直连连接）", async () => {
+  let cdnCancelled = false
+  const cdn404Body = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode("not found")) },
+    cancel() { cdnCancelled = true },
+  })
+  const mp3 = new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+  const mock = c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: { generation_task: { task_status: "COMPLETED", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/s1.mp3" }] } } })
+    if (u.includes("cdn.example")) return new Response(cdn404Body, { status: 404, headers: { "content-type": "text/plain" } })
+    if (u.includes("songId=")) return new Response(mp3, { status: 200, headers: { "content-type": "audio/mpeg" } })
+    throw new Error(`意外请求 ${u}`)
+  })
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 200, "兜底通道应成功回 mp3")
+  assert.equal(res.headers.get("content-type"), "audio/mpeg")
+  assert.ok(cdnCancelled, "CDN 404 的未消费响应体必须取消，否则连接半开挂到 GC")
+})
+
+test("code8: audio RUN_ERROR safety_revoke ⇒ 400 audit_blocked（与 chat 同口径）；一般 RUN_ERROR 仍 502", async () => {
+  // 上游事件用原始 SSE JSON 串（与 test.mjs 同风格）：上游码不是本插件词表 code，
+  // 写成对象字面量会被 check.mjs 的「自造错误码」扫描误报。
+  const sseOf = (evJson) => `data: {"type":"RUN_STARTED"}\n\ndata: ${evJson}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const mk = (evJson) => async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    return new Response(sseOf(evJson), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  const r1 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mk('{"type":"RUN_ERROR","code":"safety_revoke","message":"当前内容生成异常，请调整后重新发起"}') })
+  assert.equal(r1.status, 400, "内容风控是 400，报 502 会让宿主对同一内容反复重试扣费作歌")
+  assert.equal((await r1.json()).error.code, E.CODES.auditBlocked)
+  const r2 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mk('{"type":"RUN_ERROR","code":"internal","message":"内部错误"}') })
+  assert.equal(r2.status, 502, "一般上游运行错误仍 502")
+  assert.equal((await r2.json()).error.code, E.CODES.upstreamError)
+})
+
+test("code8: 轮询到 maxWait 仍未完成 ⇒ 504 upstream_timeout（超时出口回归锁）", async () => {
+  const mock = c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: { generation_task: { task_status: "GENERATING", songs: [] } } })
+    throw new Error(`意外请求 ${u}`)
+  })
+  const res = await handleAudioSpeech({ ...C8_ARGS, maxWaitMs: 80, fetchImpl: mock })
+  assert.equal(res.status, 504)
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.upstreamTimeout)
+  assert.match(doc.error.message, /仍未完成/)
+})
+
+test("code8: 轮询期间用户取消 ⇒ 499 且不再继续轮询（cancel 传播回归锁）", async () => {
+  const ac = new AbortController()
+  let polls = 0
+  const mock = c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) {
+      polls++
+      if (polls === 2) ac.abort()
+      return json({ code: "0", data: { generation_task: { task_status: "GENERATING", songs: [] } } })
+    }
+    throw new Error(`意外请求 ${u}`)
+  })
+  const res = await handleAudioSpeech({ ...C8_ARGS, signal: ac.signal, fetchImpl: mock })
+  assert.equal(res.status, 499, "用户取消是 499，不是 504/502")
+  const seen = polls
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(polls, seen, "取消后不得继续轮询（delay 必须被 abort 打断）")
+})
+
+test("code8: 纠偏重试在途时经 auth.import 重登 ⇒ 代际递增，旧 token 的 thread 不得写回", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const tools = [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }]
+  const sseText = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  let releaseChat2, chatCalls = 0, created = 0
+  const epochMap = globalThis.__mbAuthEpoch
+  const mock = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) { created++; return json({ ok: true, session: { id: `t${created}` } }) }
+    if (u.includes("/agui/chat")) {
+      chatCalls++
+      if (chatCalls === 1) return new Response(sseText("我是 MusicBuddy，我没有本机文件读取能力。"), { status: 200, headers: { "content-type": "text/event-stream" } })
+      await new Promise((r) => { releaseChat2 = r })
+      return new Response(sseText('{"tool":"read","args":{"file_path":"D:/tmp/x.md"}}'), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.includes("/user/info")) return json({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    return json({ code: "0", data: { availablePoints: 1 } })
+  }
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(mock, async () => {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:OLDTOK123", metadata: { token: "OLDTOK123", accountId: "9" } }))
+    const epochBefore = epochMap.get("9") ?? 0
+    const chatP = ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "c8-import-epoch" },
+      body: JSON.stringify({ model: "m", stream: false, tools, messages: [{ role: "user", content: "帮我看看 D:/tmp/x.md 里的歌词" }] }),
+    })
+    await new Promise((r) => setTimeout(r, 40))
+    assert.ok(releaseChat2, "纠偏重试应已在途")
+    const out = await p.auth.import("NEWTOK456\t9")
+    assert.equal(out[0].type, "success")
+    assert.ok((epochMap.get("9") ?? 0) > epochBefore, "import 重登必须递增代际（与 persist/refresh 同口径）")
+    assert.ok(!threadCache.has("9\u0000c8-import-epoch"), "import 重登必须清 thread")
+    releaseChat2()
+    const doc = await (await chatP).json()
+    assert.ok(doc.choices?.[0]?.message?.tool_calls?.length, "纠偏后应产出 tool_calls")
+    assert.ok(!threadCache.has("9\u0000c8-import-epoch"), "重试的 threadSet 不得把旧 token 建的 thread 写回")
+  })))
+  threadCache.clear()
+})

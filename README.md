@@ -13,7 +13,7 @@
 |---|---|
 | 输入 | 只接受纯文本。`message.content` 必须是非空字符串，传图片数组直接 400 |
 | 附件 | 顶层 `attachments` 字段被上游**完全忽略**——传了图，模型明确回「没有附件节点」。插件把图片降级成一行占位文字 |
-| 工具调用 | 上游忽略客户端 tools；0.1.9 起插件补**本地工具桥**：动作 JSON → 标准 OpenAI `tool_calls` 交宿主执行（卡片开关，默认开）。纯聊天不受影响 |
+| 工具调用 | 上游忽略客户端 tools；0.1.9 起插件补**本地工具桥**：动作 JSON → 标准 OpenAI `tool_calls` 交宿主执行（卡片开关，默认开）。0.2.9 起再加**本地指令路由**：短消息里能直接解析出单目标本机意图（打开网页/读文件/列目录/跑命令）时，插件零上游零 token 自己合成 `tool_calls`，不吃上游人设；宁可漏判不可错判（长消息/音乐域/多目标/引号未闭合/缺工具一律放行走上游）。纯聊天不受影响 |
 | 音乐生成 | 0.2.0 起支持：`tme-standard` / `mureka_9.5` / `mureka_8` 走 `/v1/audio/speech`，约 300 积分/首，确认提交即扣费不可撤销 |
 | 签到 | 没有独立签到接口，每日积分在登录时自动发（`checkin` 钩子代调 bootstrap，只认流水实证） |
 
@@ -112,7 +112,7 @@ magpie 之后，要再跑一次这条命令。
 
 ```powershell
 magpie provider test musicbuddy
-magpie provider list
+magpie providers
 magpie quota musicbuddy --json
 ```
 
