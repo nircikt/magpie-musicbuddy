@@ -4,7 +4,7 @@
 // 原则：**只读 GET 做展示；写操作（claim）只在用户点卡片按钮时触发**，
 // 不做自动轮询/自动绑定 —— 链式互绑与定时 claim 是风控/封号最敏感面。
 import { API_BASE, CAMPAIGN_KEY, P_REFERRAL_OVERVIEW } from "./constants.mjs"
-import { mbHeaders, parseMb } from "./credential.mjs"
+import { mbFetch, mbHeaders, parseMb } from "./credential.mjs"
 
 export const P_HOTSPOT_EVENTS = "/api/hotspot-events"
 export const P_HOTSPOT_COUNT = "/api/hotspot-events/available-count"
@@ -17,15 +17,17 @@ export const P_TOOL_PRICE = "/api/points/tools/price"
 export const P_REFERRAL_CLAIM_CODE = "/api/referral/code/claim"
 export const P_REFERRAL_CLAIM_MILESTONE = "/api/referral/milestone/claim"
 
-const get = async (path, { token, accountId, signal, query = "" }) => {
-  const res = await fetch(`${API_BASE}${path}${query}`, {
+// 缺省走宿主注入 fetch（globalThis.__mbFetchImpl），显式注入优先（K6/M8）；
+// 宿主调用点只传 {token, accountId, signal}，不改也生效。
+const get = async (path, { token, accountId, signal, query = "", fetchImpl }) => {
+  const res = await mbFetch(fetchImpl)(`${API_BASE}${path}${query}`, {
     headers: mbHeaders(token, accountId),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
   })
   return parseMb(res)
 }
-const post = async (path, body, { token, accountId, signal }) => {
-  const res = await fetch(`${API_BASE}${path}`, {
+const post = async (path, body, { token, accountId, signal, fetchImpl }) => {
+  const res = await mbFetch(fetchImpl)(`${API_BASE}${path}`, {
     method: "POST",
     headers: mbHeaders(token, accountId),
     body: JSON.stringify(body ?? {}),
@@ -34,12 +36,15 @@ const post = async (path, body, { token, accountId, signal }) => {
   return parseMb(res)
 }
 
+/** 可选第二参数 fetchImpl 优先于 ctx.fetchImpl；都没有则走 globalThis 注入链。单参调用完全兼容。 */
+const withFetch = (ctx, fetchImpl) => ({ ...ctx, fetchImpl: fetchImpl ?? ctx?.fetchImpl })
+
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null)
 const clip = (s, n = 600) => String(s ?? "").slice(0, n)
 
 /** 邀请进度（只读）。形状实测自对方插件：data.{invitedCount, campaign.inviteLimit, inviteCode, canClaimMilestone} */
-export async function referralProgress(ctx) {
-  const { doc, ok } = await get(P_REFERRAL_OVERVIEW, { ...ctx, query: `?campaignKey=${CAMPAIGN_KEY}` })
+export async function referralProgress(ctx, fetchImpl) {
+  const { doc, ok } = await get(P_REFERRAL_OVERVIEW, { ...withFetch(ctx, fetchImpl), query: `?campaignKey=${CAMPAIGN_KEY}` })
   if (!ok) return null
   const d = doc?.data ?? {}
   const invited = num(d.invitedCount)
@@ -55,11 +60,11 @@ export async function referralProgress(ctx) {
 }
 
 /** 热点选题：当月热点事件 + 可用数 + prompt 模板（全只读） */
-export async function hotspotTopics(ctx) {
+export async function hotspotTopics(ctx, fetchImpl) {
   // 月份按北京时间取（UTC 会在月初 8 点前取错月，L9）
   const month = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }).slice(0, 7)
   const lines = []
-  const ev = await get(P_HOTSPOT_EVENTS, { ...ctx, query: `?month=${month}` })
+  const ev = await get(P_HOTSPOT_EVENTS, { ...withFetch(ctx, fetchImpl), query: `?month=${month}` })
   if (ev.ok) {
     const list = ev.doc?.data?.events ?? ev.doc?.data?.list ?? ev.doc?.data ?? []
     const arr = Array.isArray(list) ? list : []
@@ -70,12 +75,12 @@ export async function hotspotTopics(ctx) {
     }
     if (!lines.length) lines.push(`· 原始数据：${clip(JSON.stringify(ev.doc?.data ?? {}), 300)}`)
   } else lines.push(`· 热点读取失败（code ${ev.code ?? "?"}）`)
-  const cnt = await get(P_HOTSPOT_COUNT, ctx)
+  const cnt = await get(P_HOTSPOT_COUNT, withFetch(ctx, fetchImpl))
   if (cnt.ok) {
     const n = num(cnt.doc?.data?.availableCount ?? cnt.doc?.data?.count ?? cnt.doc?.data)
     if (n !== null) lines.unshift(`本月可用热点 ${n} 个`)
   }
-  const tpl = await get(P_PROMPT_TEMPLATES, ctx)
+  const tpl = await get(P_PROMPT_TEMPLATES, withFetch(ctx, fetchImpl))
   if (tpl.ok) {
     const list = tpl.doc?.data?.templates ?? tpl.doc?.data?.list ?? tpl.doc?.data ?? []
     const arr = Array.isArray(list) ? list : []
@@ -86,19 +91,19 @@ export async function hotspotTopics(ctx) {
 }
 
 /** 作品数据大盘 + 推广阶段（只读） */
-export async function worksOverview(ctx) {
+export async function worksOverview(ctx, fetchImpl) {
   const lines = []
-  const a = await get(P_DATA_OVERVIEW, ctx)
+  const a = await get(P_DATA_OVERVIEW, withFetch(ctx, fetchImpl))
   if (a.ok) lines.push(`数据大盘：${clip(JSON.stringify(a.doc?.data ?? {}), 400)}`)
   else lines.push(`数据大盘读取失败（code ${a.code ?? "?"}）`)
-  const b = await get(P_PROMOTION_OVERVIEW, ctx)
+  const b = await get(P_PROMOTION_OVERVIEW, withFetch(ctx, fetchImpl))
   if (b.ok) lines.push(`推广概览：${clip(JSON.stringify(b.doc?.data ?? {}), 400)}`)
   return lines.join("\n")
 }
 
 /** 消息中心未读（rewards 类 = 积分/奖励到账通知） */
-export async function messagesDigest(ctx) {
-  const u = await get(P_MESSAGES_UNREAD, ctx)
+export async function messagesDigest(ctx, fetchImpl) {
+  const u = await get(P_MESSAGES_UNREAD, withFetch(ctx, fetchImpl))
   const lines = []
   if (u.ok) {
     const d = u.doc?.data ?? {}
@@ -107,7 +112,7 @@ export async function messagesDigest(ctx) {
       .map(([k, v]) => `${k} ${v}`)
     lines.push(parts.length ? `未读：${parts.join("，")}` : "没有未读消息")
   } else lines.push(`未读读取失败（code ${u.code ?? "?"}）`)
-  const l = await get(P_MESSAGES_LATEST, ctx)
+  const l = await get(P_MESSAGES_LATEST, withFetch(ctx, fetchImpl))
   if (l.ok) {
     const list = l.doc?.data?.messages ?? l.doc?.data?.list ?? l.doc?.data ?? []
     const arr = Array.isArray(list) ? list : []
@@ -120,8 +125,8 @@ export async function messagesDigest(ctx) {
 }
 
 /** AI 工具积分价目表（只读 GET） */
-export async function toolPrices(ctx) {
-  const { doc, ok, code } = await get(P_TOOL_PRICE, ctx)
+export async function toolPrices(ctx, fetchImpl) {
+  const { doc, ok, code } = await get(P_TOOL_PRICE, withFetch(ctx, fetchImpl))
   if (!ok) return `价目读取失败（code ${code ?? "?"}）`
   const d = doc?.data ?? {}
   const arr = Array.isArray(d) ? d : (d.tools ?? d.list ?? d.prices ?? [])
@@ -139,14 +144,14 @@ export async function toolPrices(ctx) {
  * 领邀请奖励（**仅用户点按钮时调用**）：领自己的邀请码 + 里程碑兑换。
  * 不做 bind（不可逆 + 名额扣减 + 批量特征），不做自动轮询。
  */
-export async function claimReferralRewards(ctx) {
+export async function claimReferralRewards(ctx, fetchImpl) {
   const lines = []
-  const code = await post(P_REFERRAL_CLAIM_CODE, { campaignKey: CAMPAIGN_KEY }, ctx)
+  const code = await post(P_REFERRAL_CLAIM_CODE, { campaignKey: CAMPAIGN_KEY }, withFetch(ctx, fetchImpl))
   const myCode = code?.doc?.data?.inviteCode
   if (code.ok && myCode) lines.push(`你的邀请码：${myCode}`)
   else if (code.ok) lines.push("邀请码：已领过或活动未开放")
   else lines.push(`领码失败（code ${code.code ?? "?"}）`)
-  const ms = await post(P_REFERRAL_CLAIM_MILESTONE, { campaignKey: CAMPAIGN_KEY }, ctx)
+  const ms = await post(P_REFERRAL_CLAIM_MILESTONE, { campaignKey: CAMPAIGN_KEY }, withFetch(ctx, fetchImpl))
   const d = ms?.doc?.data ?? {}
   if (ms.ok && d.rewardStage === "MILESTONE") {
     lines.push(`里程碑兑换成功：+${d.pointsAmount ?? 0} 积分${d.promotionAmount ? `，激励金 ${d.promotionAmount}` : ""}`)

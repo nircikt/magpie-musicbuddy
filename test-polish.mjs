@@ -1,0 +1,396 @@
+// 0.2.13 打磨第二批回归测试：node --test test-polish.mjs
+// 全 mock、零真实上游请求。globalThis.__mbFetchImpl / __mbWaf / fetch 用后必还原。
+// 覆盖：① 只读通道注入 fetch ② verifyToken 取消信号 ③ 作歌 WAF 分类
+//       ④ 浏览器工具候选名 ⑤ 倍率回落与标价文案 ⑥ 死代码/单一真源
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import * as C from "./src/constants.mjs"
+import * as E from "./src/errors.mjs"
+import { mbFetch, parseMb, verifyToken } from "./src/credential.mjs"
+import { todayConsumption } from "./src/daily-usage.mjs"
+import * as DU from "./src/daily-usage.mjs"
+import * as INS from "./src/insights.mjs"
+import { handleAudioSpeech } from "./src/audio.mjs"
+import { routeLocalAction } from "./src/localactions.mjs"
+import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
+const html = (text, status = 200) =>
+  new Response(text, { status, headers: { "content-type": "text/html" } })
+const WAF_PAGE = '<!DOCTYPE html><html><head><script src="https://waf.tencent.com/501page.html"></script></head><body>blocked</body></html>'
+const U = (text) => [{ role: "user", content: text }]
+const todayStr = () => {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+}
+
+/** globalThis.__mbFetchImpl 快照/还原；mock===undefined 表示临时摘掉注入。 */
+async function withInjectedFetch(mock, fn) {
+  const had = Object.prototype.hasOwnProperty.call(globalThis, "__mbFetchImpl")
+  const prev = globalThis.__mbFetchImpl
+  if (mock === undefined) delete globalThis.__mbFetchImpl
+  else globalThis.__mbFetchImpl = mock
+  try { return await fn() } finally {
+    if (had) globalThis.__mbFetchImpl = prev
+    else delete globalThis.__mbFetchImpl
+  }
+}
+
+/** globalThis.fetch 快照/还原。 */
+async function withGlobalFetch(mock, fn) {
+  const prev = globalThis.fetch
+  globalThis.fetch = mock
+  try { return await fn() } finally { globalThis.fetch = prev }
+}
+
+/** WAF 全局账本快照/还原（默认先清零，避免测试间互相污染）。 */
+async function withWaf(fn) {
+  const w = globalThis.__mbWaf
+  const snap = { hits: w.hits, until: w.until }
+  resetWafForTest()
+  try { return await fn(w) } finally { w.hits = snap.hits; w.until = snap.until }
+}
+
+// ─── ① 三条只读通道走注入 fetch（K6/M8）─────────────────────────────────────
+
+test("polish1: todayConsumption 缺省走注入 fetch，URL=API_BASE+端点常量，查询串与鉴权头原样", async () => {
+  const calls = []
+  const mock = async (url, init) => {
+    calls.push({ url: String(url), init })
+    return json({ code: "0", data: { items: [
+      { occurredTime: `${todayStr()} 10:00:00`, entryType: "DEDUCTION", pointDelta: -300 },
+      { occurredTime: `${todayStr()} 09:00:00`, entryType: "GRANT", pointDelta: 1000 },
+      { occurredTime: "2020-01-01 00:00:00", entryType: "DEDUCTION", pointDelta: -5 },
+    ] } })
+  }
+  await withInjectedFetch(mock, async () => {
+    const r = await todayConsumption("tok", "42", {})
+    assert.equal(r.spent, 300, "只算 DEDUCTION，GRANT 不累加")
+    assert.equal(r.count, 1)
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, `${C.API_BASE}${C.P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`)
+  assert.equal(calls[0].init.headers["tme-header-token"], "tok")
+  assert.equal(calls[0].init.headers["X-Account-Id"], "42")
+})
+
+test("polish1: todayConsumption 显式 fetchImpl 优先于 globalThis 注入（签名向后兼容）", async () => {
+  const explicitCalls = []
+  const explicit = async (url) => { explicitCalls.push(String(url)); return json({ code: "0", data: { items: [] } }) }
+  await withInjectedFetch(async () => { throw new Error("不应走注入 fetch") }, async () => {
+    const r = await todayConsumption("tok", "42", { fetchImpl: explicit })
+    assert.deepEqual(r, { spent: 0, count: 0, pages: 0, truncated: false })
+  })
+  assert.equal(explicitCalls.length, 1)
+})
+
+test("polish1: todayConsumption 未注入时回落 globalThis.fetch", async () => {
+  const calls = []
+  await withInjectedFetch(undefined, () => withGlobalFetch(async (url) => {
+    calls.push(String(url))
+    return json({ code: "0", data: { items: [] } })
+  }, async () => { await todayConsumption("tok", "42", {}) }))
+  assert.equal(calls.length, 1)
+})
+
+test("polish1: insights 六条通道缺省全走注入 fetch（GET/POST），URL 与查询串不变", async () => {
+  const calls = []
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    calls.push({ u, method: init.method ?? "GET", body: init.body })
+    if (u.includes("/api/referral/overview")) return json({ code: "0", data: { invitedCount: 3, campaign: { inviteLimit: 10 }, inviteCode: "ABC123" } })
+    if (u.includes("/api/hotspot-events/available-count")) return json({ code: "0", data: { availableCount: 5 } })
+    if (u.includes("/api/hotspot-events")) return json({ code: "0", data: { events: [{ title: "冬日治愈系", hot_word: "治愈" }] } })
+    if (u.includes("/api/inspiration-center/prompt-templates")) return json({ code: "0", data: { templates: [{ templateText: "写一首关于雪的歌" }] } })
+    if (u.includes("/api/messages/realtime-unread")) return json({ code: "0", data: { rewards: 2 } })
+    if (u.includes("/api/messages/latest")) return json({ code: "0", data: { messages: [{ title: "里程碑奖励已到账" }] } })
+    if (u.includes("/api/points/tools/price")) return json({ code: "0", data: [{ toolName: "generate_song", pointCost: 300 }] })
+    if (u.includes("/api/business-analysis/data-overview")) return json({ code: "0", data: { playCount: 1234 } })
+    if (u.includes("/api/business-analysis/promotion-overview")) return json({ code: "0", data: { stage: "成长期" } })
+    if (u.includes("/api/referral/code/claim")) return json({ code: "0", data: { inviteCode: "ABC123" } })
+    if (u.includes("/api/referral/milestone/claim")) return json({ code: "0", data: { rewardStage: "MILESTONE", pointsAmount: 500 } })
+    throw new Error(`意外请求 ${u}`)
+  }
+  await withInjectedFetch(mock, () => withGlobalFetch(async () => { throw new Error("不应触原生 fetch") }, async () => {
+    const ctx = { token: "t", accountId: "1" }
+    assert.equal((await INS.referralProgress(ctx)).display, "邀请 3 / 10")
+    assert.match(await INS.hotspotTopics(ctx), /冬日治愈系/)
+    assert.match(await INS.worksOverview(ctx), /1234/)
+    assert.match(await INS.messagesDigest(ctx), /rewards 2/)
+    assert.match(await INS.toolPrices(ctx), /generate_song：300 积分/)
+    assert.match(await INS.claimReferralRewards(ctx), /\+500 积分/)
+  }))
+  assert.ok(calls.length >= 10, "六条通道都应打到注入 fetch")
+  const overview = calls.find((c) => c.u.includes("/api/referral/overview"))
+  assert.equal(overview.u, `${C.API_BASE}/api/referral/overview?campaignKey=${C.CAMPAIGN_KEY}`)
+  const hot = calls.find((c) => c.u.includes("/api/hotspot-events?"))
+  assert.match(hot.u, /\?month=\d{4}-\d{2}$/)
+  const posts = calls.filter((c) => c.method === "POST")
+  assert.equal(posts.length, 2, "领码 + 里程碑两条 POST")
+  for (const p of posts) assert.deepEqual(JSON.parse(p.body), { campaignKey: C.CAMPAIGN_KEY })
+})
+
+test("polish1: insights 可选第二参数 fetchImpl 优先；ctx.fetchImpl 也认（单参调用兼容）", async () => {
+  const seen = []
+  const explicit = async (url) => { seen.push(String(url)); return json({ code: "0", data: [{ toolName: "x", pointCost: 1 }] }) }
+  await withInjectedFetch(async () => { throw new Error("不应走注入 fetch") }, async () => {
+    await INS.toolPrices({ token: "t", accountId: "1" }, explicit)
+    await INS.toolPrices({ token: "t", accountId: "1", fetchImpl: explicit })
+  })
+  assert.equal(seen.length, 2)
+})
+
+test("polish1: mbFetch 解析顺序 显式 > __mbFetchImpl > globalThis.fetch（调用时动态求值）", async () => {
+  const a = async () => "a", b = async () => "b", c = async () => "c"
+  assert.equal(await mbFetch(a)(), "a")
+  await withInjectedFetch(b, async () => {
+    assert.equal(await mbFetch(undefined)(), "b")
+    assert.equal(await mbFetch(a)(), "a")
+    await withGlobalFetch(c, async () => { assert.equal(await mbFetch(undefined)(), "b") })
+  })
+  await withInjectedFetch(undefined, () => withGlobalFetch(c, async () => {
+    assert.equal(await mbFetch(undefined)(), "c")
+  }))
+})
+
+// ─── ② verifyToken 尊重取消信号 ──────────────────────────────────────────────
+
+test("polish2: verifyToken 第二探针尊重取消 signal，不再拖满 15s", async () => {
+  let probeSawAbort = false
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/user/info")) return json({ code: "0", data: { accountId: 42, displayName: "歌手" } })
+    if (u.endsWith("/api/points/current")) {
+      // 挂死直到 abort：修复前第二探针只有 15s 超时信号，这里会等满 15s
+      return await new Promise((_, rej) => {
+        const done = () => { probeSawAbort = true; rej(new DOMException("aborted", "AbortError")) }
+        if (init.signal?.aborted) return done()
+        init.signal?.addEventListener("abort", done, { once: true })
+      })
+    }
+    throw new Error(`意外请求 ${u}`)
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 30)
+  const t0 = Date.now()
+  try {
+    const r = await verifyToken("tok", "42", mock, ac.signal)
+    assert.equal(r.ok, false)
+    assert.match(r.reason, /账号 ID 校验失败/)
+    assert.ok(probeSawAbort, "第二探针必须收到传入的取消信号")
+    assert.ok(Date.now() - t0 < 5000, `取消应立即生效，实际耗时 ${Date.now() - t0}ms`)
+  } finally { clearTimeout(timer) }
+})
+
+test("polish2: verifyToken 已取消的 signal 直接传到第二探针", async () => {
+  const mock = async (url, init = {}) => {
+    if (String(url).endsWith("/user/info")) return json({ code: "0", data: { accountId: 42 } })
+    assert.equal(init.signal?.aborted, true, "预先取消的 signal 必须传到第二探针")
+    throw new DOMException("aborted", "AbortError")
+  }
+  const r = await verifyToken("tok", "42", mock, AbortSignal.abort())
+  assert.equal(r.ok, false)
+})
+
+// ─── ③ 作歌通道 WAF 分类 ────────────────────────────────────────────────────
+
+test("polish3: 作歌 chat HTTP 200 风控页 → 429 + Retry-After，noteWafHit 记全局账本", async () => {
+  await withWaf(async (w) => {
+    const mock = async (url) => {
+      const u = String(url)
+      if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th-waf" } })
+      if (u.endsWith("/api/agui/chat")) return html(WAF_PAGE)
+      throw new Error(`意外请求 ${u}`)
+    }
+    const res = await handleAudioSpeech({
+      token: "t", accountId: "1", body: { model: "mureka_9.5", input: "写一首歌" },
+      fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
+    })
+    assert.equal(res.status, 429)
+    const ra = Number(res.headers.get("retry-after"))
+    assert.ok(Number.isFinite(ra) && ra >= 1, "429 必须带 Retry-After")
+    const doc = await res.json()
+    assert.equal(doc.error.code, E.CODES.rateLimited)
+    assert.match(doc.error.message, /WAF/, "消息说人话，不抛 HTML")
+    assert.equal(w, globalThis.__mbWaf, "账本必须是 globalThis 共享那份")
+    assert.equal(w.hits, 1, "noteWafHit 必须被调用")
+    assert.ok(w.until > Date.now(), "命中后进入冷却")
+  })
+})
+
+test("polish3: 宿主出口已记冷却时作歌不再双记账（hits 只 +1）", async () => {
+  await withWaf(async (w) => {
+    noteWafHit() // 模拟 fetchWithRetry 出口先记了一次
+    const before = w.hits
+    const mock = async (url) => {
+      const u = String(url)
+      if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+      if (u.endsWith("/api/agui/chat")) return html(WAF_PAGE)
+      throw new Error(`意外请求 ${u}`)
+    }
+    const res = await handleAudioSpeech({
+      token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" },
+      fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
+    })
+    assert.equal(res.status, 429)
+    assert.equal(w.hits, before, "已有冷却时不得再记一次")
+  })
+})
+
+test("polish3: 200 业务信封仍 502、登录失效仍 401 expired、非 WAF HTML 仍 502（语义不变）", async () => {
+  await withWaf(async (w) => {
+    const mk = (chatRes) => async (url) => {
+      const u = String(url)
+      if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+      if (u.endsWith("/api/agui/chat")) return chatRes()
+      throw new Error(`意外请求 ${u}`)
+    }
+    const args = { token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, pollIntervalMs: 1, maxWaitMs: 200 }
+    const r1 = await handleAudioSpeech({ ...args, fetchImpl: mk(() => json({ code: "050001", success: false, message: "积分不足" })) })
+    assert.equal(r1.status, 502)
+    assert.match((await r1.json()).error.message, /050001/)
+    const r2 = await handleAudioSpeech({ ...args, fetchImpl: mk(() => json({ code: "090001", message: "未登录" })) })
+    assert.equal(r2.status, 401)
+    assert.equal(r2.headers.get("x-magpie-sign-in"), "expired")
+    const r3 = await handleAudioSpeech({ ...args, fetchImpl: mk(() => html("<html>普通错误页</html>")) })
+    assert.equal(r3.status, 502)
+    assert.equal(w.hits, 0, "非 WAF 页不得记风控冷却")
+  })
+})
+
+test("polish3: generation-status 轮询遇风控页同样 429 记账", async () => {
+  await withWaf(async (w) => {
+    const evs = (...events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
+    const quoteSse = evs(
+      { type: "RUN_STARTED" },
+      { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+      { type: "RUN_FINISHED" },
+    )
+    const confirmSse = evs(
+      { type: "RUN_STARTED" },
+      { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "task-w" } },
+      { type: "RUN_FINISHED" },
+    )
+    const mock = async (url, init = {}) => {
+      const u = String(url)
+      if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+      if (u.endsWith("/api/agui/chat")) {
+        const msg = JSON.parse(init.body).messages[0]
+        return new Response(msg.role === "tool" ? confirmSse : quoteSse, { status: 200, headers: { "content-type": "text/event-stream" } })
+      }
+      if (u.endsWith("/api/agui/generation-status")) return html(WAF_PAGE)
+      throw new Error(`意外请求 ${u}`)
+    }
+    const res = await handleAudioSpeech({
+      token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" },
+      fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
+    })
+    assert.equal(res.status, 429)
+    assert.ok(Number(res.headers.get("retry-after")) >= 1)
+    assert.equal(w.hits, 1)
+  })
+})
+
+// ─── ④ 浏览器工具候选名补全 ─────────────────────────────────────────────────
+
+test("polish4: DSH 浏览器工具名命中本地路由，不再回落 pwsh", () => {
+  for (const name of ["browser_exec", "new_tab", "open", "browser_navigate"]) {
+    assert.deepEqual(
+      routeLocalAction(U("打开 https://example.com"), [name]),
+      { tool: name, args: { url: "https://example.com" } },
+      `${name} 应命中浏览器路由`,
+    )
+  }
+  // schema 已知且有 url 键 → 照常选键
+  assert.deepEqual(
+    routeLocalAction(U("打开 https://example.com"), [{ name: "browser_navigate", props: ["url"] }]),
+    { tool: "browser_navigate", args: { url: "https://example.com" } },
+  )
+  // schema 已知但没有 url/href（如 browser_exec 只有 code）→ 仍跳过回落 pwsh，不硬塞参数
+  assert.deepEqual(
+    routeLocalAction(U("打开 https://example.com"), [{ name: "browser_exec", props: ["code"] }, { name: "pwsh", props: ["command"] }]),
+    { tool: "pwsh", args: { command: "Start-Process 'https://example.com'" } },
+  )
+  // 既有候选优先级不变
+  assert.equal(routeLocalAction(U("打开 https://example.com"), ["browser", "browser_exec"]).tool, "browser")
+})
+
+// ─── ⑤ 倍率回落与标价文案 ───────────────────────────────────────────────────
+
+test("polish5: 作歌条目缺 costMultiplier 时 rate 回落 1，标价文案以上游报价为准", () => {
+  const e = C.audioModelEntry({ id: "mureka_9.5", name: "Mureka 9.5" })
+  assert.equal(e.rate, 1, "缺倍率回落 1，不显示 0 倍率")
+  assert.equal(C.audioModelEntry({ id: "mureka_8", name: "Mureka 8", costMultiplier: 0 }).rate, 1)
+  assert.equal(C.audioModelEntry({ id: "mureka_8", name: "Mureka 8", costMultiplier: 2 }).rate, 2)
+  assert.match(e.tag, /以上游报价为准（约 300 积分\/首）/)
+  const st = C.staticModels()
+  for (const id of C.AUDIO_MODEL_IDS) {
+    assert.ok(st[id].rate >= 1, `${id} 静态条目必须有正倍率`)
+    assert.match(st[id].tag, /以上游报价为准/)
+  }
+  // 条目数量不动：7 文本/歌词 + 3 作歌
+  assert.equal(C.STATIC_MODEL_SPECS.length, 7)
+  assert.equal(Object.keys(st).length, 10)
+})
+
+// ─── ⑥ 死代码 / 单一真源 ────────────────────────────────────────────────────
+
+test("polish6: EXPIRED_CODES 单一真源 errors.mjs，constants 重导出同一引用", async () => {
+  assert.equal(C.EXPIRED_CODES, E.EXPIRED_CODES, "重导出必须是同一数组引用")
+  assert.deepEqual(E.EXPIRED_CODES, ["090001", "100007", "040003"])
+  assert.equal(C.isExpiredCode("090001"), true)
+  assert.equal(C.isExpiredCode("0"), false)
+  for (const code of E.EXPIRED_CODES) {
+    const r = await parseMb(json({ code, message: "未登录" }))
+    assert.equal(r.expired, true, `parseMb 应判 ${code} 为登录失效`)
+  }
+  // 数组字面量全源码只允许 errors.mjs 一份
+  const hits = []
+  for (const f of ["src/constants.mjs", "src/credential.mjs", "src/errors.mjs", "src/agui.mjs", "index.mjs"]) {
+    if (readFileSync(new URL(f, import.meta.url), "utf8").includes('["090001", "100007", "040003"]')) hits.push(f)
+  }
+  assert.deepEqual(hits, ["src/errors.mjs"])
+})
+
+test("polish6: 死代码已删（QQ_APP_KEY/dailyGrant/未用导入），在用常量保留", () => {
+  assert.equal("QQ_APP_KEY" in C, false)
+  assert.equal("dailyGrant" in DU, false)
+  const cs = readFileSync(new URL("src/constants.mjs", import.meta.url), "utf8")
+  assert.ok(!cs.includes("QQ_APP_KEY"), "constants 源码不得残留 QQ_APP_KEY 字面量")
+  const ds = readFileSync(new URL("src/daily-usage.mjs", import.meta.url), "utf8")
+  assert.ok(!/export async function dailyGrant/.test(ds))
+  const cred = readFileSync(new URL("src/credential.mjs", import.meta.url), "utf8")
+  assert.ok(!/\b(PROVIDER|PASSPORT_BASE|SESSION_TTL_MS|P_CHECK_PHONE)\b/.test(cred), "credential 未用导入已清")
+  // MAX_UPSTREAM_TOOLS 有 agui.mjs 导入与 test.mjs 断言 → 不是死代码，必须保留
+  assert.equal(C.MAX_UPSTREAM_TOOLS, 64)
+  assert.ok(readFileSync(new URL("src/agui.mjs", import.meta.url), "utf8").includes("MAX_UPSTREAM_TOOLS"))
+  // thread 缓存相关常量不删（index.mjs 正在用 THREAD_TTL_MS/THREAD_MOST）
+  const idx = readFileSync(new URL("index.mjs", import.meta.url), "utf8")
+  assert.ok(idx.includes("THREAD_TTL_MS") && idx.includes("THREAD_MOST"))
+  assert.equal(typeof C.THREAD_CACHE_TTL_MS, "number")
+  assert.equal(typeof C.THREAD_CACHE_MAX, "number")
+})
+
+// ─── ⑦ 能力声明与行为对齐（0.2.14）─────────────────────────────────────────
+
+test("polish7: 采样参数未转发 ⇒ capabilities.temperature 声明 false（不虚假承诺）", () => {
+  const m = C.staticModels()["ds-v4.1-flash-official"]
+  assert.equal(m.capabilities.temperature, false, "openaiToAgui 不转发 temperature，声明必须 false")
+  // 作歌 audio-only 本来就是 false
+  assert.equal(C.staticModels()["mureka_9.5"].capabilities.temperature, false)
+})
+
+// ─── 文件卫生（本批改过的文件）──────────────────────────────────────────────
+
+test("polish: 本批改动文件无 U+FFFD / BOM / 裸 NUL", () => {
+  const files = ["src/constants.mjs", "src/errors.mjs", "src/credential.mjs", "src/daily-usage.mjs",
+    "src/insights.mjs", "src/audio.mjs", "src/localactions.mjs", "test-polish.mjs"]
+  for (const f of files) {
+    const buf = readFileSync(new URL(f, import.meta.url))
+    assert.ok(!buf.includes(0), `${f} 有裸 NUL`)
+    assert.ok(!(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf), `${f} 有 BOM`)
+    assert.ok(!buf.toString("utf8").includes("\uFFFD"), `${f} 有 U+FFFD`)
+  }
+})

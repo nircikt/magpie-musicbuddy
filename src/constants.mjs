@@ -1,4 +1,5 @@
 // MusicBuddy 逆向得到的硬常量（见 evidence/agui-protocol.md）
+import { EXPIRED_CODES } from "./errors.mjs"   // 登录失效码单一真源（errors.mjs 无依赖，不会成环）
 export const PROVIDER = "musicbuddy"
 export const PROVIDER_NAME = "MusicBuddy"
 
@@ -55,7 +56,6 @@ export const P_WX_QUICK = "/passport/v1/wx/quickAppLogin"
 
 // OAuth 应用凭据（前端 bundle 字面量，auth-re 实测抓包确认）
 export const QQ_CLIENT_ID = "1905540601"                    // graph.qq.com OAuth client_id
-export const QQ_APP_KEY = "13ad78adakdrf4r90fdg"            // qq-login bundle 字面量
 export const QQ_REDIRECT = `${ORIGIN}/pages/qq-login`
 export const WX_APPID = "wxd7f2f9dc4179edda"                // 微信开放平台扫码 appid
 export const WX_REDIRECT = `${ORIGIN}/pages/musicbuddy-wx-fast-login`
@@ -105,8 +105,8 @@ export const capForUpstream = (text, max) => {
 // 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认
 export const DEFAULT_MODEL = "ds-v4.1-flash-official"
 
-// 登录失效业务码：单一来源，别在三个文件里各硬编码一份
-export const EXPIRED_CODES = ["090001", "100007", "040003"]
+// 登录失效业务码：真源在 errors.mjs（0.2.13 收敛），这里重导出保持旧 import 路径兼容
+export { EXPIRED_CODES }
 export const isExpiredCode = (code) => EXPIRED_CODES.includes(String(code ?? ""))
 
 // AG-UI SSE body 空闲看门狗：只认真实 data 事件续期，心跳/注释不续期
@@ -224,7 +224,10 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     // ── ② provider.models 路径原样当 Model 用 ──────────────────────
     api: { id, url: `${API_BASE}/api`, npm: SDK },
     capabilities: {
-      temperature: true,
+      // 采样参数（temperature/top_p 等）未转发上游（openaiToAgui 不写它们）：
+      // 声明 true 会让客户端以为生效。能力承诺与实际行为对齐，先声明 false；
+      // 实测上游接受后再翻 true 并补转发。
+      temperature: false,
       reasoning: false,
       attachment: false,
       toolcall: true,
@@ -293,9 +296,10 @@ export function audioModelEntry({ id, name, costMultiplier }) {
     },
     variants: {},
     category: "music",
-    tag: "作歌 · 300 积分/首",
+    tag: "作歌 · 以上游报价为准（约 300 积分/首）",
     family: id.startsWith("mureka") ? "Mureka" : "腾讯音乐",
-    ...(Number(costMultiplier) > 0 ? { rate: Number(costMultiplier) } : {}),
+    // 倍率缺省回落 1：mureka_* 上游不带 costMultiplier 时别显示 0 倍率（0.2.13）
+    rate: Number(costMultiplier) > 0 ? Number(costMultiplier) : 1,
   }
 }
 

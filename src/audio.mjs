@@ -11,6 +11,7 @@ import {
 import { mbHeaders, parseMb } from "./credential.mjs"
 import { createSession, parseAguiSSE } from "./agui.mjs"
 import { CODES, errorResponse } from "./errors.mjs"
+import { looksLikeWaf, noteWafHit, wafCooldownRemaining, wafMessage } from "./waf.mjs"
 
 const GENERATE_TOOL = "generate_song"
 const GENERATE_RENDER = "render.generate_song"
@@ -129,6 +130,16 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
   })
   const ct = String(res.headers.get("content-type") ?? "")
   if (!ct.includes("text/event-stream")) {
+    // HTTP 200 也可能是腾讯 WAF 风控页（整页 HTML）：按页面特征判，不认状态码（S2）。
+    // 记冷却 + 429 + Retry-After 让宿主退避；绝不把 HTML 当业务错误抛给用户。
+    // clone() 只 peek 副本，原响应留给 parseMb，成功/错误语义一律不变。
+    const peek = await res.clone().text().catch(() => "")
+    if (looksLikeWaf(peek)) {
+      // 宿主路径的 fetchWithRetry 出口已记过一次冷却；这里只读余量，避免双记账。
+      // 直连 fetch（无出口记账）时才补记一次。
+      const ms = wafCooldownRemaining() || noteWafHit()
+      throw Object.assign(new Error(wafMessage(ms)), { status: 429, retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
+    }
     // 200 也可能是业务错误信封（{code:"050001",success:false}）——绝不允许 2xx 进错误出口
     // 变成 status:200 让宿主把错误 JSON 当音频字节（S1）。
     const { doc, ok, expired, code } = await parseMb(res)
@@ -217,6 +228,12 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
       body: JSON.stringify({ task_id: taskId, threadId: ctx.threadId, state: { model_id: ctx.modelId } }),
       signal: withTimeout(ctx.signal, 15_000),
     })
+    // 轮询同样可能撞 WAF 风控页（200/501 + HTML）：与 chat 非 SSE 分支同口径分类
+    const peek = await res.clone().text().catch(() => "")
+    if (looksLikeWaf(peek)) {
+      const ms = wafCooldownRemaining() || noteWafHit()
+      throw Object.assign(new Error(wafMessage(ms)), { status: 429, retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
+    }
     const { doc, ok, expired, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
     const task = ok ? doc?.generation_task ?? doc?.data?.generation_task : null

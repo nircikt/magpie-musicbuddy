@@ -124,5 +124,7 @@ export function codeOfRunError(upstreamCode, message = "") {
   return CODES.upstreamError
 }
 
-/** 业务码 → 是否登录失效（login-re 实测集合） */
+/** 业务码 → 是否登录失效（login-re 实测集合）。
+ *  单一真源：constants.mjs 从这里重导出（旧 import 路径兼容），credential.parseMb 也用它。
+ *  别再在任何文件里硬编码第二份数组。 */
 export const EXPIRED_CODES = ["090001", "100007", "040003"]

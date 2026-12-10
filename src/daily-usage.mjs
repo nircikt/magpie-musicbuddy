@@ -12,6 +12,9 @@
 // 所以这个模块只做一件事：取第一页、按今天过滤、求和。今天超过 100 条时标 truncated，
 // 不假装知道完整数字。
 
+import { API_BASE, P_POINTS_CONSUMPTIONS } from "./constants.mjs"
+import { mbFetch, mbHeaders } from "./credential.mjs"
+
 const PAGE_MOST = 100
 
 /** 厂商时间字符串 → 是否是今天（按本机时区判断，厂商与用户同时区） */
@@ -28,16 +31,11 @@ function isToday(occurredTime, now = new Date()) {
  * 今日消耗合计。
  * @returns {Promise<{spent:number, count:number, truncated:boolean}|null>} null = 读不到
  */
-export async function todayConsumption(token, accountId, { fetchImpl = fetch, signal, maxPages = 5 } = {}) {
-  const head = (page) => "https://www.musicbuddy.cn/openapi/musicbuddy/api/points/consumptions" +
-    `?page=${page}&pageSize=${PAGE_MOST}`
-  const headers = {
-    Origin: "https://www.musicbuddy.cn",
-    Referer: "https://www.musicbuddy.cn/app",
-    "tme-header-token": token,
-    "X-Account-Id": String(accountId),
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36",
-  }
+export async function todayConsumption(token, accountId, { fetchImpl, signal, maxPages = 5 } = {}) {
+  // 缺省走宿主注入 fetch（globalThis.__mbFetchImpl），显式 fetchImpl 优先（K6/M8）
+  const doFetch = mbFetch(fetchImpl)
+  const head = (page) => `${API_BASE}${P_POINTS_CONSUMPTIONS}?page=${page}&pageSize=${PAGE_MOST}`
+  const headers = mbHeaders(token, accountId)
 
   let spent = 0
   let count = 0
@@ -47,7 +45,7 @@ export async function todayConsumption(token, accountId, { fetchImpl = fetch, si
   for (let page = 1; page <= maxPages; page++) {
     let doc
     try {
-      const res = await fetchImpl(head(page), {
+      const res = await doFetch(head(page), {
         headers,
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
       })
@@ -82,32 +80,8 @@ export async function todayConsumption(token, accountId, { fetchImpl = fetch, si
   return { spent, count, pages, truncated: !hitOlder }
 }
 
-/**
- * 每日发放额度。来自 /api/points/reward-rules 的 DAILY_LOGIN。
- * 读不到就用 1000（2026-12-08 实测值），并在窗口上标明是默认值。
- */
-export async function dailyGrant(token, accountId, { fetchImpl = fetch, signal } = {}) {
-  try {
-    const res = await fetchImpl("https://www.musicbuddy.cn/openapi/musicbuddy/api/points/reward-rules", {
-      headers: {
-        Origin: "https://www.musicbuddy.cn",
-        Referer: "https://www.musicbuddy.cn/app",
-        "tme-header-token": token,
-        "X-Account-Id": String(accountId),
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/132.0.0.0 Safari/537.36",
-      },
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000),
-    })
-    const doc = await res.json()
-    const items = doc?.data?.items
-    if (!Array.isArray(items)) return { points: 1000, known: false }
-    const daily = items.find((i) => String(i?.scene ?? "") === "DAILY_LOGIN")
-    const n = Number(daily?.rewardPoints)
-    return Number.isFinite(n) && n > 0 ? { points: n, known: true } : { points: 1000, known: false }
-  } catch {
-    return { points: 1000, known: false }
-  }
-}
+// dailyGrant 已删（0.2.13）：全仓库零引用的死代码。每日发放事实见文件头注释；
+// 窗口分母用「今天起始余额」，本来就不需要它。
 
 /**
  * 构造「今日消耗 / 今日起始池」窗口 —— 就是图里那种 `消耗 X / Y · 剩余 N%`。

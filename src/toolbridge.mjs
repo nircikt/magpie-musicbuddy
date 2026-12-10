@@ -315,8 +315,9 @@ export function contentSseResponse({ model, content, usage, id = `chatcmpl-${Mat
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     start(c) {
-      for (const p of pieces) {
-        c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta: { content: p }, finish_reason: null }] })}\n\n`))
+      for (let i = 0; i < pieces.length; i++) {
+        const delta = i === 0 ? { role: "assistant", content: pieces[i] } : { content: pieces[i] }
+        c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`))
       }
       c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n`))
       if (usage) c.enqueue(enc.encode(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created: nowSec(), model, choices: [], usage })}\n\n`))

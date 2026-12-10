@@ -6,10 +6,11 @@
 //   宿主自己的 client.auth.set 就是唯一真源。
 import { createHash, randomUUID } from "node:crypto"
 import {
-  PROVIDER, ORIGIN, API_BASE, PASSPORT_BASE, LOGIN_URL, CLIENT_VERSION,
-  HEADER_TOKEN, P_SMS_SEND, P_MOBILE_LOGIN, P_CHECK_PHONE,
-  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, P_POINTS_CURRENT, SESSION_TTL_MS,
+  ORIGIN, API_BASE, LOGIN_URL, CLIENT_VERSION,
+  HEADER_TOKEN, P_SMS_SEND, P_MOBILE_LOGIN,
+  P_QQ_LOGIN, P_USER_INFO, P_WX_QUICK, P_POINTS_CURRENT,
 } from "./constants.mjs"
+import { EXPIRED_CODES } from "./errors.mjs"
 
 /** 三级回退解析凭据：access 前缀 → metadata.token → 裸 token。 */
 export function credsOf(auth) {
@@ -82,6 +83,14 @@ export function mbHeaders(token, accountId = "", extra = {}) {
   return { ...h, ...extra }
 }
 
+/**
+ * 统一 fetch 出口（K6/M8）：显式注入 > 宿主工厂挂的 globalThis.__mbFetchImpl > 原生 fetch。
+ * 只读通道（insights / daily-usage）缺省走它：宿主注入 fetch 后不改调用点也生效。
+ * globalThis 在**调用时**动态求值，单测 mock globalThis.fetch / __mbFetchImpl 都照常生效。
+ */
+export const mbFetch = (fetchImpl) =>
+  fetchImpl ?? ((...a) => (globalThis.__mbFetchImpl ?? globalThis.fetch)(...a))
+
 /** 统一业务响应解析：HTTP200 + code 090001 = 未登录。 */
 export async function parseMb(res) {
   let doc
@@ -95,9 +104,9 @@ export async function parseMb(res) {
   //     因为新登录拿到的 token 一样缺这个头）
   // 上游报错有中英文两种写法，正则两样都认（「账号 ID」/ "X-Account-Id"）
   const missingAccount = res.status === 401 && /x-account-id|账号\s*id|account.?id/i.test(message)
-  // 登录失效业务码（login-re 实测集合）：100007 / 040003 / 090001；HTTP401 同义
+  // 登录失效业务码（login-re 实测集合，真源 errors.mjs）：100007 / 040003 / 090001；HTTP401 同义
   const expired = !missingAccount &&
-    (["090001", "100007", "040003"].includes(code) || res.status === 401)
+    (EXPIRED_CODES.includes(code) || res.status === 401)
   return { doc, ok, expired, missingAccount, code, message }
 }
 
@@ -142,7 +151,9 @@ export async function verifyToken(token, accountId = "", fetchImpl = fetch, sign
   // 真验一次要求 X-Account-Id 的端点
   try {
     const probe = await fetchImpl(`${API_BASE}${P_POINTS_CURRENT}`, {
-      headers: mbHeaders(token, acc), signal: AbortSignal.timeout(15_000),
+      headers: mbHeaders(token, acc),
+      // 用户取消登录要立刻生效：第二探针同样尊重传入 signal（此前只挂 15s 超时，取消仍拖满）
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     })
     const p = await parseMb(probe)
     if (p.missingAccount) {

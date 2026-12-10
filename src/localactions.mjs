@@ -27,7 +27,11 @@ const MUSIC_RE = /歌|词|曲|编曲|伴奏|混音|母带|发行|宣推|热点|�
 // 候选工具名（按顺序取第一个存在的）。跑命令只允许 pwsh 系：command 键通用、
 // schema 可预期；run/exec 类工具 schema 未知，宁可漏判。
 const SHELL_TOOLS = ["pwsh", "powershell", "bash", "shell"]
-const BROWSER_TOOLS = ["browser", "browser_use", "open_url", "web_open", "fetch_url"]
+// 0.2.13 补 DSH 实际浏览器工具名（browser_exec / new_tab / open / browser_navigate）：
+// 此前候选全是泛化名，宿主明明有浏览器工具却总回落 pwsh Start-Process。
+// 仍按 schema 选键：props 已知但没有 url/href 的工具同样跳过，不会硬塞参数。
+const BROWSER_TOOLS = ["browser", "browser_use", "open_url", "web_open", "fetch_url",
+  "browser_exec", "new_tab", "open", "browser_navigate"]
 const READ_TOOLS = ["read", "read_file", "cat", "view"]
 const LIST_TOOLS = ["list", "list_dir", "ls"]
 

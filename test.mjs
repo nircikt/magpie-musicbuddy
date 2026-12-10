@@ -2504,15 +2504,15 @@ test("契约: usage.estimated=true 标注估算输出，prompt_tokens 保持上�
   assert.equal(jd.usage.prompt_tokens, 26100)
 })
 
-test("说明: toolbridge 本地应答 usage 形状（本批不改 toolbridge.mjs）", async () => {
+test("契约: toolbridge 本地应答 usage 是真实值（零上游），不加 estimated", async () => {
   // 本地打招呼/身份应答不传 usage ⇒ 没有任何 usage 帧（finish 帧也不挂）
   const noU = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "你好" }).text())
   assert.ok(!noU.some((f) => f.usage))
-  // 传 usage 时已是独立 choices:[] 帧（与 OpenAI 规范一致）；但无 estimated 标注，下一批对齐
+  // 传 usage 时已是独立 choices:[] 帧（与 OpenAI 规范一致）；本地合成零 token 是真实值，无需 estimated
   const withU = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "x", usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }).text())
   const uf = withU.find((f) => f.usage)
   assert.deepEqual(uf.choices, [])
-  assert.equal(uf.usage.estimated, undefined, "toolbridge 未加 estimated（不改该文件，记录在案）")
+  assert.equal(uf.usage.estimated, undefined, "本地应答 token 是真实计数，不是估算")
 })
 
 // ── ④ 首帧 role ──
@@ -2536,10 +2536,11 @@ test("契约: reasoning 首帧同样带 role:assistant（只首帧）", async ()
   assert.equal(second.choices[0].delta.role, undefined)
 })
 
-test("说明: toolbridge contentSseResponse 首帧暂无 role（不改该文件，下一批对齐）", async () => {
-  const frames = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "你好" }).text())
-  const first = frames.find((f) => f.choices?.[0]?.delta?.content)
-  assert.equal(first.choices[0].delta.role, undefined, "本地应答 SSE 首帧 role 缺失是已知项")
+test("契约: toolbridge contentSseResponse 首帧带 role:assistant（0.2.14 对齐）", async () => {
+  const frames = sseFramesOf(await TB.contentSseResponse({ model: "m", content: "你好你好你好你好你好" }).text())
+  const contents = frames.filter((f) => f.choices?.[0]?.delta?.content !== undefined)
+  assert.equal(contents[0].choices[0].delta.role, "assistant", "本地应答 SSE 首帧必须带 role")
+  assert.equal(contents[1]?.choices[0].delta.role, undefined, "后续帧不带 role")
 })
 
 // ── ① 探测窗口：peekAguiStream 单元性质 ──

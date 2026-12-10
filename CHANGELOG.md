@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.14
+
+### Fixed
+- **三条只读通道走注入 fetch（K6/M8）**：`src/daily-usage.mjs` / `src/insights.mjs` 此前用全局 `fetch` 且硬编码 `https://www.musicbuddy.cn/...`，宿主注入 `options.fetch`（绕 Bun 启动固化代理）时拿不到。新增 `mbFetch(fetchImpl)`（credential.mjs）：显式注入 > `globalThis.__mbFetchImpl` > `globalThis.fetch`，**调用时**动态求值；URL 改 `API_BASE` + 端点常量拼，头复用 `mbHeaders()`。insights 六个导出加可选第二参数 `fetchImpl`，单参调用完全兼容。
+- **`verifyToken` 尊重取消信号**：第二探针（points/current）此前只用 `AbortSignal.timeout(15_000)`，用户取消登录仍拖满 15s。改 `AbortSignal.any([signal, timeout])`；实测挂死 mock + 30ms abort → 31ms 返回。
+- **作歌通道 WAF 分类**：`src/audio.mjs` 非 SSE 分支与 generation-status 轮询补 `looksLikeWaf` → 429 + Retry-After + 冷却记账（此前风控页被当 502 upstream_error，宿主换号/重试继续撞风控）。**防双记账**：宿主路径 fetchWithRetry 出口已记一次，作歌侧只读 `wafCooldownRemaining()`，直连 fetch（无出口记账）才补记。
+- **WAF 双记账修正**：见上；新增回归测试「宿主出口已记冷却时作歌不再双记账（hits 只 +1）」。
+- **能力声明与行为对齐**：`capabilities.temperature` 由 true 改 false —— openaiToAgui 不转发 temperature/top_p 等采样参数，声明 true 会让客户端以为生效。实测上游接受后再翻 true 并补转发。
+- **toolbridge 本地应答 SSE 首帧补 `role:"assistant"`**（0.2.13 记录在案的缺口）；本地 usage 是真实零 token 计数，不加 estimated（与上游估算区分）。
+
+### Changed
+- **浏览器工具候选名补全**：`BROWSER_TOOLS` 追加 `browser_exec`/`new_tab`/`open`/`browser_navigate`（DSH 实际名字），打开网页不再总回落 pwsh；schema 闸门保留（`browser_exec` 只有 `code` 键时仍安全回落）。
+- **倍率与标价文案**：`audioModelEntry` 恒输出 rate，上游未给 `costMultiplier` 时回落 1（不再显示 0 倍率）；作歌标价改「以上游报价为准（约 300 积分/首）」。
+- **死代码/单一真源**：`EXPIRED_CODES` 收敛到 errors.mjs 单一导出，constants.mjs 重导出（同一引用），parseMb 第三份硬编码数组改用真源；删零引用的 `QQ_APP_KEY` 真字面量（证据在 evidence/snippets/）与 `dailyGrant`；清 credential.mjs 四个未用导入。保留 `MAX_UPSTREAM_TOOLS`（agui.mjs 在用）与 thread 常量。
+- **scripts/check.mjs 补检查项**：语法检查只走 .mjs；卫生扫描扩到 .md/.json/.yml/.txt（裸 NUL / U+FFFD / BOM）；源码（src/ + index.mjs）扫开发机用户路径泄漏；错误词表扫描扩到全源码手写 snake_case code；新增 manifest 合法性（icon PNG data URL / 显示名一致 / providers 字段）；契约基线 SKIP 时输出成因。单测入口并入 test-polish.mjs。
+
+### Tests
+- 新增 `test-polish.mjs`（18 用例）：注入 fetch 解析顺序与六通道缺省、verifyToken 取消信号、作歌 WAF 429/双记账防护/语义不变、浏览器候选名、倍率回落与文案、EXPIRED_CODES 单一真源、死代码清理、temperature 声明对齐、文件卫生。
+- `node --test test.mjs test-polish.mjs`：164 + 18 = **182**，fail 0。test.mjs 两条「说明」测试升级为契约断言（toolbridge 首帧 role / 本地 usage 真实值）。
+- `node scripts/check.mjs` 全部通过；`node scripts/version.mjs check` PASS。
+
 ## 0.2.13
 
 ### Added
