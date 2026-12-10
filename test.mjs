@@ -697,6 +697,38 @@ test("自动签到: bootstrap 回登录失效(090001) → inactive，不虚报",
   }
 })
 
+test("自动签到: 跨过北京零点仍认次日入账，不误报 captcha（第六轮回归）", async () => {
+  WAF.resetWafForTest()
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  const RealDate = globalThis.Date
+  const OLD = RealDate.parse("2026-12-11T15:59:59Z")  // 北京 2026-12-11 23:59:59
+  const NEW = RealDate.parse("2026-12-11T16:00:30Z")  // 北京 2026-12-12 00:00:30
+  let rolled = false
+  class MockDate extends RealDate {
+    constructor(...a) { if (a.length === 0) super(rolled ? NEW : OLD); else super(...a) }
+    static now() { return rolled ? NEW : OLD }
+  }
+  globalThis.Date = MockDate
+  const auth = async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "42" } })
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (/\/api\/session\/bootstrap$/.test(u)) { rolled = true; return new Response(JSON.stringify({ code: "0", ok: true }), { status: 200, headers: { "content-type": "application/json" } }) }
+    // 入账落在次日 00:00:30（bootstrap 跨过零点后发放）
+    return new Response(JSON.stringify({ code: "0", data: { items: [
+      { entryType: "GRANT", pointDelta: 1000, title: "每日登录MusicBuddy赠送", occurredTime: "2026-12-12 00:00:30" },
+    ] } }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const r = await p.auth.checkin(auth)
+    assert.equal(r.outcome, "done", "次日入账必须被复核命中，不能因 today 停留在旧日而误报 captcha")
+    assert.equal(r.credit, 1000)
+  } finally {
+    globalThis.fetch = origFetch
+    globalThis.Date = RealDate
+  }
+})
+
 test("契约: auth.options 只有布尔开关，不自造数字输入", async () => {
   const p = await MusicBuddyPlugin({})
   for (const o of p.auth.options ?? []) {
@@ -2301,6 +2333,40 @@ test("契约: thread 命中续期 TTL（活跃会话不按创建时间过期失�
     assert.equal(threadGet("alive"), "", "过期条目必须删除")
     assert.ok(!threadCache.has("alive"))
   } finally {
+    threadCache.clear()
+  }
+})
+
+test("契约: 重登清缓存与在途建会话竞态——旧 thread 不得被写回（第六轮回归）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  WAF.resetWafForTest()
+  const orig = globalThis.fetch
+  let releaseCreate
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) {
+      await new Promise((r) => { releaseCreate = r })   // 挂起，模拟在途建会话
+      return new Response(JSON.stringify({ ok: true, session: { id: "OLD-thread" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response(`data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"ok"}\n\ndata: {"type":"RUN_FINISHED"}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:OLD", metadata: { token: "OLD", accountId: "9" } }))
+    const chatP = ld.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "sess-race" },
+      body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "请介绍一下量子计算的基本原理" }], stream: false }),
+    })
+    await new Promise((r) => setTimeout(r, 20))          // 让 pending 建立、建会话挂起
+    assert.ok(threadCache.get("9\u0000sess-race")?.pending, "在途 pending 应已登记")
+    await p.auth.refresh({ access: "token:NEW", metadata: { token: "NEW", accountId: "9" } })  // 重登清缓存
+    assert.ok(!threadCache.has("9\u0000sess-race"), "refresh 必须清掉在途 key")
+    releaseCreate()                                      // 放行在途建会话（仍用旧 token 建了旧 thread）
+    await chatP
+    assert.ok(!threadCache.has("9\u0000sess-race"), "在途 threadSet 不得把旧 token 建的旧 thread 写回（否则新 token 复用旧会话）")
+  } finally {
+    globalThis.fetch = orig
     threadCache.clear()
   }
 })

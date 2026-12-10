@@ -241,7 +241,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
     const pending = (async () => {
       const id = await createSession(token, state, accountId, fetchImpl, signal)
-      threadSet(key, id)
+      // ⚠ 重登/换号（refresh / forgetAccount）可能已在 createSession 在途时清掉本 key。
+      //   此时绝不能把用**旧 token** 建的旧 thread 写回缓存——否则下一轮新 token 命中
+      //   旧 threadId，上游当成别人的会话（正是 refresh 清缓存要防的事，第六轮实证竞态）。
+      //   只有本 pending 仍是登记的那个（未被清掉/未被新 pending 顶替）才落缓存。
+      if (threadCache.get(key)?.pending === pending) threadSet(key, id)
       return id
     })()
     threadCache.set(key, { pending, at: Date.now() })
@@ -1128,13 +1132,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const cooling = wafCooldownRemaining()
         if (cooling > 0) return { outcome: "failed", message: wafMessage(cooling) }
 
-        const today = new Intl.DateTimeFormat("en-CA", {
-          timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
-        }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
         const sig = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
 
         // 查今日「每日登录」入账：GRANT + 正分 + title 含「每日登录」+ 北京时间今天
         const queryToday = async () => {
+          // ⚠ 北京日期必须**每次查询时**取，不能在签到开头算一次复用：bootstrap + 500ms
+          //   复核可能恰好跨过北京零点，入账落在次日，而开头算的 today 仍是旧日 ⇒
+          //   after 复核 startsWith(旧日) 匹配不上次日入账 ⇒ 明明到账却误报 captcha（第六轮实证）。
+          const today = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+          }).format(new Date())   // YYYY-MM-DD（magpie 的 checkin 也按北京时间一天一次）
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`, {
             headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
           })

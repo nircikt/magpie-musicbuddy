@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.20 — 第六轮全面自检（thread 重登竞态 / 签到跨零点）
+
+第六轮代码猎查（insights 领奖/过期、钩子 fetch 注入一致性、errors 出口全覆盖、threadCache 并发写、非流式桥动作形状）+ 真机 4 探针（付费 3 次：同 session 三轮记忆；零 token：并发 8 路、异常头、洞察只读）。修 2 项：
+
+- **P2 thread 重登写回竞态**：同会话 createSession 在途时用户重登/换号（refresh/forgetAccount）清掉该账号 thread 缓存，在途会话用旧 token 建成后仍无条件 threadSet ⇒ 旧 threadId 被重新缓存，下一轮新 token 命中旧 thread（上游当成别人的会话）。加 guard：仅当本 pending 仍是登记的那个才落缓存。
+- **P3 签到跨零点误报 captcha**：签到开头取北京日期复用，bootstrap+500ms 复核恰跨北京零点时入账落次日，after 复核 startsWith(旧日) 匹配不上 ⇒ 明明到账却误报「今日每日登录积分仍未到账」。北京日期移入 queryToday 每次查询重取。
+
+测试 217 → 219（+2 回归，全部红绿验证）。真机（0.2.19 装机）：并发 8 路同 session 本地路由 8/8 usage 0 无 429（4601ms）；超长/非法 session 头不崩（超长 200 零 token、换行/NUL 被 fetch 层拒绝零上游）；quota 余额可读。**方法学结论（陷阱 #105）**：裸网关 curl 的 `x-musicbuddy-session-id` 不被网关转发（provider 无 passHeaders、magpie session 头机制走 chat.headers 钩子需 agent 会话），单消息探针逐轮 conversationKey 分叉致「失忆」是探针伪影非插件回归；记忆探针须用全量历史法或真实 agent 会话。
+
 ## 0.2.19 — 第五轮全面自检（system 归一 / 登录轮询与连接收尾）
 
 第五轮代码猎查（openaiToAgui 请求构造、路由与头、audio 非流式、browser-login 剩余、credential 剩余）+ 真机 5 探针（付费 3 次：流式完整帧序、跨 session 隔离×2）。修 4 项：
