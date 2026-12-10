@@ -280,8 +280,12 @@ export function openaiToAgui(body, threadId, modelId) {
   // system 指令并入 state。上游有自己的 agent prompt，客户端塞进来的整套
   // 工程规则它并不会执行（实测它会明说「不会把它当成你的指令」），过长只会
   // 挤占上下文并诱发「这是文件更新提示」这类误判，所以截断到一个克制长度。
+  // ⚠ 0.2.19（第五轮猎查）：system content 与 user content 同口径走 flattenContent。
+  //   旧版对非字符串 JSON.stringify：数组多段 text 变 JSON 语法噪声、null 变 '""'、
+  //   image_url 段把整块 base64 塞进 system_prompt（一张图直接吃光 4000 预算，
+  //   真正的指令一个字都进不去）。降级成占位文字才与 user 路径一致。
   const systemText = messages.filter((m) => m?.role === "system").map((m) =>
-    typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "")
+    flattenContent(m.content)
   ).join("\n").slice(0, MAX_SYSTEM_PROMPT_CHARS)
 
   const state = {

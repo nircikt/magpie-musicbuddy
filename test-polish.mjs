@@ -14,10 +14,10 @@ import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream, parseAguiSSE } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE, openaiToAgui } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
-import { browserTokenLogin, cdpToken } from "./src/browser-login.mjs"
+import { browserTokenLogin, cdpToken, _internal as blInternal } from "./src/browser-login.mjs"
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
@@ -921,4 +921,79 @@ test("polish17: parseActions 键序去重 + 病态嵌套花括号有界不挂死
   const t0 = Date.now()
   const r = parseActions(deep, known)
   assert.ok(Array.isArray(r) && Date.now() - t0 < 2000, "work 预算必须封顶扫描成本")
+})
+
+// ─── 第五轮猎查（0.2.19）─────────────────────────────────────────────────────
+
+test("polish18: system content 数组/null/图片段与 user 同口径 flattenContent（不泄 base64、不塞 JSON 噪声）", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "system", content: [{ type: "text", text: "规则A" }, { type: "text", text: "规则B" }] },
+      { role: "system", content: null },
+      { role: "system", content: [{ type: "image_url", image_url: { url: "data:image/png;base64," + "A".repeat(5000) } }] },
+      { role: "user", content: "你好" },
+    ],
+  }
+  const sp = openaiToAgui(body, "t1", "m1").state.system_prompt ?? ""
+  assert.ok(sp.includes("规则A") && sp.includes("规则B"), "多段 text 必须保留原文")
+  assert.ok(!sp.includes('[{"type"'), "不得把 JSON 语法当指令文本")
+  assert.ok(!sp.includes("AAAA"), "图片 base64 不得进 system_prompt（会吃光 4000 预算）")
+  assert.ok(!sp.includes('""'), "null content 不得产生垃圾引号")
+  assert.ok(sp.includes("[图片"), "图片段降级为占位文字，与 user 路径一致")
+  // 字符串 system 行为不变（旧口径回归）
+  const s2 = openaiToAgui({ messages: [{ role: "system", content: "你是音乐助手" }, { role: "user", content: "hi" }] }, "t", "m")
+  assert.equal(s2.state.system_prompt, "你是音乐助手")
+})
+
+test("polish18: cdpOpen 升级挂死（open/error 都不来）⇒ 超时 reject 并 close，不无限挂起", { timeout: 8000 }, async () => {
+  const OrigWS = globalThis.WebSocket
+  const instances = []
+  class DeadWS {
+    constructor() { this.closed = false; instances.push(this) }
+    addEventListener() {}
+    removeEventListener() {}
+    close() { this.closed = true }
+    send() {}
+  }
+  globalThis.WebSocket = DeadWS
+  try {
+    const t0 = Date.now()
+    await assert.rejects(() => blInternal.cdpOpen("ws://127.0.0.1:1/devtools/page/x", 50), /连接超时/)
+    assert.ok(Date.now() - t0 < 2000, "必须在超时参数附近 settle，而不是挂死")
+    assert.equal(instances[0].closed, true, "超时必须 close，避免泄漏半开 WS")
+  } finally { globalThis.WebSocket = OrigWS }
+})
+
+test("polish18: cdpBanner cdpSend 失败也 close WS（旧版只成功路径 close，失败泄漏连接）", { timeout: 8000 }, async () => {
+  const OrigWS = globalThis.WebSocket
+  const instances = []
+  class SendThrowWS {
+    constructor() { this.ls = {}; this.closed = false; instances.push(this); setTimeout(() => this._fire("open", {}), 0) }
+    addEventListener(t, fn) { (this.ls[t] ??= []).push(fn) }
+    removeEventListener(t, fn) { this.ls[t] = (this.ls[t] ?? []).filter((f) => f !== fn) }
+    _fire(t, ev) { for (const fn of [...(this.ls[t] ?? [])]) fn(ev) }
+    send() { throw new Error("ws send boom") }
+    close() { this.closed = true }
+  }
+  globalThis.WebSocket = SendThrowWS
+  try {
+    await blInternal.cdpBanner("ws://127.0.0.1:1/devtools/page/x", "提示", "info") // 不抛（banner 尽力而为）
+    assert.equal(instances[0].closed, true, "send 失败路径必须 close WS")
+  } finally { globalThis.WebSocket = OrigWS }
+})
+
+test("polish18: 浏览器进程秒退（非零码）⇒ 立即报错，不空转满 deadline", { timeout: 15000 }, async () => {
+  const t0 = Date.now()
+  await assert.rejects(
+    () => browserTokenLogin({
+      url: "https://example.invalid/",
+      timeoutMs: 6000,
+      // node 不认 --remote-debugging-port ⇒ 秒退 code 9（模拟缺 DLL/参数被拒/杀软拦截）
+      browser: { name: "node", path: process.execPath },
+      onCapture: async () => ({ done: false }),
+    }),
+    /提前退出/,
+  )
+  assert.ok(Date.now() - t0 < 4000, "必须秒级失败，而不是等满 6s deadline（生产是 5 分钟）")
 })

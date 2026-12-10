@@ -148,11 +148,18 @@ function cdpSend(ws, id, method, params = {}) {
   })
 }
 
-async function cdpOpen(wsUrl) {
+async function cdpOpen(wsUrl, timeoutMs = 10_000) {
   const ws = new WebSocket(wsUrl)
   await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve, { once: true })
-    ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
+    // 0.2.19（第五轮猎查）：open/error 都不来（TCP 通了但 WS 升级挂死）时旧版永不
+    // settle —— 登录循环卡在 await 上，deadline 只在迭代间检查，finally cleanup
+    // 永远不跑（Temp profile 残留、宿主登录卡死）。超时必须 close + reject。
+    const timer = setTimeout(() => {
+      try { ws.close() } catch {}
+      reject(new Error("CDP WebSocket 连接超时"))
+    }, timeoutMs)
+    ws.addEventListener("open", () => { clearTimeout(timer); resolve() }, { once: true })
+    ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("CDP WebSocket 连不上")) }, { once: true })
   })
   return ws
 }
@@ -186,8 +193,11 @@ export async function cdpToken(pageWsUrl) {
 }
 
 async function cdpBanner(wsUrl, text, tone = "info") {
+  // 0.2.19：cdpSend 失败（超时/连接关闭）时旧版不 close —— 每次失败的 banner
+  // 都泄漏一条活 WS 连接。close 挪进 finally，成功失败都释放。
+  let ws = null
   try {
-    const ws = await cdpOpen(wsUrl)
+    ws = await cdpOpen(wsUrl)
     const payload = JSON.stringify({ text: String(text ?? ""), tone })
     const expr = `(() => {
       const P = ${payload}; const ID = '__mb_login_banner__';
@@ -201,8 +211,7 @@ async function cdpBanner(wsUrl, text, tone = "info") {
       el.textContent = P.text; return true;
     })()`
     await cdpSend(ws, 2, "Runtime.evaluate", { expression: expr, returnByValue: true })
-    ws.close()
-  } catch {}
+  } catch {} finally { try { ws?.close() } catch {} }
 }
 
 /**
@@ -258,9 +267,16 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
     ], { stdio: "ignore", windowsHide: false, env: cleanEnv })
     // spawn 失败会异步 emit 'error'；无监听器即 uncaughtException 崩宿主进程。接住并快速失败。
     child.on("error", (e) => { spawnError = e })
+    // 0.2.19（第五轮猎查）：进程秒退（缺 DLL/参数被拒/杀软拦截）不 emit 'error'，
+    // 旧版只轮询调试端口 ⇒ 空转满 5 分钟才报「没有打开调试端口」。跟踪退出码：
+    // 非零码 = 确定失败，立即报错；零码可能是启动器转交（真浏览器还活着），
+    // 只在「进程已退出 且 CDP 也连不上」时才判死，不误杀转交型浏览器。
+    let exitCode = null
+    child.on("exit", (code) => { exitCode = code ?? -1 })
     let pageWs = ""
     while (Date.now() < deadline) {
       if (spawnError) throw new Error(`浏览器启动失败：${spawnError.message ?? spawnError}`)
+      if (exitCode !== null && exitCode !== 0) throw new Error(`浏览器进程提前退出（code ${exitCode}），未能打开调试端口`)
       if (signal?.aborted) throw new Error("登录已取消")
       try {
         const pages = await httpJson(`http://127.0.0.1:${port}/json/list`)
@@ -277,8 +293,12 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
     let lastError = ""
     while (Date.now() < deadline) {
       if (spawnError) throw new Error(`浏览器启动失败：${spawnError.message ?? spawnError}`)
+      if (exitCode !== null && exitCode !== 0) throw new Error(`浏览器进程已退出（code ${exitCode}），登录未完成`)
       if (signal?.aborted) throw new Error("登录已取消")
-      const { token, accountId, href } = await cdpToken(pageWs).catch((e) => ({ token: "", accountId: "", href: "", err: e }))
+      const r = await cdpToken(pageWs).catch((e) => ({ token: "", accountId: "", href: "", err: e }))
+      // 进程已退出 + CDP 也失败 ⇒ 窗口被关/浏览器崩溃，立即失败而不是空转到超时
+      if (r.err && exitCode !== null) throw new Error("登录窗口已关闭（浏览器进程已退出），登录未完成")
+      const { token, accountId, href } = r
       if (token) {
         await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")
         const r = await onCapture?.({ token, accountId, href })
@@ -297,4 +317,4 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
   }
 }
 
-export const _internal = { findBrowser, freePort, cdpToken, cdpBanner }
+export const _internal = { findBrowser, freePort, cdpOpen, cdpToken, cdpBanner }

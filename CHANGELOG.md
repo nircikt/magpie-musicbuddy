@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.19 — 第五轮全面自检（system 归一 / 登录轮询与连接收尾）
+
+第五轮代码猎查（openaiToAgui 请求构造、路由与头、audio 非流式、browser-login 剩余、credential 剩余）+ 真机 5 探针（付费 3 次：流式完整帧序、跨 session 隔离×2）。修 4 项：
+
+- **P2 system 消息非字符串归一错误**：system content 为数组/含 image_url 段（OpenAI 合法形态）走 JSON.stringify——多段 text 变 JSON 语法噪声、null 变 `""`、**图片 base64 整块塞 system_prompt**（红探针 5000 字符 base64 吃光 4000 预算，真指令一字进不去）。改走 flattenContent，与 user 路径同口径。
+- **P2 cdpOpen WS 升级挂死**：TCP 通但 open/error 都不来时 Promise 永不 settle（deadline 只在迭代间检查）⇒ 登录无限卡死 + Temp 残留。10s 默认超时 + close + reject。
+- **P3 cdpBanner 失败路径泄漏 WS**：cdpSend 失败（超时/关闭/send 抛错）时 ws.close() 只在成功路径，每次泄漏一条活连接。close 挪进 finally。
+- **P3 浏览器秒退空转 5 分钟**：浏览器进程非零码秒退（缺 DLL/参数被拒/杀软拦截，不 emit error）只轮询调试端口，空转满 deadline 才报误导性「没有打开调试端口」。exit 码跟踪：非零码立即失败；零码仅在「进程已退出且 CDP 也失败」时判死（不误杀启动器转交型浏览器）。
+
+测试 213 → 217（+4 回归，全部红绿验证）。真机（0.2.18 装机，付费 3 次）：流式完整帧序 PASS（TTFB 3044ms、59 帧含 [DONE]、usage 帧 26313/59/26372 settled、finish=stop、usage.jsonl 恰 1 条 200）；跨 session 隔离 PASS（头名 `x-musicbuddy-session-id`，A 存暗号 B 答不出，thread 不串）；空/缺失 session 头零 token；未知 model 原样透传上游为有意取舍（不静默换模型）。
+
 ## 0.2.18 — 第四轮全面自检（SSE 字节边界 / 跨实例状态 / 白名单完整性 / 动作解析外壳）
 
 第四轮代码猎查（SSE 字节级边界、auth.import/loader、模块级状态共享、escPS 注入面、parseActions 外壳）+ 真机 5 探针（付费 2 次：图片降级、长消息桥）。修 7 项：
