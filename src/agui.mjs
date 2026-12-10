@@ -403,7 +403,9 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
     // CRLF 归一只对新块做；跨块孤立的 \r 用标志位接续
     if (carriedCR) { text = "\r" + text; carriedCR = false }
     if (text.endsWith("\r")) { carriedCR = true; text = text.slice(0, -1) }
-    text = text.replace(/\r\n/g, "\n")
+    // SSE 规范的行结束符有 CRLF / LF / 裸 CR 三种。裸 CR 也归一成 LF：
+    // 否则 CR-only 的流永远凑不出 \n\n 分隔符，全部事件被静默丢弃（字节级实证）。
+    text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
     if (!text) return []
     const crosses = lastChar === "\n" && text.startsWith("\n")
     if (!text.includes("\n\n") && !crosses) {

@@ -276,9 +276,16 @@ export function parseActions(text, knownNames, toolIndex) {
   }
   const out = []
   const seen = new Set()
+  // 去重键按 args 键名排序规范化：键序不同的同一动作仍是同一动作，
+  // 否则副作用命令（pwsh/write）会被宿主执行两次。
+  const canon = (v) => {
+    if (Array.isArray(v)) return v.map(canon)
+    if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])]))
+    return v
+  }
   const add = (a) => {
     if (!a) return
-    const key = JSON.stringify([a.tool, a.args])
+    const key = JSON.stringify([a.tool, canon(a.args)])
     if (seen.has(key)) return
     seen.add(key)
     out.push(a)
@@ -287,13 +294,20 @@ export function parseActions(text, knownNames, toolIndex) {
   add(tryParse(s.trim()))
   // 2) 围栏块（可能多个）
   for (const m of s.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) add(tryParse(m[1].trim()))
-  // 3) 文本里嵌的所有顶层 JSON 对象（花括号配对，跳过字符串内的括号）
+  // 3) 文本里嵌的 JSON 对象（花括号配对，跳过字符串内的括号）。
+  //    span 没产出动作（外层 wrapper 如 {"result":{…}} / 外层坏 JSON）时从 start+1
+  //    重扫，否则内层真动作会被外壳整段跳过（模型包装输出是常见偏差，第四轮实证）。
+  //    work 预算封顶总扫描成本：病态嵌套花括号不会 O(n²) 挂死；命中动作的 span
+  //    （含去重掉的重复）仍整段跳过，args 里的嵌套数据不会被误提取成动作。
   let i = 0
+  let work = 0
+  const workCap = Math.max(20_000, s.length * 4)
   while (i < s.length) {
     const start = s.indexOf("{", i)
     if (start < 0) break
     let depth = 0, inStr = false, esc = false, end = -1
     for (let j = start; j < s.length; j++) {
+      if (++work > workCap) break
       const c = s[j]
       if (inStr) {
         if (esc) esc = false
@@ -309,8 +323,9 @@ export function parseActions(text, knownNames, toolIndex) {
       }
     }
     if (end < 0) break
-    add(tryParse(s.slice(start, end + 1)))
-    i = end + 1
+    const parsed = tryParse(s.slice(start, end + 1))
+    add(parsed)
+    i = parsed ? end + 1 : start + 1
   }
   return out
 }

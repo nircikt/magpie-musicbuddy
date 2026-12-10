@@ -82,6 +82,19 @@ const MODEL_FAIL_TTL_MS = 30_000
 //   各加载一份本插件（GUI + 网关），模块级 `let injectedFetch` 会被后建实例覆盖，
 //   先建实例的请求就用错实现（账本已按同一口径挂 globalThis，见 agui.mjs）。
 const upstreamFetch = (url, init) => (globalThis.__mbFetchImpl ?? globalThis.fetch)(url, init)
+
+/** 剥 token:/Bearer 前缀。迭代处理复合顺序（"token: Bearer x" / "Bearer token: x"）：
+ *  单次链式 replace 会因前缀剥离后留下的前导空格漏剥第二个前缀，上游收到
+ *  "Bearer x" 当 token 一律 401，有效令牌被误判失效。 */
+const stripTokenPrefixes = (raw) => {
+  let v = String(raw ?? "").trim()
+  for (let i = 0; i < 3; i++) {
+    const next = v.replace(/^token:/i, "").replace(/^Bearer\s+/i, "").trim()
+    if (next === v) break
+    v = next
+  }
+  return v
+}
 async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
   let last
   for (let i = 0; i <= retries; i++) {
@@ -121,14 +134,17 @@ async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
   }
   return last
 }
-const modelCache = new Map()   // key -> { at, models } | { pending }
+// ⚠ 陷阱 #90：宿主可能在同一进程里加载两份插件模块（网关对话 + GUI 模型测试）。
+// 模块级 Map 会各持一份 → 同 key 并发双打上游、同一会话建两个上游 thread（上下文
+// 分裂）、重登清缓存只清自己那份。与 agui.mjs 计费账本 / waf.mjs 同口径挂 globalThis。
+const modelCache = (globalThis.__mbModelCache ??= new Map())   // key -> { at, models } | { pending }
 
 // 额度缓存：宿主画卡片会频繁读，每次打两个接口（points + user/info）太浪费。
 // 成功 30 秒、失败 5 秒：失败要快速重试，成功没必要。
 const USAGE_OK_MS = 30_000
 const USAGE_FAIL_MS = 5_000
-const usageCache = new Map()   // key -> { at, ttl, value }
-const dailyCache = new Map()   // key -> { at, value }  今日消耗（翻页取，比余额贵）
+const usageCache = (globalThis.__mbUsageCache ??= new Map())   // key -> { at, ttl, value } | { pending }
+const dailyCache = (globalThis.__mbDailyCache ??= new Map())   // key -> { at, value }  今日消耗（翻页取，比余额贵）
 const DAILY_TTL_MS = 60_000
 
 // ── AG-UI 会话缓存 ────────────────────────────────────────────────────────
@@ -136,7 +152,7 @@ const DAILY_TTL_MS = 60_000
 // 而且换账号后旧条目永远不会再被读到。
 const THREAD_TTL_MS = 30 * 60_000
 const THREAD_MOST = 500
-const threadCache = new Map()
+const threadCache = (globalThis.__mbThreadCache ??= new Map())
 
 function threadGet(key) {
   const hit = threadCache.get(key)
@@ -176,19 +192,23 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     try { client?.app?.log?.({ service: PROVIDER, level, message }) } catch {}
   }
 
+  // 重登/换号后的缓存失效（persist 与 import 共用）：旧 thread 绑在旧会话上，
+  // 旧额度是旧账号的数。thread 的键是 `${accountId}\u0000${sessionID}`，分隔符是 NUL。
+  const forgetAccount = (acc, token = "") => {
+    if (!acc) return
+    for (const k of [...threadCache.keys()]) if (k.startsWith(`${acc}\u0000`)) threadCache.delete(k)
+    modelCache.delete(`${acc}|${String(token ?? "").slice(-8)}`)
+    usageCache.delete(acc)
+    dailyCache.delete(`daily|${acc}`)
+  }
+
   const persist = async (record) => {
     const acc = String(record?.metadata?.accountId ?? "")
     // 重登/换 token 后，旧 thread 与旧额度都不再有效：
     //   · thread 会绑在旧会话上，继续用可能被上游当成别人的会话
     //   · 缓存里的额度是旧账号的数
     // refresh 钩子靠不住 —— expires 是 0，宿主永远不会调它。
-    if (acc) {
-      // thread 的键是 `${accountId}\u0000${sessionID}`，分隔符是 NUL 不是竖线
-      for (const k of [...threadCache.keys()]) if (k.startsWith(`${acc}\u0000`)) threadCache.delete(k)
-      modelCache.delete(`${acc}|${String(record?.metadata?.token ?? "").slice(-8)}`)
-      usageCache.delete(acc)
-      dailyCache.delete(`daily|${acc}`)
-    }
+    forgetAccount(acc, record?.metadata?.token)
     try { await client?.auth?.set?.({ path: { id: PROVIDER }, body: record }) } catch (e) {
       log(`保存登录态失败：${e?.message ?? e}`, "warn")
     }
@@ -749,7 +769,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               method: "code",
               placeholder: "粘贴 token",
               async callback(code) {
-                const token = String(code ?? inputs?.token ?? "").replace(/^Bearer\s+/i, "").trim()
+                const token = stripTokenPrefixes(code ?? inputs?.token)
                 if (!token) return { type: "failed", error: "没有拿到令牌" }
                 const accountId = String(inputs?.accountId ?? "").replace(/\D/g, "")
                 const v = await verifyToken(token, accountId)
@@ -808,11 +828,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
           for (const [tokenRaw, accountRaw] of rows) {
             if (signal?.aborted) break
-            const token = String(tokenRaw ?? "").replace(/^token:/i, "").replace(/^Bearer\s+/i, "").trim()
+            const token = stripTokenPrefixes(tokenRaw)
             const accountId = String(accountRaw ?? "").replace(/\D/g, "")
             if (!token) { out.push({ type: "failed", error: "空 token" }); continue }
             if (!accountId) { out.push({ type: "failed", error: "缺 accountId —— 没有它 AG-UI 一律 401" }); continue }
             const v = await verifyToken(token, accountId)
+            // 与 persist 同口径：import 也是重登路径，成功后旧 thread/旧额度缓存必须失效
+            // （宿主保存记录不会经过 persist，这里不清就会拿旧 token 时代的缓存继续用）。
+            if (v.ok) forgetAccount(accountId, token)
             out.push(v.ok ? successOf(v.creds) : { type: "failed", error: v.reason })
           }
         }
@@ -892,11 +915,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const cooling = wafCooldownRemaining()
         if (cooling > 0) return { error: wafMessage(cooling), windows: [], signIn: "kept" }
         const uKey = `${creds.accountId || creds.uid}`
-        if (!asked) {
-          const hit = usageCache.get(uKey)
-          if (hit && Date.now() - hit.at < hit.ttl) return hit.value
-        }
-
+        const hit = usageCache.get(uKey)
+        if (!asked && hit && Date.now() - hit.at < hit.ttl) return hit.value
+        // 并发单飞（与 models 同口径）：宿主画卡片与刷新额度并发时，同账号不能
+        // 各打一遍 points/流水/user-info（读负载翻倍、放大限流面）。
+        // asked（用户点刷新）也加入在途结果，避免并发双打。
+        if (hit?.pending) return hit.pending
+        const pending = (async () => {
         try {
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CURRENT}`, {
             headers: mbHeaders(creds.token, creds.accountId),
@@ -1007,6 +1032,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           const fail = { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
           usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
           return fail
+        }
+        })()
+        usageCache.set(uKey, { pending })
+        try {
+          return await pending
+        } finally {
+          const cur = usageCache.get(uKey)
+          if (cur?.pending === pending) usageCache.delete(uKey)
         }
       },
 

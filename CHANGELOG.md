@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.18 — 第四轮全面自检（SSE 字节边界 / 跨实例状态 / 白名单完整性 / 动作解析外壳）
+
+第四轮代码猎查（SSE 字节级边界、auth.import/loader、模块级状态共享、escPS 注入面、parseActions 外壳）+ 真机 5 探针（付费 2 次：图片降级、长消息桥）。修 7 项：
+
+- **P2 复合命令绕过首词白名单**（真机实证）：`跑一下 Get-ChildItem 'D:\x'; Remove-Item D:\y` 曾零上游本地合成整条复合命令。分号/管道/`&`/反引号/`$(`/换行/重定向一律放行走上游（宁可漏判不可错判）；`$env:TEMP` 普通变量展开仍放行。
+- **P2 四缓存模块级不跨实例共享**（陷阱 #90 残留）：modelCache/usageCache/dailyCache/threadCache 模块级，网关+GUI 同进程双份 ⇒ 同 key 双打上游、同 session 建两个 thread（上下文分裂）、重登清缓存只清自己那份。挂 `globalThis.__mb*Cache`，forgetAccount 抽公共。
+- **P2 SSE 裸 CR 行结束符全丢帧**：代理改写行尾为裸 CR 时永远凑不出 `\n\n`，全部事件静默丢弃→504 空回答。CR→LF 归一（CRLF/跨块 CR 既有逻辑保留）。
+- **P3 usage 钩子无 inflight 单飞**：画卡片与刷新额度并发时 points/流水/user-info 各打一遍。补 pending 单飞（与 models 同口径）。
+- **P3 import 剥前缀留前导空格**：`token: Bearer x` 链式 replace 后留空格，上游收 `"Bearer x"` 一律 401（有效令牌误判失效）；import 成功不清旧 thread/额度缓存。剥前缀统一函数+成功清缓存。
+- **P3 中文动词/句末标点漏判**：`打开 D:\a.md` 不进 READ 分支（英文 open 却可以）、`读一下 "D:\a.md"。` 引号后中文句号使引号对不匹配。READ_VERB 补「打开/打开一下」、cleanToken 先剥句末标点再认引号。
+- **P3 parseActions 外壳吞真动作/重复执行**：`{"result":{动作}}`/`{"actions":[…]}`/坏外壳包合法动作被整段跳过（用户看到原始 JSON、任务不执行）；键序不同的重复动作去重失效（副作用命令执行两次）。失败 span 从 start+1 重扫（work 预算封顶防病态嵌套）、canon 键序去重。
+
+测试 203 → 213（+10 回归，全部红绿验证）。真机（0.2.17 装机，付费 2 次）：图片数组降级 200 占位语义送达（in 26326/out 190）；长消息走 upstream 人设拒绝（已知取舍，usage 单条无纠偏双发）；escPS 12 条注入形态交 PowerShell Parser 只 parse 不执行 0 展开；note 4000 预算下 9000 字符原文存活 3850、95 工具核心排 1/2/3 位；contract-diff 零漂移（magpie 0.1.5560）。
+
 ## 0.2.17 — 第三轮全面自检（目录/流式/登录收尾 + 错误分类顺序）
 
 第三轮代码猎查（模型目录、flattenContent、thread 键、流式看门狗/取消、errors、options）+ 真机 5 探针（付费 3 次：多轮记忆、流式取消）。修 6 项：

@@ -14,7 +14,7 @@ import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { browserTokenLogin, cdpToken } from "./src/browser-login.mjs"
@@ -772,4 +772,153 @@ test("polish15: 200 业务错误信封 message 回显 token 必须 redact（0.2.
     const body = await r.text()
     assert.ok(!body.includes("tok-SECRET-123"), "200 信封错误文本不得回显 token")
   })))
+})
+test("polish16: 复合命令/子表达式/重定向一律放行走上游（0.2.18 白名单完整性）", () => {
+  const tools = [{ name: "pwsh", props: ["command"] }]
+  const bad = [
+    "跑一下 Get-ChildItem 'D:\\x'; Remove-Item D:\\y",
+    "跑一下 Get-Date ; Remove-Item D:\\y",
+    "跑一下 Get-Date $(Remove-Item D:\\y)",
+    "跑一下 Get-Date `Remove-Item D:\\y`",
+    "跑一下 Get-Date | Out-File D:\\y",
+    "跑一下 Get-Date & Remove-Item D:\\y",
+    "跑一下 Get-Date > D:\\y",
+    "跑一下 Get-Date\nRemove-Item D:\\y",
+    '跑一下 "Get-Date; Remove-Item D:\\y"',
+  ]
+  for (const s of bad) assert.equal(routeLocalAction(U(s), tools), null, s)
+  const ok = routeLocalAction(U("跑一下 Get-Date"), tools)
+  assert.equal(ok.tool, "pwsh")
+  assert.equal(ok.args.command, "Get-Date")
+  const env = routeLocalAction(U("跑一下 Get-ChildItem $env:TEMP"), tools)
+  assert.equal(env.args.command, "Get-ChildItem $env:TEMP", "普通变量展开仍是单命令，放行")
+  const q = routeLocalAction(U('跑一下 "Get-Date -Format o"'), tools)
+  assert.equal(q.args.command, "Get-Date -Format o")
+})
+
+// ─── 第四轮猎查回归（agui SSE 字节边界 / 陷阱 #90 共享面 / import / 路由 / 桥解析）───
+
+test("polish17: SSE 裸 CR 行结束符归一（SSE spec 三种行结束符之一，含跨 chunk）", async () => {
+  const enc = new TextEncoder()
+  const mk = (chunks) => new ReadableStream({ start(c) { for (const ch of chunks) c.enqueue(typeof ch === "string" ? enc.encode(ch) : ch); c.close() } })
+  const collect = async (chunks) => { const out = []; for await (const e of parseAguiSSE(mk(chunks))) out.push(e); return out }
+  const T = '{"type":"TEXT_MESSAGE_CONTENT","delta":"a"}'
+  const F = '{"type":"RUN_FINISHED"}'
+  const evs = await collect([`data: ${T}\r\rdata: ${F}\r\r`])
+  assert.equal(evs.length, 2, "CR-only 流不得整段丢帧")
+  assert.equal(evs[0].delta, "a")
+  const evs2 = await collect([`data: ${T}\r`, `\rdata: ${F}\r\r`])
+  assert.equal(evs2.length, 2, "裸 CR 跨 chunk 也要成帧")
+  const evs3 = await collect([`data: ${T}\r\n\r\ndata: ${F}\r\n\r\n`])
+  assert.equal(evs3.length, 2, "CRLF 回归不受影响")
+  const evs4 = await collect([`data: ${T}\n\ndata: ${F}\n\n`])
+  assert.equal(evs4.length, 2, "LF 回归不受影响")
+})
+
+test("polish17: 双实例缓存挂 globalThis（陷阱 #90：并发同 key 单打上游 + thread 同一份）", async () => {
+  const A = await import(new URL("./index.mjs?audit4=A", import.meta.url).href)
+  const B = await import(new URL("./index.mjs?audit4=B", import.meta.url).href)
+  assert.equal(A._internal.threadCache, B._internal.threadCache, "两份模块必须共用同一 threadCache")
+  assert.equal(A._internal.threadCache, globalThis.__mbThreadCache)
+  const calls = []
+  const mock = async (url) => {
+    calls.push(String(url))
+    await new Promise((r) => setTimeout(r, 20))
+    return json({ code: "0", models: [{ id: "ds-v4.1-flash-official", label: "DS", category: "text", costMultiplier: 0.1 }] })
+  }
+  const auth = { access: "token:tok", metadata: { accountId: "999001", token: "tok" } }
+  await withWaf(() => withGlobalFetch(mock, async () => {
+    const pa = await A.MusicBuddyPlugin({}, {})
+    const pb = await B.MusicBuddyPlugin({}, {})
+    await Promise.all([pa.provider.models({}, { auth }), pb.provider.models({}, { auth })])
+  }))
+  assert.equal(calls.filter((u) => u.includes("/agui/models")).length, 1, "双实例并发同 key 只打一次上游")
+})
+
+test("polish17: usage 并发单飞（同账号并发画卡片只打一次 points/current）", async () => {
+  const p = await MusicBuddyPlugin({}, {})
+  const calls = []
+  const auth = { access: "token:tok", metadata: { accountId: "999002", token: "tok" } }
+  const mock = async (url) => {
+    calls.push(String(url))
+    await new Promise((r) => setTimeout(r, 20))
+    const u = String(url)
+    if (u.includes("/points/current")) return json({ code: "0", data: { availablePoints: 50 } })
+    if (u.includes("/points/consumptions")) return json({ code: "0", data: { items: [], total: 0 } })
+    if (u.includes("/user/info")) return json({ code: "0", data: { vipName: "免费版" } })
+    return json({ code: "0", data: {} })
+  }
+  await withWaf(() => withGlobalFetch(mock, async () => {
+    const [u1, u2] = await Promise.all([p.auth.usage(async () => auth), p.auth.usage(async () => auth)])
+    assert.equal(u1.balance, "50 积分")
+    assert.equal(u2.balance, "50 积分")
+  }))
+  assert.equal(calls.filter((u) => u.includes("/points/current")).length, 1)
+})
+
+test("polish17: import 复合前缀 token: Bearer 迭代剥离（上游收到的必须是裸 token）", async () => {
+  const p = await MusicBuddyPlugin({}, {})
+  const seen = []
+  const mock = async (url, init) => {
+    seen.push({ url: String(url), token: init?.headers?.["tme-header-token"] })
+    return json({ code: "0", data: { accountId: 999003, availablePoints: 1 } })
+  }
+  await withGlobalFetch(mock, async () => {
+    const r = await p.auth.import("token: Bearer tok\t999003")
+    assert.equal(r[0].type, "success")
+    const r2 = await p.auth.import("Bearer token: tok\t999003")
+    assert.equal(r2[0].type, "success")
+  })
+  assert.ok(seen.length >= 4 && seen.every((s) => s.token === "tok"), JSON.stringify(seen))
+})
+
+test("polish17: import 成功清账号 thread 缓存（与 persist 同口径的重登失效）", async () => {
+  const p = await MusicBuddyPlugin({}, {})
+  _internal.threadCache.clear()
+  _internal.threadSet("999004\u0000s", "old-thread")
+  const mock = async () => json({ code: "0", data: { accountId: 999004, availablePoints: 1 } })
+  await withGlobalFetch(mock, async () => {
+    const r = await p.auth.import("newtok\t999004")
+    assert.equal(r[0].type, "success")
+  })
+  assert.equal(_internal.threadCache.has("999004\u0000s"), false, "import 重登后旧 thread 必须清掉")
+  _internal.threadCache.clear()
+})
+
+test("polish17: 引号目标后跟中文句号仍路由（cleanToken 先剥标点再认引号）", () => {
+  const read = [{ name: "read", props: ["file_path"] }]
+  const browser = [{ name: "browser", props: ["url"] }]
+  assert.equal(routeLocalAction(U('读一下 "D:\\a.md"。'), read)?.args.file_path, "D:\\a.md")
+  assert.equal(routeLocalAction(U('打开 "https://x.com"。'), browser)?.args.url, "https://x.com")
+  assert.equal(routeLocalAction(U("读一下 「D:\\a.md」。"), read)?.args.file_path, "D:\\a.md")
+})
+
+test("polish17: 打开 + 绝对文件路径 → read（中英文动词对称，URL 形状仍归浏览器）", () => {
+  const tools = [{ name: "read", props: ["file_path"] }, { name: "browser", props: ["url"] }]
+  assert.equal(routeLocalAction(U("打开 D:\\a.md"), tools)?.tool, "read")
+  assert.equal(routeLocalAction(U("打开一下 D:\\a.md"), tools)?.tool, "read")
+  assert.equal(routeLocalAction(U("打开 https://x.com"), tools)?.tool, "browser")
+  assert.equal(routeLocalAction(U("打开 example.com"), tools)?.tool, "browser")
+})
+
+test("polish17: parseActions 嵌套 wrapper / 坏外壳内的动作可恢复；args 数据不误提取", () => {
+  const known = ["read"]
+  const idx = new Map([["read", ["file_path"]]])
+  const A = '{"tool":"read","args":{"file_path":"D:\\\\a.md"}}'
+  assert.equal(parseActions('{"result":' + A + '}', known, idx).length, 1)
+  assert.equal(parseActions('{"actions":[' + A + ']}', known, idx).length, 1)
+  assert.equal(parseActions('{"broken": oops, "inner":' + A + '}', known, idx).length, 1)
+  const withData = '{"tool":"read","args":{"file_path":"D:\\\\a.md","meta":{"tool":"read","args":{"file_path":"D:\\\\b.md"}}}}'
+  assert.equal(parseActions(withData, known, idx).length, 1, "命中动作的 span 整段跳过，args 嵌套数据不得当第二个动作")
+})
+
+test("polish17: parseActions 键序去重 + 病态嵌套花括号有界不挂死", () => {
+  const known = ["write", "read"]
+  const a1 = '{"tool":"write","args":{"content":"x","file_path":"D:\\\\a.md"}}'
+  const a2 = '{"tool":"write","args":{"file_path":"D:\\\\a.md","content":"x"}}'
+  assert.equal(parseActions(a1 + "\n" + a2, known).length, 1, "键序不同的同一动作只执行一次")
+  const deep = '{"w":'.repeat(3000) + '{"tool":"read","args":{}}' + '}'.repeat(3000)
+  const t0 = Date.now()
+  const r = parseActions(deep, known)
+  assert.ok(Array.isArray(r) && Date.now() - t0 < 2000, "work 预算必须封顶扫描成本")
 })

@@ -51,7 +51,9 @@ const LEGACY_ARG_KEY = { read: "path", list: "path", browser: "url", shell: "com
 const POLITE_RE = /^(?:(?:请|麻烦|劳驾|帮我|帮忙|给我|请你|请您|麻烦你)\s*)+/
 const URL_VERB_RE = /^(?:打开一下|打开|访问|浏览|进入|open)\s*(.+)$/i
 const LIST_VERB_RE = /^(?:列一下|列出|列|ls|dir|看看有什么)\s*(.+)$/i
-const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|cat|open)\s*(.+)$/i
+// 「打开」也认文件目标：URL 分支先试（URL/裸域名形状归浏览器），绝对路径形状落到这里。
+// 此前英文 open 能读文件、中文「打开 D:\a.md」却漏判走上游（第四轮实证，动词覆盖不对称）。
+const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|打开一下|打开|cat|open)\s*(.+)$/i
 const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
 
 // 无引号命令行的首词白名单。0.2.15：允许无空格单词命令（Get-Date 这类高频 cmdlet
@@ -82,6 +84,9 @@ function hasUnclosedQuote(s) {
 function cleanToken(raw) {
   let s = String(raw ?? "").trim()
   let quoted = false
+  // 先剥句末标点再认包裹引号：否则 `"D:\a.md"。` 以 。 结尾，引号对不匹配，
+  // 带引号的合法目标被漏判走上游（第四轮实证）。剥完引号再剥一次（引号内标点）。
+  s = s.replace(/[。，、；!?！？]+$/, "").trim()
   for (const [a, b] of QUOTE_PAIRS) {
     if (s.length >= 2 && s.startsWith(a) && s.endsWith(b)) { s = s.slice(1, -1).trim(); quoted = true; break }
   }
@@ -238,6 +243,11 @@ export function routeLocalAction(messages, tools) {
     const pair = QUOTE_PAIRS.find(([a, b]) => cmd.length >= 2 && cmd.startsWith(a) && cmd.endsWith(b))
     if (pair) cmd = cmd.slice(1, -1).trim()
     else if (!CMD_FIRST_RE.test(cmd.split(/\s+/)[0])) return null
+    // 0.2.18（第四轮真机实证）：白名单只保证**首词**无害，复合命令会把第二段任意命令
+    // 带进本地合成（`Get-ChildItem 'D:\x'; Remove-Item D:\y` 曾零上游直接合成）。
+    // 分号/管道/后台/&/反引号/子表达式/换行/重定向一律放行走上游——宁可漏判不可错判；
+    // 普通变量展开（$env:TEMP）仍是单命令，放行。
+    if (/[;|&`\n\r<>]|\$\(/.test(cmd)) return null
     if (cmd) return { tool: shell.tool, args: { [shell.key]: cmd } }
   }
   return null
