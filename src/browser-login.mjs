@@ -199,43 +199,52 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
   const effectiveMs = Number.isFinite(ms) && ms > 1000 ? ms : 5 * 60_000
   const found = browser ?? findBrowser()
   if (!found?.path) throw new Error("没有可用的 Chromium 浏览器（Chrome / Edge / QQ / 360 都没找到）")
-  const profile = mkdtempSync(join(tmpdir(), "musicbuddy-login-"))
-  const port = await freePort()
-  // 浏览器进程显式清掉代理变量，避免它连本地 CDP 端口时绕道代理
-  const cleanEnv = { ...process.env }
-  for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete cleanEnv[k]
-  cleanEnv.NO_PROXY = cleanEnv.no_proxy = "*"
-  const child = spawn(found.path, [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-extensions",
-    "--disable-background-networking",
-    "--disable-sync",
-    "--no-service-autorun",
-    url,
-  ], { stdio: "ignore", windowsHide: false, env: cleanEnv })
-
+  // 0.2.16：profile/端口/spawn 全部移进 try —— 前置失败（mkdtemp 后 freePort reject、
+  // spawn 竞态）也走 finally cleanup，不再残留 Temp profile 目录。
+  let profile = ""
+  let child = null
+  let spawnError = null
   const cleanup = () => {
-    if (process.platform === "win32") {
-      // child.kill() 在 Windows 只结束启动器；Chromium 的主进程与渲染进程会活下来，
-      // 占住 profile 目录 → Temp 里每次登录残留一个删不掉的目录。/T 连进程树一起结束。
-      try {
-        execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-          stdio: "ignore", windowsHide: true, timeout: 10_000,
-        })
-      } catch {}
-    } else {
-      try { child.kill("SIGKILL") } catch {}
+    if (child) {
+      if (process.platform === "win32") {
+        // child.kill() 在 Windows 只结束启动器；Chromium 的主进程与渲染进程会活下来，
+        // 占住 profile 目录 → Temp 里每次登录残留一个删不掉的目录。/T 连进程树一起结束。
+        try {
+          execFileSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+            stdio: "ignore", windowsHide: true, timeout: 10_000,
+          })
+        } catch {}
+      } else {
+        try { child.kill("SIGKILL") } catch {}
+      }
     }
     // Chromium 释放 profile 有几十毫秒延迟；rmSync 自带重试，不必自己写循环
-    try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {}
+    if (profile) { try { rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch {} }
   }
   const deadline = Date.now() + effectiveMs
   try {
+    profile = mkdtempSync(join(tmpdir(), "musicbuddy-login-"))
+    const port = await freePort()
+    // 浏览器进程显式清掉代理变量，避免它连本地 CDP 端口时绕道代理
+    const cleanEnv = { ...process.env }
+    for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"]) delete cleanEnv[k]
+    cleanEnv.NO_PROXY = cleanEnv.no_proxy = "*"
+    child = spawn(found.path, [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-sync",
+      "--no-service-autorun",
+      url,
+    ], { stdio: "ignore", windowsHide: false, env: cleanEnv })
+    // spawn 失败会异步 emit 'error'；无监听器即 uncaughtException 崩宿主进程。接住并快速失败。
+    child.on("error", (e) => { spawnError = e })
     let pageWs = ""
     while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`浏览器启动失败：${spawnError.message ?? spawnError}`)
       if (signal?.aborted) throw new Error("登录已取消")
       try {
         const pages = await httpJson(`http://127.0.0.1:${port}/json/list`)
@@ -251,6 +260,7 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
     await cdpBanner(pageWs, "正在等待你在 MusicBuddy 登录…登录成功会自动导入并关闭本窗口。", "info")
     let lastError = ""
     while (Date.now() < deadline) {
+      if (spawnError) throw new Error(`浏览器启动失败：${spawnError.message ?? spawnError}`)
       if (signal?.aborted) throw new Error("登录已取消")
       const { token, accountId, href } = await cdpToken(pageWs).catch((e) => ({ token: "", accountId: "", href: "", err: e }))
       if (token) {

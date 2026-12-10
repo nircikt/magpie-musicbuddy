@@ -236,6 +236,13 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
     }
     const { doc, ok, expired, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
+    // 0.2.16：纯 429/5xx JSON 信封不再一律归 502「没返回任务对象」——
+    // 429 带 Retry-After 透传（宿主可精确冷却），5xx 归 502 但保留上游状态码信息。
+    if (res.status === 429) {
+      const ra = Number(res.headers?.get?.("retry-after")) || 60
+      throw Object.assign(new Error(`上游限流（HTTP 429，code ${code}）`), { status: 429, retryAfter: Math.max(1, ra) })
+    }
+    if (res.status >= 500) throw Object.assign(new Error(`上游 HTTP ${res.status}（code ${code}）`), { status: 502 })
     const task = ok ? doc?.generation_task ?? doc?.data?.generation_task : null
     if (!task || typeof task !== "object") throw Object.assign(new Error("generation-status 没返回任务对象"), { status: 502 })
     const outcome = generationOutcome(task)
@@ -295,19 +302,38 @@ async function pumpBody(reader, controller) {
   }
 }
 
-/** 只读前 12 字节判 MIME，其余顺序流转发；宿主取消 → 取消上游 reader */
-async function peekAudioStream(response) {
+/** 只读前 12 字节判 MIME，其余顺序流转发；宿主取消 → 取消上游 reader。
+ *  头探测自带超时：超时/空响应/读失败都必须取消上游 reader，否则连接半开泄漏
+ *  （旧版把超时放在外层 Promise.race，赢了竞速却没人取消 reader，上游继续占着连接）。 */
+export async function peekAudioStream(response, probeMs = 10_000) {
   const reader = response.body.getReader()
   const head = []
   let headLength = 0
   let finished = false
-  while (headLength < AUDIO_HEAD_PROBE_BYTES) {
-    const { value, done } = await reader.read()
-    if (done) { finished = true; break }
-    head.push(value)
-    headLength += value.byteLength
+  let timer
+  const timeout = new Promise((_, rej) => {
+    timer = setTimeout(() => rej(Object.assign(new Error("音频头探测超时"), { status: 504 })), probeMs)
+  })
+  const probe = (async () => {
+    while (headLength < AUDIO_HEAD_PROBE_BYTES) {
+      const { value, done } = await reader.read()
+      if (done) { finished = true; break }
+      head.push(value)
+      headLength += value.byteLength
+    }
+  })()
+  try {
+    await Promise.race([probe, timeout])
+  } catch (e) {
+    try { await reader.cancel() } catch {}
+    throw e
+  } finally {
+    clearTimeout(timer)
   }
-  if (headLength === 0) throw Object.assign(new Error("音频响应为空"), { status: 502 })
+  if (headLength === 0) {
+    try { await reader.cancel() } catch {}
+    throw Object.assign(new Error("音频响应为空"), { status: 502 })
+  }
   const headBytes = concatBytes(head, headLength)
   const stream = new ReadableStream({
     start(controller) {
@@ -343,14 +369,13 @@ export async function handleAudioSpeech({
     const taskId = await submitSongGeneration(ctx, confirmation)
     const song = await awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs })
     const upstreamAudio = await openSongAudio(ctx, song)
-    // 头探测挂死保护：10s 读不到前 12 字节就报超时，别把连接悬着
-    const { mime, stream } = await Promise.race([
-      peekAudioStream(upstreamAudio),
-      new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error("音频头探测超时"), { status: 504 })), 10_000)),
-    ])
+    // 头探测挂死保护在 peekAudioStream 内部（10s 读不到前 12 字节即超时并取消上游）
+    const { mime, stream } = await peekAudioStream(upstreamAudio)
     // CDN 回 200 错误页（HTML/JSON）时 MIME 判空 ⇒ 不能把网页当 mp3 转发（L8）
     const ct = String(upstreamAudio.headers?.get?.("content-type") ?? "")
     if (!mime && !ct.includes("audio")) {
+      // 错误页同样要释放上游连接：取消流 ⇒ 取消底层 reader，否则半开连接泄漏
+      try { await stream.cancel() } catch {}
       throw Object.assign(new Error("作歌完成但上游返回的不是音频（疑似错误页）"), { status: 502 })
     }
     return new Response(stream, { status: 200, headers: { "content-type": mime || DEFAULT_AUDIO_MIME } })

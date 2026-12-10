@@ -185,13 +185,12 @@ export function routeLocalAction(messages, tools) {
   //   不能当多目标否掉——否则最常见的 `列一下 D:\…\workspace\` 全部漏判。
   //   仍拒绝：不以盘符/UNC 开头、或形状不像路径（无结尾分隔符且末段无扩展名）的带空格目标。
   const singlePath = (v, quoted) => {
+    // 0.2.16：多目标闸门对引号包裹同样生效（「读一下 "D:\a.md D:\b.md"」曾拼假路径）
+    if ((v.match(/[A-Za-z]:[\\/]/g) ?? []).length > 1) return null
+    if (/\s+(?:[A-Za-z]:[\\/]|\\\\)/.test(v)) return null
     if (quoted) return v
     if (!/\s/.test(v)) return v
     if (!/^([A-Za-z]:[\\/]|\\\\)/.test(v)) return null
-    // 0.2.15 P2：带空格目标里出现第二个盘符/UNC 前缀（或「空格+盘符:」）⇒ 多目标，
-    // 不能拼成一个假路径（「读一下 D:\a.md D:\b.md」曾被合成 file_path="D:\a.md D:\b.md"）。
-    if ((v.match(/[A-Za-z]:[\\/]/g) ?? []).length > 1) return null
-    if (/\s+(?:[A-Za-z]:[\\/]|\\\\)/.test(v)) return null
     if (!/[\\/]$/.test(v) && !/\.[A-Za-z0-9]{1,10}$/.test(v)) return null
     return v
   }

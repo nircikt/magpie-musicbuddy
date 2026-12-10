@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.16 — 第二轮全面自检（剩余模块猎查 + 真机回归）
+
+第二轮代码猎查覆盖首轮未深审模块（audio/insights/daily-usage/browser-login/waf/钩子层）与 0.2.15 新改动，真机回归 6 探针（付费 3 次）。修 8 项：
+
+- **P2 引号包裹多目标仍拼假路径**：0.2.15 的多目标闸门只覆盖未加引号目标，`读一下 "D:\a.md D:\b.md"`（ASCII/中文引号）仍合成一个假 `file_path`（真机证实）。闸门前移到 quoted 判断之前；引号单目标带空格仍命中。
+- **P2 WAF 冷却闸门漏四个钩子**：usage/models/checkin/action 直走 upstreamFetch，冷却期仍打上游撞风控。四处补 `wafCooldownRemaining` 闸门（不重复记账）。
+- **P2 桥 user note 无总预算 ⇒ 用户原文静默丢失**：0.2.15 加参数键后 60 个长名 MCP 工具 note 实测破万字符，用户原文预算变负、被 capForUpstream 压成一行截断标记（比 400 更糟）。note 钉死 4000 字符总预算：清单逐行累加超预算截尾+标记、参数键标签截断；完整清单仍在 system_prompt。真机量化：修前 9000 字符原文只剩 3428，修后原文保留。
+- **P2 browser-login spawn 失败崩宿主**：spawn 异步 `'error'` 无监听器 ⇒ uncaughtException（可能丢账号 key/metadata）。接住 error + 两循环快速失败；profile/端口/spawn 移进 try，前置失败也走 cleanup 不残留 Temp profile。
+- **P3 audio 连接半开泄漏**：头探测超时赢后无人 cancel reader、CDN 200 错误页 throw 前不 cancel stream。peekAudioStream 内置超时+失败 cancel；错误页 `stream.cancel()`。
+- **P3 401 中文「账号 ID」写法误标 expired**：handleChat 窄正则 `/X-Account-Id/i` 比 parseMb 宽正则窄 ⇒ 用户反复重登永远修不好（线 4）。401 改用与 parseMb 对齐的宽正则，403 保留字面。
+- **P3 generation-status 纯 429/5xx JSON 一律归 502**：丢 Retry-After、丢上游状态码。429 透传 retry-after，5xx 归 502 但保留状态码信息。
+- **P3 作歌 loader 冷却闸门 429 缺 retry-after 头**：补齐与 chat 同口径。
+
+测试 188 → 196（+8 回归，含红绿验证）。真机回归（0.2.15 装机）：引号单目标带空格 PASS、流式+tools 契约 PASS（独立 usage 帧 choices:[]、[DONE]）、空 messages 400 零计费 PASS；宿主侧观察：`/v1/models` 对 audio 模型也扁平化报 tool_call:true（宿主投影问题，非插件）。
+
 ## 0.2.15 — 全面 bug 自检收口（真机 + 代码猎查）
 
 真机回归（0.2.14 装机）确认 0.2.13/0.2.14 核心修复全部 PASS（探测窗口真流式、include_usage 两形状、thread 复用、空 messages 400 零计费、本地路由选键）；代码猎查 22 项疑点排除、1 个真 bug。本批修 4 真 bug + 1 环境红项：

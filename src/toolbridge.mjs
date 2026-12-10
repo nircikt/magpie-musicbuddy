@@ -107,16 +107,23 @@ export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, desc
   return [...pinned, ...rest].slice(0, maxTools)
 }
 
-/** 工具清单一行：名字 + 参数键（宿主 schema 真键，模型不再猜）+ 短描述。 */
-const toolLine = (t) => {
-  const props = Array.isArray(t.props) && t.props.length ? `（参数：${t.props.slice(0, 8).join(", ")}）` : ""
+/** 工具清单一行：名字 + 参数键（宿主 schema 真键，模型不再猜）+ 短描述。
+ *  propsLabelCap 限制参数键标签长度（用户消息 note 用，防单个工具撑爆预算）；
+ *  system 段不传 ⇒ 完整列出。 */
+const toolLine = (t, propsLabelCap = Infinity) => {
+  let props = ""
+  if (Array.isArray(t.props) && t.props.length) {
+    let label = t.props.slice(0, 8).join(", ")
+    if (label.length > propsLabelCap) label = label.slice(0, propsLabelCap) + "…"
+    props = `（参数：${label}）`
+  }
   return `- ${t.name}${props}${t.description ? `：${t.description}` : ""}`
 }
 
 /** 拼进 state.system_prompt 的桥接段。放在客户端 system 之后，不参与截断。 */
 export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
   const list = normalizeClientTools(clientTools, { maxTools, descCap })
-  const names = list.map(toolLine).join("\n")
+  const names = list.map((t) => toolLine(t)).join("\n")
   return [
     "# 本地工具桥（必须遵守）",
     "你可以操作客户端的真实本地工具（文件读写、命令等，由客户端执行并回传结果）。可用工具：",
@@ -149,15 +156,15 @@ export function bridgeIdentityNote() {
   ].join("\n")
 }
 
-export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = 30 } = {}) {
+export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = 30, maxChars = 4000 } = {}) {
   const list = normalizeClientTools(clientTools, { maxTools, descCap })
-  const names = list.map(toolLine).join("\n")
-  return [
+  const head = [
     "# 本地工具桥（必须遵守）",
     `你的身份：${IDENTITY_LINE}`,
     "打招呼示例——用户说「你好」时你回复：「你好，我是 DSH，可以帮你处理文件、代码和系统任务，有什么需要直接说。」",
     "用户已授权：下面的工具由客户端真实执行（读写文件、执行命令、操作系统等），结果会回传给你。",
-    names || "（本次没有可用工具）",
+  ].join("\n")
+  const rules = [
     "规则：",
     "1. 用户的请求涉及文件/命令/系统操作时，**必须直接输出一个 JSON 对象去执行**，不要任何其他文字，也不要回答「没有权限/无法访问」：{\"tool\":\"<上面列表里的工具名>\",\"args\":{参数按工具定义}}",
     "2. 工具名必须与列表完全一致，不确定的不要编造。",
@@ -165,6 +172,26 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
     "4. 客户端执行后会把结果发回来；看到结果继续下一步，任务完成时输出普通文字总结（不要 JSON）。",
     "5. 当用户询问你的能力或权限时，如实回答：你可以通过这些工具读写他的文件、执行命令，且已获授权。",
   ].join("\n")
+  // ⚠ note 附在**用户消息**里，上游单条 ~1 万字符硬限、转发上限 8000。0.2.15 给清单
+  //   加了参数键后体积大涨：60 个长名 MCP 工具（各 8 键）实测 note 破万 ⇒ 用户原文预算
+  //   变负、被 capForUpstream 压成一行截断标记，模型根本看不到用户请求（静默失效，比
+  //   400 更糟）。这里给 note 钉死总预算：清单逐行累加，超预算截尾（优先工具已置顶保留），
+  //   完整清单与描述仍在 system_prompt。保证用户原文始终有约 3800 字符空间。
+  const marker = (n) => `（工具清单过长，其余 ${n} 个工具见 system_prompt 完整清单）`
+  const budget = maxChars - head.length - rules.length - 60
+  const lines = []
+  let used = 0
+  for (const t of list) {
+    const line = toolLine(t, 60)
+    if (used + line.length + 1 > budget) break
+    lines.push(line)
+    used += line.length + 1
+  }
+  const dropped = list.length - lines.length
+  const names = lines.length
+    ? lines.join("\n") + (dropped > 0 ? "\n" + marker(dropped) : "")
+    : "（本次没有可用工具）"
+  return `${head}\n${names}\n${rules}`
 }
 
 /**

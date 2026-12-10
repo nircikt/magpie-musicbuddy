@@ -11,10 +11,12 @@ import { mbFetch, parseMb, verifyToken } from "./src/credential.mjs"
 import { todayConsumption } from "./src/daily-usage.mjs"
 import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
-import { handleAudioSpeech } from "./src/audio.mjs"
+import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote } from "./src/toolbridge.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
+import { MusicBuddyPlugin, _internal } from "./index.mjs"
+import { browserTokenLogin } from "./src/browser-login.mjs"
 
 const json = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json" } })
@@ -422,10 +424,15 @@ test("polish9: 多目标不再拼成假路径（放行走上游）", () => {
   assert.equal(routeLocalAction(U("读一下 D:\\a.md D:\\b.md"), tools), null)
   assert.equal(routeLocalAction(U("列一下 D:\\a\\ D:\\b\\"), tools), null)
   assert.equal(routeLocalAction(U("读一下 D:\\a.md C:\\b.md"), tools), null)
-  // 单个带空格绝对路径仍命中（0.2.10 例外不被破坏）
+  // 0.2.16：引号包裹的多目标同样拒绝（ ASCII 与中文引号）
+  assert.equal(routeLocalAction(U('读一下 "D:\\a.md D:\\b.md"'), tools), null)
+  assert.equal(routeLocalAction(U("读一下 “D:\\a.md D:\\b.md”"), tools), null)
+  // 单个带空格绝对路径仍命中（0.2.10 例外不被破坏；引号单目标 likewise）
   const one = routeLocalAction(U("读一下 D:\\DSH NEXT\\a.md"), tools)
   assert.equal(one?.tool, "read")
   assert.deepEqual(one?.args, { file_path: "D:\\DSH NEXT\\a.md" })
+  const q = routeLocalAction(U('读一下 "D:\\DSH NEXT\\a.md"'), tools)
+  assert.deepEqual(q?.args, { file_path: "D:\\DSH NEXT\\a.md" })
 })
 
 test("polish9: 无引号单词命令命中白名单即本地路由", () => {
@@ -459,4 +466,170 @@ test("polish: 本批改动文件无 U+FFFD / BOM / 裸 NUL", () => {
     assert.ok(!(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf), `${f} 有 BOM`)
     assert.ok(!buf.toString("utf8").includes("\uFFFD"), `${f} 有 U+FFFD`)
   }
+})
+
+// ─── ⑨ 第二轮 bug 猎查回归（0.2.16）─────────────────────────────────────────
+
+test("polish11: WAF 冷却期内 usage/models/checkin/action 都不打上游", async () => {
+  await withWaf(async () => {
+    noteWafHit() // 进入冷却
+    let calls = 0
+    await withInjectedFetch(undefined, () => withGlobalFetch(async () => {
+      calls++
+      return json({ code: "0", data: {} })
+    }, async () => {
+      const p = await MusicBuddyPlugin({})
+      const getAuth = async () => ({ access: "token:t", metadata: { token: "t", accountId: "9" } })
+      const u = await p.auth.usage(getAuth)
+      assert.equal(u.signIn, "kept")
+      assert.deepEqual(u.windows, [])
+      assert.match(u.error, /WAF/)
+      const given = { models: { x: { id: "x" } } }
+      const m = await p.provider.models(given, { auth: await getAuth() })
+      assert.equal(m, given.models, "冷却期原样交回 given.models")
+      assert.equal(m[Symbol.for("magpie.fellBack")], true)
+      const ci = await p.auth.checkin(getAuth)
+      assert.equal(ci.outcome, "failed")
+      const act = await p.auth.action(getAuth, null, { id: "prices" })
+      assert.match(act.message, /WAF/)
+      assert.equal(calls, 0, `冷却期一个字节都不该打上游，实际打了 ${calls} 次`)
+    }))
+  })
+})
+
+test("polish11: bridgeUserNote 钉死预算，60 长名工具不挤掉用户原文", async () => {
+  const mk = (name, props) => ({ type: "function", function: { name, description: "描述".repeat(20), parameters: { type: "object", properties: Object.fromEntries(props.map((p) => [p, { type: "string" }])) } } })
+  const tools = Array.from({ length: 60 }, (_, i) => mk(`mcp__magpie-server-${i}__do_something_${i}`, ["file_path", "directory", "recursive", "encoding", "offset", "limit", "pattern", "sandbox_permissions"]))
+  const note = bridgeUserNote(tools)
+  assert.ok(note.length <= 4000, `note 应 ≤ 4000，实际 ${note.length}`)
+  assert.match(note, /其余 \d+ 个工具见 system_prompt/, "超预算应截尾并标注")
+  // 端到端：短用户消息必须保留，不被 note 挤成截断标记
+  const { threadCache } = _internal
+  threadCache.clear()
+  let captured = null
+  const sse = `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"好的"}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async (url, init) => {
+    if (String(url).includes("/sessions/create")) return json({ code: "0", ok: true, session: { id: "t1" } })
+    captured = JSON.parse(init.body)
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", headers: { "x-musicbuddy-session-id": "s-note" },
+      body: JSON.stringify({ model: "m", stream: false, tools, messages: [{ role: "user", content: "读一下 D:\\a.md" }] }),
+    })
+    const userMsg = captured.messages[captured.messages.length - 1].content
+    assert.ok(userMsg.includes("读一下 D:\\a.md"), "用户原文必须保留，不能被 note 挤成截断标记")
+    assert.ok(userMsg.length <= C.MAX_FORWARDED_USER_CHARS)
+  })))
+})
+
+test("polish11: peekAudioStream 头探测超时取消上游 reader（不泄漏连接）", async () => {
+  let cancelled = false
+  const hangingBody = new ReadableStream({
+    start(c) { c.enqueue(new Uint8Array([0x49])) }, // 只给 1 字节后挂死，凑不满 12 字节
+    cancel() { cancelled = true },
+  })
+  const res = new Response(hangingBody, { headers: { "content-type": "audio/mpeg" } })
+  await assert.rejects(peekAudioStream(res, 50), /音频头探测超时/)
+  assert.ok(cancelled, "超时必须取消上游 reader，否则连接半开泄漏")
+})
+
+test("polish11: 作歌完成但 CDN 回 200 错误页 → 502 且取消音频上游", async () => {
+  const evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
+  const quote = evs(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+    { type: "RUN_FINISHED" },
+  )
+  const confirm = evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "card", value: { task_id: "task-1" } }, { type: "RUN_FINISHED" })
+  let audioCancelled = false
+  const htmlBody = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode("<html>error page</html>")) }, // 保持打开，模拟连接未释放
+    cancel() { audioCancelled = true },
+  })
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      return new Response(msg.role === "tool" ? confirm : quote, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: { generation_task: { task_status: "COMPLETED", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/s1.mp3" }] } } })
+    if (u.includes("cdn.example")) return new Response(htmlBody, { status: 200, headers: { "content-type": "text/html" } })
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 500 })
+  assert.equal(res.status, 502)
+  assert.ok(audioCancelled, "错误页必须取消上游音频连接，不能半开泄漏")
+})
+
+test("polish11: 401 中文「账号 ID」写法判 missingAccount，不误标 expired", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ code: "0", ok: true, session: { id: "t1" } })
+    return json({ message: "账号 ID 必须为正整数" }, 401)
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "今天天气如何" }] }),
+    })
+    assert.equal(r.status, 400, "缺账号 ID 是 400 配置问题，不是 401 登录失效")
+    const doc = await r.json()
+    assert.equal(doc.error.code, E.CODES.invalidRequest)
+    assert.equal(r.headers.get("x-magpie-sign-in"), "kept", "不得标 expired 让用户反复重登")
+  })))
+})
+
+test("polish11: 浏览器启动失败快速失败且不崩宿主进程（spawn error 有监听）", async () => {
+  const t0 = Date.now()
+  await assert.rejects(
+    browserTokenLogin({ url: "https://example.com", browser: { path: "Z:\\missing\\chrome.exe", name: "x" }, timeoutMs: 8000, onCapture: async () => ({ done: false }) }),
+    /浏览器启动失败/,
+  )
+  assert.ok(Date.now() - t0 < 5000, "应快速失败而非空等满超时")
+})
+
+// ─── ⑫ 0.2.16 收口：轮询 429 透传 Retry-After / 作歌冷却闸门带头 / 引号多目标 ───
+
+test("polish12: generation-status 纯 429 JSON 透传 Retry-After，不再归 502", async () => {
+  const evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
+  const quote = evs(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+    { type: "RUN_FINISHED" },
+  )
+  const confirm = evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "card", value: { task_id: "task-1" } }, { type: "RUN_FINISHED" })
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      return new Response(msg.role === "tool" ? confirm : quote, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.endsWith("/api/agui/generation-status")) return new Response(JSON.stringify({ code: "0", message: "rate limited" }), { status: 429, headers: { "content-type": "application/json", "retry-after": "42" } })
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 500 })
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("retry-after"), "42")
+})
+
+test("polish12: 作歌 loader 冷却闸门 429 带 retry-after 头（与 chat 同口径）", async () => {
+  await withWaf(async (w) => {
+    noteWafHit()
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/audio/speech", {
+      method: "POST", body: JSON.stringify({ model: "mureka_9.5", input: "x" }),
+    })
+    assert.equal(r.status, 429)
+    const ra = Number(r.headers.get("retry-after"))
+    assert.ok(ra >= 1, "冷却闸门必须给 retry-after，宿主才能精确冷却")
+    assert.equal(w.hits, 1, "闸门不得重复记账")
+  })
 })

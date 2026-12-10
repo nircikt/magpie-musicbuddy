@@ -49,7 +49,12 @@ const BRIDGE_PEEK_CHARS = 400
 // 站点账号行显示「并发 8」，这是上游给这个账号的事实额度
 const MAX_CONCURRENCY = 8
 
-const MISSING_ACCOUNT_RE = /X-Account-Id/i
+// 缺/错 X-Account-Id 的判定必须与 credential.parseMb 同口径：上游报错有中英文两种
+// 写法（「账号 ID」/ "X-Account-Id"）。只认英文会把中文写法的 401 误判成登录失效，
+// 用户反复重登永远修不好（AGENTS.md 线 4）。401 用宽正则；403 仍只认字面 X-Account-Id
+// （403 多为权限/内容/风控，宽正则易误伤）。
+const MISSING_ACCOUNT_RE = /x-account-id|账号\s*id|account.?id/i
+const MISSING_ACCOUNT_403_RE = /X-Account-Id/i
 
 // HTTP 200 + 业务码信封里的「成功码」白名单（J17：`code:"0"` / `"200"` / `"success"` 都是成功）。
 // 空串 = 没有 code 字段（上游直接回 OpenAI 形状 JSON），同样放行。
@@ -418,7 +423,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         })
       }
       // 401 有两种：token 过期 / 缺 X-Account-Id。后者重登修不好，必须分开报
-      if ((upstream.status === 401 || upstream.status === 403) && MISSING_ACCOUNT_RE.test(detail)) {
+      if ((upstream.status === 401 && MISSING_ACCOUNT_RE.test(detail)) || (upstream.status === 403 && MISSING_ACCOUNT_403_RE.test(detail))) {
         return errorResponse(
           `上游要求 X-Account-Id，当前登录记录里没有可用的账号 ID：${detail.slice(0, 200)}。请用「浏览器登录」重新导入（它会同时抓 token 和 accountId）`,
           CODES.missingAccount,
@@ -602,6 +607,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       async models(given, { auth, signal, refresh } = {}) {
         const creds = credsOf(auth)
         if (!creds.token || !creds.accountId) return snapshotModels()
+
+        // WAF 冷却期内不打上游（与 handleChat 同口径）：宿主会反复调 models 钩子，
+        // 冷却期里每次拉目录都是一次撞风控。直接交回带 fellBack 标记的兜底表。
+        const cooling = wafCooldownRemaining()
+        if (cooling > 0) {
+          const fallback = given?.models ?? snapshotModels()
+          try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
+          try { fallback[Symbol.for("magpie.fellBackWhy")] = wafMessage(cooling) } catch {}
+          return fallback
+        }
 
         // 缓存 + 单飞：宿主刷新额度、切换模型、列目录时会反复调这个钩子，
         // 每次都打上游既慢又可能被限流。60 秒内的并发调用合成一次。
@@ -817,7 +832,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               let parsedAudio = {}
               try { parsedAudio = typeof abody === "string" ? JSON.parse(abody) : (abody ?? {}) } catch {}
               const cooling = wafCooldownRemaining(Date.now())
-              if (cooling > 0) return errorResponse(wafMessage(cooling), CODES.rateLimited, { signIn: "kept" })
+              if (cooling > 0) return errorResponse(wafMessage(cooling), CODES.rateLimited, {
+                signIn: "kept",
+                headers: { "retry-after": String(Math.max(1, Math.ceil(cooling / 1000))) },
+              })
               let creds
               try { creds = credsOf(await getAuth()) } catch {
                 return errorResponse("读取登录态失败", CODES.signInRequired, { signIn: "expired" })
@@ -860,6 +878,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         if (!creds.accountId) {
           return { error: "登录态缺账号 ID（X-Account-Id），请重新登录", windows: [], signIn: "kept" }
         }
+        // WAF 冷却期内不打上游：额度卡会被宿主周期性刷新，冷却期里每次读余额/翻页
+        // 都是撞风控。快速失败说人话，signIn 保持 kept（风控不是登录失效）。
+        const cooling = wafCooldownRemaining()
+        if (cooling > 0) return { error: wafMessage(cooling), windows: [], signIn: "kept" }
         const uKey = `${creds.accountId || creds.uid}`
         if (!asked) {
           const hit = usageCache.get(uKey)
@@ -982,6 +1004,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       /** 卡片按钮。宿主只执行这次 usage() 里声明过的 id。 */
       async action(getAuth, _provider, { id, signal } = {}) {
         if (id === "invite") return { url: INVITE_URL, message: "已在浏览器打开邀请页" }
+        // WAF 冷却期内不打上游：洞察/明细按钮都读上游，冷却期里点一次撞一次风控。
+        const cooling = wafCooldownRemaining()
+        if (cooling > 0) return { message: wafMessage(cooling) }
         // 0.2.0 新增按钮：只读洞察 + 用户手点型奖励领取（不自动轮询、不自动 bind）
         const INSIGHT_ACTIONS = {
           hotspot: hotspotTopics,
@@ -1056,6 +1081,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         }
         if (!creds.token) return { outcome: "inactive", message: "未登录 MusicBuddy" }
         if (!creds.accountId) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
+
+        // WAF 冷却期内不打上游：签到由宿主调度，冷却期里查流水 + POST bootstrap 都是撞风控。
+        const cooling = wafCooldownRemaining()
+        if (cooling > 0) return { outcome: "failed", message: wafMessage(cooling) }
 
         const today = new Intl.DateTimeFormat("en-CA", {
           timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
