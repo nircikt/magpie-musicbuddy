@@ -152,8 +152,11 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
     }
     // 200 也可能是业务错误信封（{code:"050001",success:false}）——绝不允许 2xx 进错误出口
     // 变成 status:200 让宿主把错误 JSON 当音频字节（S1）。
-    const { doc, ok, expired, code } = await parseMb(res)
+    const { doc, ok, expired, missingAccount, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
+    // 第十九轮：与 chat 路径同口径——401+X-Account-Id 文案是账号 ID 配置问题（400），
+    // 不是上游故障。旧版落 !res.ok ⇒ 401 upstream_error，诱导 agent 当上游故障重试扣费。
+    if (missingAccount) throw Object.assign(new Error(`作歌账号 ID 不被上游接受（code ${code}）：请用「浏览器登录」重新导入（同时抓 token 和 accountId）`), { status: 400, code: CODES.missingAccount })
     // 429 的 Retry-After 要一路带到 errorResponse，否则宿主只能自己指数退避
     const ra = Number(res.headers.get("retry-after"))
     const retryAfter = Number.isFinite(ra) && ra > 0 ? ra : undefined
@@ -259,8 +262,11 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
       const ms = wafCooldownRemaining() || noteWafHit()
       throw Object.assign(new Error(wafMessage(ms)), { status: 429, retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
     }
-    const { doc, ok, expired, code } = await parseMb(res)
+    const { doc, ok, expired, missingAccount, code } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
+    // 第十九轮：与报价轮同口径——401+X-Account-Id 文案是账号 ID 配置问题（400），
+    // 不是「没返回任务对象」的 502。旧版会落 task=null ⇒ 502，诱导宿主重试扣费请求。
+    if (missingAccount) throw Object.assign(new Error(`作歌账号 ID 不被上游接受（code ${code}）：请用「浏览器登录」重新导入（同时抓 token 和 accountId）`), { status: 400, code: CODES.missingAccount })
     // 0.2.16：纯 429/5xx JSON 信封不再一律归 502「没返回任务对象」——
     // 429 带 Retry-After 透传（宿主可精确冷却），5xx 归 502 但保留上游状态码信息。
     if (res.status === 429) {

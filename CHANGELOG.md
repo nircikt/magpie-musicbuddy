@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.34 — 第十九轮全面自检（跨路径口径漂移：audio 漏 missingAccount 分流）
+
+第十九轮定向审查跨路径实现漂移（chat vs audio 的 WAF/parseMb/429/RA/超时/取消/signIn/RUN_ERROR 口径）、四缓存生命周期对齐、错误出口对齐，外加 browser-login CDP 链与 scripts/CLI。修 1 处真 bug，其余 12 大项穷举排除：
+
+- **P1 audio 漏 missingAccount 分流（跨路径漂移）**：audio 报价轮与轮询只解构 `{doc,ok,expired,code}`，漏 `missingAccount`。同一上游响应（401+「X-Account-Id 必须为正整数」），chat 报 **400 invalid_request+「浏览器登录重新导入」指引**，audio 报价轮报 **401 upstream_error 无指引**、轮询报 **502「没返回任务对象」**——诱导 agent 当上游故障重试扣费请求。与第十八轮「audio 漏 chat post-FIN 守卫」同族。修复：两处补 missingAccount 分流，抛 `{status:400,code:CODES.missingAccount}`+中文重新导入指引，signIn 保持 kept（不标 expired 让用户反复重登）。
+
+穷举排除：WAF 双记/漏记（audio 经 loader.fetch 命中 WAF 单记冷却≈30000ms，`wafCooldownRemaining()||noteWafHit()` 出口已记则只读）；429 Retry-After 三路径（audio chat-turn ra=12→12/120→60/-5/0/abc/HTTP-date/缺失→5，poll 缺省→60，chat 缺省→60，均合法退避值；chat 数字串只走数字分支不被 Date.parse 误解析，audio 不用 Date.parse；cap chat60/audio60 一致）；TimeoutError/AbortError（audio TimeoutError→504、用户取消→499，与 chat fromNetworkError 同口径）；signIn expired（audio 200+090001→401 session_expired+signIn expired 与 chat 一致）；RUN_ERROR 分类（同一 safety_revoke 事件 chat json/chat stream/audio 三口径均 400 audit_blocked，codeOfRunError 参数一致）；retryAfter cap（chat min60/audio 出口 min60 一致）；四缓存生命周期（thread LRU500 命中续期重排淘汰队头、串话 accA/sX vs accB/sX 隔离、forgetAccount 四缓存全清且他账号保留+authEpoch bump、pending 守卫+代际守卫 3 increment 点齐全）；错误出口（未知 code→502、status 优先 499、signIn header kept、errorFrame 未知→504、redact≥8 遮蔽<8 跳过、codeOfRunError 全矩阵、429 出口必带 retry-after）；browser-login CDP 链（本地挂死 HTTP 服务器 TCP 通 WS 不升级 cdpOpen 808ms rejected 不永久挂起、settle 守卫、cleanup taskkill /T、进程秒退检测）；scripts CLI 异常路径（version check/bump 非法 kind/未知命令/notes 抽正文、contract-diff 无 exe rc=2 干净报错）；manifest/CI 一致性（icon PNG dataURL、显示名三处一致、providers 字段、CI node24 跑 test+check+version check、release tag 版本一致校验）。
+
+测试 291 → 293（+2 永久回归锁）。check.mjs 全绿。真机（0.2.33 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 6/6（复合 & 闸门、你好纯问候不路由走上游）、流式 sanity finish=stop [DONE] charged_points=2 settled usage 26422、quota 自洽（125+10761=10886）+ actions 恰为 4 按钮。口径说明：audio missingAccount 修复对「本地 accountId 非空但上游不认」场景的防御性对齐（作歌端点因扣费禁打未现网直接实测，但与 chat 路径已证的 missingAccount 分流同口径，且无论如何扣费安全——401/502 误分类→400 只消除误报故障重试不漏判真失败）。另记录宿主侧观察：`magpie quota musicbuddy --json` 冷态首调偶发返回宿主通用 balance 空卡片（kind=balance error="not configured · no balance endpoint known for it" windows=[]），二次调用即恢复 subscription 完整数据——文案归属 magpie 宿主 CLI（D:\magpie\magpie.com，非插件源码/DSH checkout），全量 quota 与网关端点始终稳定，插件 usage hook 本身正确，属宿主 CLI 单 provider 查询缓存/路由行为非插件回归。十九轮后代码高度收敛，残余风险集中在 audio 与 chat 的口径对齐缝隙。
+
 ## 0.2.33 — 第十八轮全面自检（作歌扣费门：晚到 RUN_ERROR 翻转已扣费轮 / 数组形确认卡误提交）
 
 第十八轮把剩余协议层做畸形输入全矩阵（audio 完整生命周期全 mock、errors 词表、parseAguiSSE 事件、waf 检测冷却、flattenContent 多模态降级），修 2 处真 bug（均在作歌扣费门），其余 40 项查证排除：

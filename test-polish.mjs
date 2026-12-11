@@ -2112,3 +2112,35 @@ test("code18: flattenContent audio 段丢弃不泄 base64；混合多模态降�
   const agui = openaiToAgui({ model: "m", messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data: "xxxx" } }] }] }, "th", "m")
   assert.ok(typeof agui.messages[0].content === "string" && agui.messages[0].content.length > 0, "audio-only content 给非空占位（线 8）")
 })
+
+// ─── 第十九轮代码猎查（code19）：跨路径口径漂移 ────────────────────────────────
+// 真 bug：audio 路径漏了 chat 路径已有的 missingAccount 分流。同一上游响应
+// （401 + X-Account-Id 文案），chat 报 400 invalid_request + 明确「重新导入」指引，
+// audio 旧版落 !res.ok ⇒ 401 upstream_error，会诱导 agent 当作上游故障重试扣费请求
+// （与第十八轮 audio 漏 post-FIN 守卫同族）。
+
+test("code19: 作歌报价轮 401+X-Account-Id 文案 ⇒ 400 invalid_request（与 chat 同口径）", async () => {
+  const mock = async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) return json({ code: "050001", message: "请求头 X-Account-Id 必须为正整数" }, 401)
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 400, "账号 ID 不被上游接受是 400 配置问题，不是 401/502 上游故障")
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.missingAccount, "code 与 chat 路径同口径（invalid_request）")
+  assert.match(doc.error.message, /浏览器登录.*重新导入/, "必须给明确的重新导入指引")
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept", "不得标 expired 让用户反复重登")
+})
+
+test("code19: 作歌轮询 401+X-Account-Id 文案 ⇒ 400 invalid_request（与报价轮同口径）", async () => {
+  const mock = c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "050001", message: "请求头 X-Account-Id 必须为正整数" }, 401)
+    throw new Error(`意外请求 ${u}`)
+  })
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 400, "轮询阶段同样按 missingAccount 归类，不落 502 任务对象缺失")
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.missingAccount)
+})
