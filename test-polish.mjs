@@ -1835,3 +1835,47 @@ test("code14: 重登清掉该账号全部模型目录键（旧 token 后缀键�
   modelCache.clear(); usageCache.clear(); dailyCache.clear(); threadCache.clear()
   epochMap.delete(acc)
 })
+
+test("code15: 空目录（ok 但 0 条 / 全条目被跳过）与失败同口径回退，不交未标记静态表覆盖好目录", async () => {
+  const modelCache = globalThis.__mbModelCache
+  const FB = Symbol.for("magpie.fellBack")
+  const FBW = Symbol.for("magpie.fellBackWhy")
+  const acc = "9151515"
+  const auth = { access: "token:emptycat-tok15", metadata: { token: "emptycat-tok15", accountId: acc } }
+  const given = { models: { kept: { id: "kept", name: "上一份好目录" } } }
+  let calls = 0
+  let mode = "empty"
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async () => {
+    calls++
+    if (mode === "empty") return json({ code: "0", ok: true, models: [] })
+    if (mode === "skipped") return json({ code: "0", ok: true, models: [{ id: "x", category: "video" }, { id: "__proto__", category: "text" }] })
+    return json({ code: "0", ok: true, models: [{ id: "real-text", label: "真模型", category: "text", costMultiplier: 1 }] })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    modelCache.clear()
+    // ① ok:true 但 models:[] —— 旧版返回未标记静态表当成功，覆盖 given.models（第十五轮真 bug）
+    const out1 = await p.provider.models(given, { auth })
+    assert.equal(out1, given.models, "空目录必须原样交回 given.models，不得交新造静态表")
+    assert.equal(out1[FB], true, "空目录回退必须带 fellBack 标记")
+    assert.match(String(out1[FBW]), /为空/)
+    // ② 失败短 TTL：30s 内连续调用吃缓存，不反复打上游
+    const out2 = await p.provider.models(given, { auth })
+    assert.equal(calls, 1, "空目录回退按失败短 TTL 缓存，不每次打上游")
+    assert.equal(out2, out1)
+    // ③ refresh:true 绕过失败缓存
+    await p.provider.models(given, { auth, refresh: true })
+    assert.equal(calls, 2, "refresh:true 必须绕过空目录失败缓存")
+    // ④ 全条目被跳过（未知类目 + 原型名 id）→ 同样空 → 同样回退
+    modelCache.clear(); mode = "skipped"; calls = 0
+    const out3 = await p.provider.models(given, { auth })
+    assert.equal(out3, given.models, "全跳过 resulting 空目录同样原样回退")
+    assert.equal(out3[FB], true)
+    // ⑤ 对照：非空动态目录原样返回，不带 fellBack（不误伤正常路径）
+    modelCache.clear(); mode = "real"; calls = 0
+    const out4 = await p.provider.models(given, { auth })
+    assert.ok(out4["real-text"], "非空动态目录必须含上游真模型")
+    assert.notEqual(out4, given.models, "非空目录不是回退，不交 given.models")
+    assert.equal(out4[FB], undefined, "正常动态目录不得带 fellBack 标记")
+  })))
+  modelCache.clear()
+})

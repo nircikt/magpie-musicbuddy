@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.29 — 第十五轮全面自检（空目录未标记回退顶掉好目录 / 集成接缝与卫生 sweep）
+
+第十五轮扫剩余集成接缝（action 包装器、threadFor conversationKey 哈希、loadModels fellBack/refresh 旁路、handleChat 钩子时序并发）+ 代码卫生 sweep，修 1 处真 bug，查证 1 处宿主侧集成缺口（留 UX 决策），其余穷举排除：
+
+- **P2 空目录未标记回退**：loadModels 返回 `ok:true models:[]`（或全条目被跳过：未知类目/原型名 id）时，旧版 `Object.keys(models).length ? models : snapshotModels()` 返回新造静态表、无 fellBack 标记、按成功 TTL 缓存 60s，顶掉宿主上一份好目录且不自恢复（对照：throw 失败路径正确交回 given.models+标记）。修复：空目录与 catch 失败路径同口径——`given?.models ?? snapshotModels()` + fellBack/fellBackWhy 标记 + failed:true 短 TTL + pending 写回守卫；非空动态目录原样返回不变。修前空目录 out===given.models?false/fellBack undefined → 修后 true/true。
+- **宿主侧集成缺口（留 UX 决策，未擅改）**：usage 声明 7 按钮，宿主 actionsOf `if(out.length>=4)break` 只留前 4（points/invite/hotspot/works），messages/prices/referral-claim 永不可达（GUI 卡片+CLI actionOf 同门禁，契约 snapshot:6228/6248 + skill contract.md:140「最多前 4 个」双源）。0.2.0 CHANGELOG 宣称的 5 新按钮实际只 2 个生效。保留哪 4 个/是否合并属 UX 取舍，待用户定夺。
+
+穷举排除：action 原型链 id（宿主先校验 id∈本次声明集才调 action，ACTION_ID 正则排除大写 toString/constructor，__proto__ 未声明宿主先 throw，信任边界=宿主非上游，与十三轮上游原型名 id 不同）；未知 action→「未知按钮」、claim 仅手点 2 POST 无 bind/无自动轮询/signal 透传/WAF 冷却闸门、并发各调用独立无共享态；threadFor reminder-first 兜底键（宿主 reminder 恒追加末尾首条 user 恒真实原话不可达，陷阱 #105）、空消息每次新建文档化退化、同首条撞 thread 有意取舍、h*31 int32 无浮点损（max~6.6e10<2^53）；handleChat 九钩子并发（getAuth 恢复→threadFor 登记间全同步 routeLocalAction/localPersonaAnswer 均 sync 无 await 交错点、epoch+pending 双守卫覆盖第七轮实证竞态、up2 非 2xx 体 cancel）、empty-stable 纠偏死写（有界死写 LRU500+TTL30min 淘汰无串话无泄漏）；卫生 sweep（src/index 零 TODO/FIXME/HACK/XXX/debugger，console.log 仅 scripts/ CLI 正常输出，P_RUN_STREAM/MAX_UPSTREAM_TOOLS 导入为事实记录保留）。
+
+测试 278 → 279（+1）。check.mjs 全绿。真机（0.2.28 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 5/5、流式 sanity finish=stop [DONE] charged_points=1 billing_status=settled usage 26418、quota 自洽（101+10785=10886）。
+
 ## 0.2.28 — 第十四轮全面自检（重登模型缓存旧键泄漏 / audioModelEntry 非字符串 id 崩目录）
 
 第十四轮扫剩余共享 helper 与构造器（mbFetch/mbHeaders 头注入、familyOf/categoryTag/modelEntry/audioModelEntry 构造矩阵、flattenContent 全变体、错误映射函数、auth 生命周期），修 2 处真 bug，约 50 项穷举排除：

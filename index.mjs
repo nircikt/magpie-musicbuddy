@@ -709,11 +709,21 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const pending = (async () => {
           try {
             const models = await loadModels(creds.token, creds.accountId, upstreamFetch, signal)
-            const out = Object.keys(models).length ? models : snapshotModels()
+            // 空目录（ok 但 0 条，或全部条目被跳过：未知类目 / 原型名 id）与拉取失败同口径回退。
+            // ⚠ 绝不交一张新造静态表当真实目录——宿主会拿它顶掉上一份好目录且不自恢复（契约 fellBack，
+            //   与下方 catch 分支同款）。第十五轮：旧版 `Object.keys(models).length ? models : snapshotModels()`
+            //   把空目录当成功，返回未标记静态表并按成功 TTL 缓存 60s，覆盖 good catalog（探针实证）。
+            if (!Object.keys(models).length) {
+              const fallback = given?.models ?? snapshotModels()
+              try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
+              try { fallback[Symbol.for("magpie.fellBackWhy")] = "MusicBuddy 模型目录为空（上游返回 0 条可用模型）" } catch {}
+              if (modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models: fallback, failed: true })
+              return fallback
+            }
             // ⚠ 重登（forgetAccount）可能已在途时清掉本 key：只有本 pending 仍是登记的那个才写回，
             //   否则旧登录时代的目录/兜底会顶掉重登后的新鲜读取（第七轮实证竞态，与 threadFor 同款守卫）
-            if (modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models: out })
-            return out
+            if (modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models })
+            return models
           } catch (e) {
             if (e?.signIn === "expired") {
               // 只删自己登记的那个 pending：重登后新调用可能已登记新 pending，误删会让并发去重失效
