@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.25 — 第十一轮全面自检（pending 冻结价误入账 / 终态后无限 drain / verifyToken 错误信封误通过 / missingAccount 正则越界）
+
+第十一轮聚焦第十轮流式改动引入的新接缝 + 最后薄面（credential 鲁棒性、browser-login 忠实 CDP mock、constants 漂移），修 4 项有 mock 实证的真 bug：
+
+- **P2 pending 冻结价误入真实账本**：终态后上游 stall（只到 pending 未到 settled）时 settleBilling 把 pending 冻结估价（300）当真实扣分记账，与第十轮「别把冻结当真实扣分」意图冲突。改为 **settled-only 入账，流式/非流式两路径统一**（billing.status==='settled' 才 recordBilling；只有 pending 时 usage 帧照实显示 charged_points/billing_status=pending 供对账，但账本增量 0）。settled 真值与 pending→settled 升级增量记账不变。
+- **P2 终态后无限 CUSTOM drain 挂死**：第十轮终态后继续 drain，CUSTOM 计费/context 帧续 idle 看门狗，若上游发 FIN 后持续发 CUSTOM 永不关流则无限挂起（chat 流原无本地总时长上限，仅靠宿主 fetch 180s signal，宿主吞 signal 时无兜底）。新增**流式固定终态 drain 窗口**：首个 RUN_FINISHED 起固定 45s（SSE_BODY_IDLE_MS，不被 CUSTOM/重复 FIN 续期），与 idle 看门狗取先到，到点按成功收口（保留晚到 settled 正常 ms 级到达，封死无限 drain）。非流式不启用（维持原 idle+fetch 总超时）。
+- **P2 verifyToken 错误信封带 data 误通过**：`!p.ok && !p.doc?.data` 让「HTTP 200 错误信封但带 data 字段」误判 ok:true。删掉用 data 绕过业务失败的条件，按 bizCode/success 判成功（200/403/500 下 code:090013+data 全返回失败）。
+- **P3 missingAccount 正则越界**：`account.?id` 命中 "account identity invalid"（"account id" 前缀），把账号真 401 误归请求头错误（用户反复查头而非重登）。加英文单词边界排除 identity/subaccount/zid，保留 X-Account-Id/账号 ID/account id 精确提示。
+
+第十轮 post-FIN drain 其余接缝查证排除：FIN 后用户 AbortError 按成功收口（旧 FIN即收口语义延续）、settleBilling 双记 recorded 守卫有效、FIN 后 RUN_ERROR/晚正文忽略符合设计。browser-login 忠实 CDP mock（本地 HTTP+WS 握手/掩码帧服务器+VM 执行源码原始 Runtime.evaluate 表达式）6 组多账号/备用 key/错配 token/坏 JSON/负 account/空存储全绿、browserTokenLogin 全链 cleanup 确认（生产路径是 page WS 直连，无 Target.createTarget/attachToTarget）；CLIENT_VERSION 与存档前端 bundle 一致（20261204T111152301Z）、10 条模型五模态布尔/tool_call 双路径/limit.context 一致。usage estimated:true 恒置（completion_tokens 估算标注，与 billing_status 不矛盾）排除。
+
+测试 246 → 258（+12）。check.mjs 全绿。真机（0.2.24 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 6/6、流式 sanity finish=stop [DONE] charged_points=1 billing_status=settled usage 26372、quota 自洽（87+10799=10886）。
+
 ## 0.2.24 — 第十轮全面自检（流式终态后晚到 settled 漏记 —— 第九轮「零风险」的漏网边界）
 
 第十轮硬复验第九轮修复（用户点到「零风险收敛」留观项）：preferBilling 取舍矩阵 24 组穷举全合前端 tTe、COMPLETE_TASK_STATES 同源、isReminderMessage index/agui 同引用同语义——这三处确为零风险，但发现**第九轮漏网边界在「读取窗口」而非「取舍逻辑」**，已修：

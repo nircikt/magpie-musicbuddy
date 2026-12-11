@@ -361,7 +361,7 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
  * ③ **结尾没有 \n\n**。上游正常结束但最后一帧没补空行时，那帧不能被丢掉。
  *    旧代码只在 buf.trim() 时处理，用 \n 结尾的合法帧会漏。
  */
-export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = {}) {
+export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0 } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
   // 大帧优化：未成帧文本只 append 进数组，见到 \n\n 才 join 一次。
@@ -376,6 +376,19 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
   // 上游挂死但持续发心跳的流永远不会触发 —— 那正是看门狗该抓的情况。
   let timer = null
   let idle = null
+  // 流式成功终态后的固定 drain 上限：CUSTOM 可续 idle，但不延长本时钟。
+  // 上游/宿主忽略 fetch AbortSignal 时也保证收口；非流式默认不启用此选项。
+  let terminalTimer = null
+  let terminalDrain = null
+  const armTerminalDrain = (ev) => {
+    if (!(terminalDrainMs > 0) || terminalDrain || ev?.type !== "RUN_FINISHED") return
+    terminalDrain = new Promise((_, reject) => {
+      terminalTimer = setTimeout(() => reject(Object.assign(
+        new Error("成功终态后的计费流等待已结束"), { terminalDrain: true },
+      )), terminalDrainMs)
+    })
+    terminalDrain.catch(() => {})
+  }
   const armIdle = () => {
     if (!(idleMs > 0)) return
     clearTimeout(timer)
@@ -439,9 +452,10 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
 
   try {
     while (true) {
-      const { done, value } = idleMs > 0
-        ? await Promise.race([reader.read(), idle])
-        : await reader.read()
+      const waits = [reader.read()]
+      if (idle) waits.push(idle)
+      if (terminalDrain) waits.push(terminalDrain)
+      const { done, value } = await Promise.race(waits)
       if (done) break
 
       // stream 模式：中文一个字符 3 字节，可能被切在两个 chunk 之间
@@ -452,7 +466,7 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
         const ev = decodeFrame(part)
         if (ev === null) continue
         sawData = true
-        if (ev !== undefined) yield ev
+        if (ev !== undefined) { armTerminalDrain(ev); yield ev }
       }
       if (sawData) armIdle()
     }
@@ -469,6 +483,7 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS } = 
     }
   } finally {
     clearTimeout(timer)
+    clearTimeout(terminalTimer)
     // RUN_ERROR / RUN_FINISHED 让调用方提前 break 时上游连接还开着 ——
     // 不取消就是一条半开连接，上游继续算、继续扣积分。
     try { await reader.cancel() } catch {}
@@ -504,10 +519,10 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       // 真实扣分来自 run_billing_summary（settled 优先）
       let billing = null
       // 一轮只记一次账：pending→settled 是同一轮的两个快照，累加会双倍（M2）。
-      // 终态时按差额补记（settled 覆盖 pending 时只记增量）。
+      // 只有 settled 是真实扣分；pending 仅在 usage 展示冻结估价，不入账。
       let recorded = 0
       const settleBilling = () => {
-        if (billing && billing.points !== recorded) {
+        if (billing?.status === "settled" && billing.points !== recorded) {
           recordBilling(sessionID, billing.points - recorded, model)
           recorded = billing.points
         }
@@ -554,7 +569,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         controller.enqueue(enc.encode(sseFrame(errorFrame(message, code, { status }))))
       }
       try {
-        for await (const ev of parseAguiSSE(upstream.body)) {
+        for await (const ev of parseAguiSSE(upstream.body, { terminalDrainMs: SSE_BODY_IDLE_MS })) {
           const t = ev?.type
           if (t === "CUSTOM") {
             // 平台自报的账单与上下文用量（实测事件名）。
@@ -738,7 +753,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   let billing = null
   let recorded = 0
   const settleBilling = () => {
-    if (billing && billing.points !== recorded) {
+    if (billing?.status === "settled" && billing.points !== recorded) {
       recordBilling(sessionID, billing.points - recorded, model)
       recorded = billing.points
     }

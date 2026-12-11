@@ -102,7 +102,7 @@ export async function parseMb(res) {
   //   · 缺/错 X-Account-Id → missingAccount（请求头问题，重登也修不好，
   //     因为新登录拿到的 token 一样缺这个头）
   // 上游报错有中英文两种写法，正则两样都认（「账号 ID」/ "X-Account-Id"）
-  const missingAccount = res.status === 401 && /x-account-id|账号\s*id|account.?id/i.test(message)
+  const missingAccount = res.status === 401 && /\bx-account-id\b|账号\s*id\b|\baccount[\s_-]?id\b/i.test(message)
   // 登录失效业务码（login-re 实测集合，真源 errors.mjs）：100007 / 040003 / 090001；HTTP401 同义
   const expired = !missingAccount &&
     (EXPIRED_CODES.includes(code) || res.status === 401)
@@ -161,7 +161,7 @@ export async function verifyToken(token, accountId = "", fetchImpl, signal) {
       return { ok: false, reason: `账号 ID 不被上游接受：X-Account-Id 必须是这个 token 对应的正整数 accountId（上游原话：${p.message.slice(0, 80)}）` }
     }
     if (p.expired) return { ok: false, reason: `登录失效（code ${p.code}）` }
-    if (!p.ok && !p.doc?.data) {
+    if (!p.ok) {
       return { ok: false, reason: `账号 ID 校验失败（code ${p.code}）：${p.message.slice(0, 120)}` }
     }
   } catch (e) {

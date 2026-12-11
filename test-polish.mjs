@@ -4,7 +4,13 @@
 //       ④ 浏览器工具候选名 ⑤ 倍率回落与标价文案 ⑥ 死代码/单一真源
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, existsSync } from "node:fs"
+import http from "node:http"
+import { createHash } from "node:crypto"
+import { EventEmitter } from "node:events"
+import childProcess from "node:child_process"
+import { syncBuiltinESMExports } from "node:module"
+import { runInNewContext } from "node:vm"
 import * as C from "./src/constants.mjs"
 import * as E from "./src/errors.mjs"
 import { mbFetch, parseMb, verifyToken } from "./src/credential.mjs"
@@ -14,7 +20,7 @@ import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream, parseAguiSSE, openaiToAgui } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { browserTokenLogin, cdpToken, _internal as blInternal } from "./src/browser-login.mjs"
@@ -1152,4 +1158,248 @@ test("code8: 纠偏重试在途时经 auth.import 重登 ⇒ 代际递增，旧 
     assert.ok(!threadCache.has("9\u0000c8-import-epoch"), "重试的 threadSet 不得把旧 token 建的 thread 写回")
   })))
   threadCache.clear()
+})
+
+// 第十一轮：全部直接调用真实源码，计时器仅压缩 45 秒看门狗。
+const c11Frame = (ev) => new TextEncoder().encode(`data: ${JSON.stringify(ev)}\n\n`)
+async function c11FastIdle(fn) {
+  const original = globalThis.setTimeout
+  globalThis.setTimeout = (f, ms, ...args) => original(f, ms === C.SSE_BODY_IDLE_MS ? 50 : ms, ...args)
+  try { return await fn() } finally { globalThis.setTimeout = original }
+}
+
+test("code11: FIN 后 stall 成功收口，pending 仅显示且不记真实扣费", async () => {
+  const before = billingSnapshot()
+  let canceled = 0
+  const upstream = new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(c11Frame({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 300, status: "pending" } }))
+      c.enqueue(c11Frame({ type: "RUN_FINISHED" }))
+    }, cancel() { canceled++ },
+  }))
+  const out = await c11FastIdle(() => translateAguiStream(upstream, { model: "m" }).text())
+  assert.match(out, /"billing_status":"pending"/)
+  assert.match(out, /data: \[DONE\]/)
+  assert.doesNotMatch(out, /"error":/)
+  assert.equal(canceled, 1)
+  assert.equal(billingSnapshot().total - before.total, 0, "冻结估价不是实际扣费")
+})
+
+test("code11: pending-only 流尽双路径不入账，usage 保留估价", async () => {
+  for (const translate of [translateAguiStream, translateAguiJson]) {
+    const before = billingSnapshot()
+    const upstream = new Response(new ReadableStream({ start(c) {
+      c.enqueue(c11Frame({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 300, status: "pending" } }))
+      c.enqueue(c11Frame({ type: "RUN_FINISHED" })); c.close()
+    } }))
+    const out = await (await translate(upstream, { model: "m" })).text()
+    assert.match(out, /"billing_status":"pending"/)
+    assert.match(out, /"charged_points":300/)
+    assert.equal(billingSnapshot().total - before.total, 0)
+    assert.equal(billingSnapshot().runs - before.runs, 0)
+  }
+})
+
+test("code11: FIN 后持续 CUSTOM context 帧也有非续期 drain 上限", async () => {
+  let canceled = 0, interval
+  const upstream = new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(c11Frame({ type: "RUN_FINISHED" }))
+      interval = setInterval(() => c.enqueue(c11Frame({ type: "CUSTOM", name: "context_usage_updated", value: { usedInputTokens: 10 } })), 30)
+    }, cancel() { clearInterval(interval); canceled++ },
+  }))
+  let watchdog
+  const out = await c11FastIdle(() => Promise.race([
+    translateAguiStream(upstream, { model: "m" }).text(),
+    new Promise((_, reject) => { watchdog = setTimeout(() => { clearInterval(interval); reject(new Error("持续 CUSTOM 超过 drain 上限")) }, 250) }),
+  ])).finally(() => clearTimeout(watchdog))
+  assert.match(out, /data: \[DONE\]/)
+  assert.equal(canceled, 1)
+})
+
+test("code11: FIN 后 AbortError 按已成功 run 收口，settled 只记一次", async () => {
+  const before = billingSnapshot()
+  const upstream = new Response(new ReadableStream({
+    start(c) {
+      c.enqueue(c11Frame({ type: "RUN_FINISHED" }))
+      c.enqueue(c11Frame({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 7, status: "settled" } }))
+      setTimeout(() => c.error(new DOMException("user stopped", "AbortError")), 10)
+    },
+  }))
+  const out = await translateAguiStream(upstream, { model: "m" }).text()
+  assert.match(out, /data: \[DONE\]/)
+  assert.doesNotMatch(out, /"error":/)
+  assert.equal(billingSnapshot().total - before.total, 7)
+  assert.equal(billingSnapshot().runs - before.runs, 1)
+})
+
+test("code11: FIN 后 RUN_ERROR 和正文不翻转已成功终态，晚到 settled 保留", async () => {
+  const events = [
+    { type: "TEXT_MESSAGE_CONTENT", delta: "ok" }, { type: "RUN_FINISHED" },
+    { type: "RUN_ERROR", code: "rate_limited", message: "late" },
+    { type: "TEXT_MESSAGE_CONTENT", delta: "bad-late" },
+    { type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 3, status: "settled" } },
+  ]
+  const out = await translateAguiStream(new Response(new ReadableStream({ start(c) { for (const e of events) c.enqueue(c11Frame(e)); c.close() } })), { model: "m" }).text()
+  assert.match(out, /"charged_points":3/)
+  assert.doesNotMatch(out, /bad-late|"error":/)
+  assert.match(out, /data: \[DONE\]/)
+})
+
+test("code11: verifyToken 错误信封带 data 也应校验失败", async () => {
+  for (const status of [200, 403, 500]) {
+    let calls = 0
+    const r = await verifyToken("mock-token", "42", async () => ++calls === 1
+      ? json({ code: "0", data: { accountId: 42 } })
+      : json({ code: "090013", message: "probe rejected", data: { availablePoints: 0 } }, status))
+    assert.equal(r.ok, false, `status ${status} 的失败信封不得被 data 绕过`)
+  }
+})
+
+test("code11: verifyToken 空输入与畸形响应均返回失败而不崩", async () => {
+  let calls = 0
+  assert.equal((await verifyToken("", "", async () => { calls++; throw new Error("unexpected") })).ok, false)
+  assert.equal(calls, 0)
+  for (const body of ["", "not-json", "null", "[]", "{}", '{"ok":true}']) {
+    const r = await verifyToken("mock-token", "", async () => new Response(body))
+    assert.equal(r.ok, false, body)
+  }
+})
+
+test("code11: 全目录双路径模态及上下文契约一致", () => {
+  for (const m of Object.values(C.staticModels())) {
+    const audio = C.isAudioModel(m.id)
+    assert.equal(m.limit.context, 1048576)
+    assert.equal(m.tool_call, !audio)
+    assert.equal(m.capabilities.toolcall, !audio)
+    for (const direction of ["input", "output"]) {
+      assert.deepEqual(Object.keys(m.capabilities[direction]).sort(), ["audio", "image", "pdf", "text", "video"])
+      for (const [key, value] of Object.entries(m.capabilities[direction])) {
+        assert.equal(typeof value, "boolean")
+        assert.equal(m.modalities[direction].includes(key), value)
+      }
+    }
+  }
+})
+
+test("code11: parseMb 畸形、非JSON、空值、expired 与账号边界矩阵", async () => {
+  for (const body of ["", "not-json", "null", "[]", "42", '"text"', "{}", '{"code":{}}']) {
+    const p = await parseMb(new Response(body))
+    assert.equal(p.ok, false); assert.equal(p.expired, false)
+  }
+  for (const code of E.EXPIRED_CODES) {
+    const p = await parseMb(json({ code, message: "未登录" }))
+    assert.equal(p.expired, true)
+  }
+  for (const message of ["X-Account-Id 必须为正整数", "账号 ID 错误", "account id required"]) {
+    const p = await parseMb(json({ message }, 401))
+    assert.equal(p.missingAccount, true); assert.equal(p.expired, false)
+  }
+  for (const message of ["account identity invalid", "subaccount id expired", "account zid expired"]) {
+    const p = await parseMb(json({ message }, 401))
+    assert.equal(p.missingAccount, false, message); assert.equal(p.expired, true)
+  }
+})
+
+// 本地原生 WS 服务器：真实 WebSocket 握手、掩码/分帧，VM 执行真实 Runtime.evaluate 表达式。
+function c11WsServer(storage, { error = false } = {}) {
+  const sockets = new Set(), methods = []
+  const server = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json")
+    res.end(JSON.stringify([{ type: "page", webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/page/mock` }]))
+  })
+  server.on("upgrade", (req, socket) => {
+    sockets.add(socket); socket.on("close", () => sockets.delete(socket))
+    const accept = createHash("sha1").update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64")
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    let pending = Buffer.alloc(0)
+    socket.on("data", (bytes) => {
+      pending = Buffer.concat([pending, bytes])
+      while (pending.length >= 2) {
+        const opcode = pending[0] & 15, masked = pending[1] & 128
+        let len = pending[1] & 127, off = 2
+        if (len === 126) { if (pending.length < 4) return; len = pending.readUInt16BE(2); off = 4 }
+        if (len === 127) { if (pending.length < 10) return; len = Number(pending.readBigUInt64BE(2)); off = 10 }
+        const maskOff = off; if (masked) off += 4
+        if (pending.length < off + len) return
+        const payload = Buffer.from(pending.subarray(off, off + len))
+        if (masked) for (let i = 0; i < len; i++) payload[i] ^= pending[maskOff + i % 4]
+        pending = pending.subarray(off + len)
+        if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return }
+        if (opcode !== 1) continue
+        const msg = JSON.parse(payload.toString()); methods.push(msg.method)
+        let response
+        if (error) response = { id: msg.id, error: { message: "mock CDP rejection" } }
+        else {
+          let value = true
+          if (msg.params.expression.includes("localStorage")) value = runInNewContext(msg.params.expression, {
+            localStorage: { getItem: (key) => storage[key] ?? null }, location: { href: C.ORIGIN + "/app" },
+          })
+          response = { id: msg.id, result: { result: { value } } }
+        }
+        const out = Buffer.from(JSON.stringify(response)), head = Buffer.alloc(out.length < 126 ? 2 : 4)
+        head[0] = 0x81
+        if (out.length < 126) head[1] = out.length
+        else { head[1] = 126; head.writeUInt16BE(out.length, 2) }
+        socket.write(Buffer.concat([head, out]))
+      }
+    })
+  })
+  return { server, methods, sockets, close: async () => { for (const socket of sockets) socket.destroy(); await new Promise((r) => server.close(r)) } }
+}
+
+test("code11: 真实本地 WS cdpOpen→cdpSend→cdpToken 多账号 key 忠实矩阵", async () => {
+  const matrices = [
+    [{ musicBuddyHeaderToken: "tok-A", "musicBuddyHeaderToken:account": '{"accountId":42,"token":"tok-A"}' }, "tok-A", "42"],
+    [{ "tme-header-token": "tok-B", "musicBuddyHeaderToken:account": '{"accountId":43,"token":"tok-B"}' }, "tok-B", "43"],
+    [{ musicBuddyHeaderToken: "tok-A", "tme-header-token": "tok-B", "musicBuddyHeaderToken:account": '{"accountId":43,"token":"tok-B"}' }, "tok-A", ""],
+    [{ musicBuddyHeaderToken: "tok-A", "musicBuddyHeaderToken:account": "not-json" }, "tok-A", ""],
+    [{ musicBuddyHeaderToken: "tok-A", "musicBuddyHeaderToken:account": '{"accountId":-1}' }, "tok-A", ""],
+    [{}, "", ""],
+  ]
+  for (const [storage, token, accountId] of matrices) {
+    const mock = c11WsServer(storage)
+    await new Promise((r) => mock.server.listen(0, "127.0.0.1", r))
+    try {
+      const result = await cdpToken(`ws://127.0.0.1:${mock.server.address().port}/devtools/page/mock`)
+      assert.deepEqual(result, { token, accountId, href: C.ORIGIN + "/app" })
+      assert.deepEqual(mock.methods, ["Runtime.evaluate"])
+    } finally { await mock.close() }
+  }
+})
+
+test("code11: 本地 WS CDP 错误信封快速失败并释放连接", async () => {
+  const mock = c11WsServer({}, { error: true })
+  await new Promise((r) => mock.server.listen(0, "127.0.0.1", r))
+  try {
+    await assert.rejects(() => cdpToken(`ws://127.0.0.1:${mock.server.address().port}/devtools/page/mock`), /mock CDP rejection/)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(mock.sockets.size, 0, "失败也发送 close 并释放本地 WS")
+  } finally { await mock.close() }
+})
+
+test("code11: browserTokenLogin 全链路本地 HTTP+WS 捕获及 cleanup", async () => {
+  const mock = c11WsServer({ musicBuddyHeaderToken: "tok-A", "musicBuddyHeaderToken:account": '{"accountId":42,"token":"tok-A"}' })
+  const oldSpawn = childProcess.spawn, oldExec = childProcess.execFileSync
+  let profile, killed = false
+  childProcess.spawn = (_path, args, options) => {
+    profile = args.find((x) => x.startsWith("--user-data-dir=")).split("=").slice(1).join("=")
+    const port = Number(args.find((x) => x.startsWith("--remote-debugging-port=")).split("=")[1])
+    assert.equal(options.env.NO_PROXY, "*")
+    mock.server.listen(port, "127.0.0.1")
+    const child = new EventEmitter(); child.pid = 123456789; child.kill = () => { killed = true }; return child
+  }
+  childProcess.execFileSync = () => { killed = true }
+  syncBuiltinESMExports()
+  try {
+    const out = await browserTokenLogin({ url: C.ORIGIN, timeoutMs: 3000, browser: { path: "mock-browser" }, onCapture: async (r) => {
+      assert.deepEqual(r, { token: "tok-A", accountId: "42", href: C.ORIGIN + "/app" })
+      return { done: true, result: "captured" }
+    } })
+    assert.deepEqual(out, { result: "captured" })
+    assert.equal(killed, true); assert.equal(existsSync(profile), false)
+    assert.equal(mock.methods.length, 4, "三个 banner + 一个 token evaluate")
+  } finally {
+    childProcess.spawn = oldSpawn; childProcess.execFileSync = oldExec; syncBuiltinESMExports(); await mock.close()
+  }
 })
