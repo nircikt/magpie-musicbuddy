@@ -20,7 +20,7 @@ import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels, flattenContent } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels, flattenContent, createSession } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { browserTokenLogin, cdpToken, _internal as blInternal } from "./src/browser-login.mjs"
@@ -2143,4 +2143,123 @@ test("code19: 作歌轮询 401+X-Account-Id 文案 ⇒ 400 invalid_request（与
   assert.equal(res.status, 400, "轮询阶段同样按 missingAccount 归类，不落 502 任务对象缺失")
   const doc = await res.json()
   assert.equal(doc.error.code, E.CODES.missingAccount)
+})
+
+// ─── 第二十轮代码猎查（code20）：剩余跨路径漂移 + agui fresh-eyes ──────────────
+// 真 bug（mock 实证，红绿见 _tmp_code20 探针）：
+//  ① createSession 漏 missingAccount 分流（第三处 parseMb 调用点，chat/audio 共用）：
+//     401+X-Account-Id 文案旧版落裸 Error 无 status/code ⇒ 上层 catch 吞成 502，
+//     chat/audio 均与已修的 /api/agui/chat（400）漂移。② 轮询 200 业务错误信封旧版
+//     报「没返回任务对象」丢 code/message；数组形 generation_task 旧版当 pending
+//     挂到 deadline 误报 504。③ chat 翻译层漏 TEXT_MESSAGE_CHUNK（audio 自 0.2.0
+//     已覆盖）：CHUNK-only 流静默翻成空正文正常 stop（A1 类静默失效）。④ daily 坏/缺
+//     occurredTime 的 object 项旧版当日界提前收口，漏计今日还谎报 truncated=false
+//     （第十三轮 null 洞同族残余）。
+
+test("code20: createSession 401+X-Account-Id 文案 ⇒ 抛 400 invalid_request+重新导入指引（signIn kept）", async () => {
+  let e = null
+  try {
+    await createSession("t", {}, "1", async (u) => String(u).endsWith("/api/agui/sessions/create")
+      ? json({ code: "050001", message: "请求头 X-Account-Id 必须为正整数" }, 401)
+      : (() => { throw new Error(`意外请求 ${u}`) })())
+  } catch (err) { e = err }
+  assert.equal(e?.status, 400)
+  assert.equal(e?.code, E.CODES.missingAccount)
+  assert.match(e.message, /浏览器登录.*重新导入/)
+  assert.notEqual(e?.signIn, "expired", "账号 ID 配置问题不得标 expired")
+  // 中文文案同口径
+  let e2 = null
+  try { await createSession("t", {}, "1", async () => json({ code: "050001", message: "账号 ID 错误" }, 401)) } catch (err) { e2 = err }
+  assert.equal(e2?.status, 400)
+  // 真过期 401 仍 expired（无回归）
+  let e3 = null
+  try { await createSession("t", {}, "1", async () => json({ code: "090001" }, 401)) } catch (err) { e3 = err }
+  assert.equal(e3?.signIn, "expired")
+})
+
+const chat20 = (mock) => withWaf(() => withInjectedFetch(mock, async () => {
+  const p = await MusicBuddyPlugin({})
+  const ld = await p.auth.loader(async () => ({ access: "token:tok20", metadata: { token: "tok20", accountId: "1" } }))
+  return ld.fetch("http://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m", stream: false, messages: U("解释一下量子纠缠是什么现象") }) })
+}))
+
+test("code20: handleChat session-create 401+账号文案 ⇒ 400（不再吞成 502），与 /api/agui/chat 同口径", async () => {
+  const res = await chat20(async (u) => {
+    if (String(u).endsWith("/api/agui/sessions/create")) return json({ code: "050001", message: "请求头 X-Account-Id 必须为正整数" }, 401)
+    throw new Error(`意外请求 ${u}`)
+  })
+  assert.equal(res.status, 400)
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.missingAccount)
+  assert.match(doc.error.message, /重新导入/)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("code20: handleAudioSpeech session-create 401+账号文案 ⇒ 400（不再吞成 502）", async () => {
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: async (u) => {
+    if (String(u).endsWith("/api/agui/sessions/create")) return json({ code: "050001", message: "请求头 X-Account-Id 必须为正整数" }, 401)
+    throw new Error(`意外请求 ${u}`)
+  } })
+  assert.equal(res.status, 400)
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.missingAccount)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("code20: 轮询 200 业务错误信封 ⇒ 502 带上游 code+message（不再误报「没返回任务对象」）", async () => {
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "050001", success: false, message: "系统繁忙，请稍后再试" })
+    throw new Error(`意外请求 ${u}`)
+  }) })
+  assert.equal(res.status, 502)
+  const doc = await res.json()
+  assert.match(doc.error.message, /050001/, "必须带上游业务码")
+  assert.match(doc.error.message, /系统繁忙/, "必须带上游 message")
+  assert.ok(!/没返回任务对象/.test(doc.error.message), "业务错误信封不是缺任务对象")
+})
+
+test("code20: 数组形 generation_task ⇒ 立即 502（不当 pending 挂到 deadline）；ok 但 task 缺失文案保留", async () => {
+  let polls = 0
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) { polls++; return json({ code: "0", generation_task: [] }) }
+    throw new Error(`意外请求 ${u}`)
+  }) })
+  assert.equal(res.status, 502)
+  assert.equal(polls, 1, "畸形任务对象须立即失败，不轮询到 deadline")
+  assert.match((await res.json()).error.message, /没返回任务对象/)
+  const r2 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: {} })
+    throw new Error(`意外请求 ${u}`)
+  }) })
+  assert.equal(r2.status, 502)
+  assert.match((await r2.json()).error.message, /没返回任务对象/)
+})
+
+test("code20: translateAguiStream CHUNK-only 渲染正文（不再静默空 stop）；同 messageId 通道去重；CONTENT 超集无回归", async () => {
+  const contentOf = (t) => t.split("\n\n").filter((f) => f.startsWith("data: ") && f.slice(6) !== "[DONE]").map((f) => JSON.parse(f.slice(6))).map((f) => f.choices?.[0]?.delta?.content ?? "").join("")
+  const only = c8Evs({ type: "TEXT_MESSAGE_CHUNK", delta: "块内容", messageId: "m1" }, { type: "RUN_FINISHED" })
+  assert.equal(contentOf(await translateAguiStream(c18Sse(only), { model: "m" }).text()), "块内容")
+  const mixed = c8Evs({ type: "TEXT_MESSAGE_CHUNK", delta: "块", messageId: "m1" }, { type: "TEXT_MESSAGE_CONTENT", delta: "内容", messageId: "m1" }, { type: "RUN_FINISHED" })
+  assert.equal(contentOf(await translateAguiStream(c18Sse(mixed), { model: "m" }).text()), "块", "首见 chunk 通道锁定，异通道 content 帧丢弃防双计")
+  const plain = c8Evs({ type: "TEXT_MESSAGE_CONTENT", delta: "你好", messageId: "m1" }, { type: "RUN_FINISHED" })
+  assert.equal(contentOf(await translateAguiStream(c18Sse(plain), { model: "m" }).text()), "你好", "CONTENT-only 行为不变")
+})
+
+test("code20: translateAguiJson CHUNK-only 聚合正文（不再空 content）", async () => {
+  const res = await translateAguiJson(c18Sse(c8Evs({ type: "TEXT_MESSAGE_CHUNK", delta: "块内容", messageId: "m1" }, { type: "RUN_FINISHED" })), { model: "m", sessionID: "c20" })
+  const doc = await res.json()
+  assert.equal(res.status, 200)
+  assert.equal(doc.choices[0].message.content, "块内容")
+})
+
+test("code20: daily 坏/缺 occurredTime 的 object 项当空洞跳过（不漏计今日/不谎报 truncated）；有效旧日期仍是日界", async () => {
+  const { r } = await dRun13([dPage13([dItem13(-2), { title: "t", pointDelta: -3, entryType: "DEDUCTION", occurredTime: "garbage" }, dItem13(-4)])])
+  assert.equal(r.spent, 6, "坏时间项跳过，但其后今日扣分必须继续数")
+  assert.equal(r.count, 2)
+  assert.equal(r.truncated, false)
+  const { r: r2 } = await dRun13([dPage13([dItem13(-2), { title: "t", pointDelta: -3, entryType: "DEDUCTION" }, dItem13(-4)])])
+  assert.equal(r2.spent, 6, "缺 occurredTime 同理跳过不当日界")
+  assert.equal(r2.truncated, false)
+  const { r: r3 } = await dRun13([dPage13([dItem13(-2), dItem13(-9, bjDay13(-86400_000))])])
+  assert.deepEqual(r3, { spent: 2, count: 1, pages: 1, truncated: false }, "有效旧日期仍是日界（无回归）")
 })

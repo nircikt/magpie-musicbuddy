@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.35 — 第二十轮全面自检（跨路径漂移收口：createSession 第三处 parseMb / 轮询业务信封 / CHUNK 通道 / daily 坏时间）
+
+第二十轮延续唯一还在产出真 bug 的方向——audio↔chat 跨路径漂移剩余缝隙，外加 agui 最复杂模块 fresh-eyes 与 daily-usage/credential 畸形矩阵。修 4 处真 bug（5 个修复点），其余穷举排除：
+
+- **P1 createSession 漏 missingAccount（第三处 parseMb 调用点）**：src/agui.mjs createSession 只解构 `{doc,ok,expired,code}`，漏 missingAccount。createSession 是 chat（threadFor）与 audio 共用的第一处 AG-UI 调用；accountId 存在但错/陈旧时上层预检（`!creds.accountId` 只挡空值）放行、在此撞 401+「X-Account-Id 必须为正整数」。旧版落 `!ok||!id` 抛裸 Error 无 status/code/signIn，handleChat catch 吞成 **502 upstream_error**、handleAudioSpeech 同样 502，诱导 agent 当上游故障重试（作歌路径更是扣费动作）。修复：createSession 补 missingAccount 分流抛 `{status:400,code:CODES.missingAccount}`+中文重新导入指引（signIn kept），handleChat catch 透传该 400/code（audio catch 已泛化透传 e.status/e.code 无需改）。与十八/十九轮 post-FIN 守卫、数组确认卡、报价轮/轮询 missingAccount 同族。
+- **P2 轮询 200 业务错误信封失实文案**：audio awaitGeneratedSong 在 200+`{code:050001,success:false,message}`（ok=false）时落 task=null ⇒ 502「generation-status 没返回任务对象」——文案失实（上游明明给了业务错误信封不是缺任务对象）且丢 code/message 无法诊断。修复：!ok 分支带上游 code+message（截 120）归 502，与 chat 非 SSE 分支（S1）/报价轮同口径。
+- **P3 数组形 generation_task 挂死**：ok=true 但 task=[]（数组也是 typeof "object"）被当 pending 轮询到 deadline（默认 10min）误报 504「超过 N 分钟仍未完成」，白占作歌请求槽。修复：加 `Array.isArray(task)` 守卫立即 502（与十八轮数组确认卡/歌曲同口径）。
+- **P4 chat CHUNK-only 流静默空答**：TEXT_MESSAGE_CHUNK 是 AG-UI 协议合法紧凑正文通道（前端 SDK transform 管线归一成 CONTENT 再 reduce），audio runChatTurn 自 0.2.0 已接受并按 messageId 锁通道去重；chat 翻译层（流式+非流式）此前只认 CONTENT，CHUNK-only 流静默翻成空正文的正常 stop（A1 类静默失效）。修复：两处补 CHUNK 接受+按 messageId 锁通道去重（异通道帧丢弃防双计、同通道续帧累加），与 audio 同口径。现网观测词汇恒为 CONTENT，此改动对真实流量是严格超集（CONTENT-only 行为不变）。
+- **P5 daily-usage 坏 occurredTime 谎报完整**：items 中畸形 occurredTime（缺失/短/非日期形）的对象项被当「翻到旧记录」⇒ hitOlder=true 提前收口，漏计其后今日条还谎报 truncated=false，违背本模块「不假装知道完整数字」契约（十三轮 null 洞同族残余）。修复：非日期形（长度<10 或不匹配 `^\d{4}-\d{2}-\d{2}`）当空洞跳过，只有真日期形旧记录才是日界；有效旧日期仍收口无回归。
+
+穷举排除：下载 WAF/HTML MIME 门（text/html WAF 页/JSON 错误信封/普通 HTML/空 body/403 兜底全 502、真 ID3/octet-stream 200、挂死流 504+取消上游、audioMime 5 签名正确）；agui 计费全矩阵（chargedPointsOf 非 CUSTOM/负/NaN/Inf/缺失→null、0/数字串 ok、updatedAt ISO→0；preferBilling pending→settled/晚到 pending 不回退/同态取新/乱序保旧/重复 settled 只记一次/上修 delta/下修终态真值/仅 pending 不入账；recordBilling 负/0/NaN/Inf 忽略）；parseAguiSSE 帧（多行 data/坏 JSON 跳过续帧/心跳空帧/[DONE]无空格/EOF 半帧/CRLF/裸 CR/跨 chunk UTF-8 与边界/心跳-only 空闲看门狗）；translateAguiStream 事件序（post-FIN RUN_ERROR 忽略/pre-FIN error 400/重复 FIN/晚到正文忽略/晚到 settled 吸收/截断 504/空流 504/RUN_STARTED·STATE·ACTIVITY·TOOL 忽略/REASONING+CONTENT）；daily-usage 畸形矩阵（isToday 时区日界/null 非对象洞跳过/pointDelta 缺 NaN null 跳过/GRANT 正分跳过空类型负分计 REFUND 跳过/5×100 截断/dailyUsageWindow NaN 非有限负双 0）；credential parseMb/verifyToken 全矩阵（200 成功变体/错误信封/失效码/账号文案 status 门/401 中英文账号变体/401 无文案 expired/401 失效码+账号文案 missing 优先/401 HTML/403/200 HTML/空/非 JSON/正则边界/EXPIRED_CODES 单一真源/verifyToken 各态/credsOf/mbHeaders）；loadModels 第四处 parseMb 也缺 missingAccount 但调用方 models 钩子 catch→fellBack 静态目录+fellBackWhy（无 Response status/code 契约）属设计内降级消息仍带 code 可诊断（排除）。
+
+测试 293 → 301（+8 永久回归锁）。check.mjs 全绿。真机（0.2.34 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 5/5、流式 sanity finish=stop [DONE] charged_points=1 settled usage 26597、quota 自洽（127+10759=10886）+ actions 恰为 4 按钮。口径说明：createSession/轮询/数组 task/daily 坏时间四处对畸形序列的防御性对齐（作歌端点因扣费禁打、上游 items 恒带合法 occurredTime、现网 CHUNK 未观测，均未现网直接实测，但与已证同族路径同口径且扣费安全/不谎报）；CHUNK 是协议合法事件的严格超集对齐，对真实 CONTENT 流量零行为变化。残留设计取舍：CDN 以 content-type:audio/mpeg 回 HTML 字节时 ct 信任优先于 sniff 放行（需 CDN 主动误标，现网错误页均 text/html 或 application/json 全兜住，收紧有误拒 M4A 风险，未改）。二十轮后计费/SSE 帧/事件序/credential 四大矩阵穷举全绿，跨路径漂移缝隙已逐个补齐。
+
 ## 0.2.34 — 第十九轮全面自检（跨路径口径漂移：audio 漏 missingAccount 分流）
 
 第十九轮定向审查跨路径实现漂移（chat vs audio 的 WAF/parseMb/429/RA/超时/取消/signIn/RUN_ERROR 口径）、四缓存生命周期对齐、错误出口对齐，外加 browser-login CDP 链与 scripts/CLI。修 1 处真 bug，其余 12 大项穷举排除：

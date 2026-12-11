@@ -80,7 +80,14 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
       // 畸形空洞（null/非对象）跳过、不当日界：一个空洞不该让今日合计提前收口
       // 还谎报 truncated=false（第十三轮实证 [今天,null,今天] 只数到第一条）。
       if (!i || typeof i !== "object") continue
-      if (!isToday(i?.occurredTime)) { hitOlder = true; break }
+      // 第二十轮：畸形 occurredTime（缺失/短/非日期形）当空洞跳过，不当日界收口——
+      //   与第十三轮 null/非对象洞同口径。旧版把坏时间当「翻到旧记录」⇒ hitOlder=true
+      //   提前收口，漏计其后的今日条还谎报 truncated=false（违背本模块「不假装知道完整
+      //   数字」契约）。只有看起来是日期（YYYY-MM-DD 前缀，覆盖现网本地串与 ISO 变体）
+      //   的旧记录才是真日界。
+      const occurred = String(i?.occurredTime ?? "").trim()
+      if (occurred.length < 10 || !/^\d{4}-\d{2}-\d{2}/.test(occurred)) continue
+      if (!isToday(occurred)) { hitOlder = true; break }
       // ⚠ 只算 DEDUCTION（扣分）。这个列表里混着 GRANT（赠送，如首次登录 +10000），
       //   之前用 Math.abs 一律累加，把一个刚登录的新账号算成「今日消耗 9998」——
       //   用户看到的是一个根本不存在的高消耗。

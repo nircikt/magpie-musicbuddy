@@ -156,11 +156,20 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
     body: JSON.stringify(stateObj ?? {}),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
   })
-  const { doc, ok, expired, code } = await parseMb(res)
+  const { doc, ok, expired, missingAccount, code } = await parseMb(res)
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
     e.signIn = "expired"
     throw e
+  }
+  // 第二十轮：与 chat /api/agui/chat、audio 报价轮/轮询同口径——401+X-Account-Id 文案
+  //   是账号 ID 配置问题（400 invalid_request），不是上游故障。createSession 是 chat
+  //   （threadFor）与 audio 共用的第一处 AG-UI 调用：accountId 存在但错/陈旧时上层预检
+  //   放行、在此撞 401。旧版只解构 4 字段漏 missingAccount，落 !ok ⇒ 裸 Error 无
+  //   status/code ⇒ 上层 catch 吞成 502 upstream_error，诱导 agent 当上游故障重试
+  //   （作歌路径更是扣费动作）。signIn 保持 kept（重登修不好账号 ID 配置，别标 expired）。
+  if (missingAccount) {
+    throw Object.assign(new Error(`会话创建被拒：账号 ID 不被上游接受（code ${code}）。请用「浏览器登录」重新导入（同时抓 token 和 accountId）`), { status: 400, code: CODES.missingAccount })
   }
   const id = doc?.session?.id ?? doc?.data?.session?.id
   if (!ok || !id) {
@@ -525,6 +534,8 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       let sentRole = false
       let usedInput = 0
       let text = ""
+      // 正文通道去重（第二十轮）：同一 messageId 首见通道锁定，与 audio runChatTurn 同口径
+      const textChannels = new Map()
       // 真实扣分来自 run_billing_summary（settled 优先）
       let billing = null
       // 一轮只记一次账：pending→settled 是同一轮的两个快照，累加会双倍（M2）。
@@ -599,10 +610,22 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           }
           // RUN_FINISHED 之后只吸收计费/上下文；正文/错误/重复终态一律忽略（run 已成功收口）
           if (finished) continue
-          if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
-            sawContent = true
-            text += ev.delta
-            deltaFrame({ content: ev.delta })
+          if ((t === "TEXT_MESSAGE_CONTENT" || t === "TEXT_MESSAGE_CHUNK") && typeof ev.delta === "string") {
+            // 第二十轮：TEXT_MESSAGE_CHUNK 是 AG-UI 协议合法的紧凑正文通道（前端 SDK
+            //   transform 管线把它归一成 CONTENT 再 reduce）。audio runChatTurn 自 0.2.0
+            //   起就接受它并按 messageId 锁通道去重；chat 翻译层此前只认 CONTENT，
+            //   CHUNK-only 流会静默翻成空正文的正常 stop（A1 类静默失效）。这里与 audio
+            //   同口径补齐：异通道帧丢弃防双计，同通道续帧累加。现网观测词汇是 CONTENT，
+            //   此改动对真实流量是严格超集（CONTENT-only 行为不变）。
+            const messageId = String(ev?.messageId ?? "")
+            const channel = t === "TEXT_MESSAGE_CHUNK" ? "chunk" : "content"
+            const used = textChannels.get(messageId)
+            if (used === undefined || used === channel) {
+              textChannels.set(messageId, channel)
+              sawContent = true
+              text += ev.delta
+              deltaFrame({ content: ev.delta })
+            }
           } else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             text += ev.delta
             deltaFrame({ reasoning_content: ev.delta })
@@ -756,6 +779,7 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
 export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "" }) {
   let content = ""
   let reasoning = ""
+  const textChannels = new Map()   // 正文通道去重（第二十轮，与流式/audio 同口径）
   let error = null
   let usedInput = 0
   let finished = false
@@ -770,7 +794,13 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   try {
   for await (const ev of parseAguiSSE(upstream.body)) {
     const t = ev?.type
-    if (t === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") content += ev.delta
+    if ((t === "TEXT_MESSAGE_CONTENT" || t === "TEXT_MESSAGE_CHUNK") && typeof ev.delta === "string") {
+      // CHUNK 通道去重（第二十轮）：与 translateAguiStream / audio runChatTurn 同口径
+      const messageId = String(ev?.messageId ?? "")
+      const channel = t === "TEXT_MESSAGE_CHUNK" ? "chunk" : "content"
+      const used = textChannels.get(messageId)
+      if (used === undefined || used === channel) { textChannels.set(messageId, channel); content += ev.delta }
+    }
     else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
     else if (t === "RUN_ERROR") error = { message: ev.message || ev.code || "上游运行错误", code: codeOfRunError(ev.code, ev.message) }
     else if (t === "RUN_FINISHED") finished = true

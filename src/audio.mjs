@@ -262,7 +262,7 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
       const ms = wafCooldownRemaining() || noteWafHit()
       throw Object.assign(new Error(wafMessage(ms)), { status: 429, retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
     }
-    const { doc, ok, expired, missingAccount, code } = await parseMb(res)
+    const { doc, ok, expired, missingAccount, code, message } = await parseMb(res)
     if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
     // 第十九轮：与报价轮同口径——401+X-Account-Id 文案是账号 ID 配置问题（400），
     // 不是「没返回任务对象」的 502。旧版会落 task=null ⇒ 502，诱导宿主重试扣费请求。
@@ -274,8 +274,18 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
       throw Object.assign(new Error(`上游限流（HTTP 429，code ${code}）`), { status: 429, retryAfter: Math.max(1, ra) })
     }
     if (res.status >= 500) throw Object.assign(new Error(`上游 HTTP ${res.status}（code ${code}）`), { status: 502 })
-    const task = ok ? doc?.generation_task ?? doc?.data?.generation_task : null
-    if (!task || typeof task !== "object") throw Object.assign(new Error("generation-status 没返回任务对象"), { status: 502 })
+    // 第二十轮：200 + 业务错误信封（ok=false，如 {code:050001,success:false}）必须带上游
+    //   code/message 归类，与 chat 非 SSE 分支（S1）/报价轮同口径。旧版落 task=null ⇒
+    //   502「没返回任务对象」——文案失实（上游明明给了业务错误信封，不是缺任务对象），
+    //   且丢掉 code/message 无法诊断。
+    if (!ok) {
+      const why = code ? `code ${code}` : "未知"
+      throw Object.assign(new Error(`作歌轮询上游业务错误（${why}）${message ? `：${message.slice(0, 120)}` : ""}`), { status: 502 })
+    }
+    const task = doc?.generation_task ?? doc?.data?.generation_task
+    // 数组也是 typeof "object"，但不是合法任务对象（与第十八轮数组确认卡/歌曲同口径）：
+    //   放行会当 pending 轮询到 deadline（默认 10min）误报 504，白白占住作歌请求槽。
+    if (!task || typeof task !== "object" || Array.isArray(task)) throw Object.assign(new Error("generation-status 没返回任务对象"), { status: 502 })
     const outcome = generationOutcome(task)
     if (outcome.kind === "ready") return outcome.song
     if (outcome.kind === "failed") throw Object.assign(new Error(outcome.message), { status: 502 })

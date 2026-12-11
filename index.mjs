@@ -366,6 +366,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       if (e?.signIn === "expired") {
         return errorResponse(e.message, CODES.sessionExpired, { signIn: "expired" })
       }
+      // 第二十轮：createSession 已把 401+X-Account-Id 文案归一成 400 missingAccount，
+      //   这里必须透传该 status/code（与 /api/agui/chat 同响应同口径），不再吞成 502
+      //   upstream_error 诱导 agent 当上游故障重试。signIn 保持 kept（重登修不好它）。
+      if (e?.code === CODES.missingAccount && e?.status === 400) {
+        return errorResponse(e.message, CODES.missingAccount, { status: 400 })
+      }
       // ⚠ 不能退化去「不带 threadId 继续」：实测空 threadId 时上游回的是
       //   HTTP 200 + RUN_ERROR safety_revoke「当前内容生成异常，请调整后重新发起」——
       //   用户会以为是内容违规，改半天 prompt 也修不好。这里必须硬失败并说清原因。
