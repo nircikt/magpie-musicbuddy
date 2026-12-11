@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.28 — 第十四轮全面自检（重登模型缓存旧键泄漏 / audioModelEntry 非字符串 id 崩目录）
+
+第十四轮扫剩余共享 helper 与构造器（mbFetch/mbHeaders 头注入、familyOf/categoryTag/modelEntry/audioModelEntry 构造矩阵、flattenContent 全变体、错误映射函数、auth 生命周期），修 2 处真 bug，约 50 项穷举排除：
+
+- **P2 重登模型缓存旧键泄漏**：forgetAccount 只删新 token 键（acc|newLast8），旧 token 键永久残留——modelCache 无上限/无淘汰、旧键无人再读，随重登次数累积（内存泄漏），「重登缓存失效」对模型目录只做半。修复：按账号前缀全清 modelCache（与 threadCache 同款），在途 pending 写回守卫自然失效不写回陈旧目录；删无用 token 参数，persist/import 两调用点同步。修前 oldKeyStillThere:true → 修后 false；他账号不误删、epoch+1。
+- **P3 audioModelEntry 非字符串 id 崩目录**：id.startsWith 对数字 id 抛 TypeError → loadModels 一条畸形 music 条目崩整份动态目录（打成静态兜底）。与十三轮原型名 guard 同类残余。修复：String(id ?? "").startsWith（与 modelEntry/familyOf 同口径 String 防御）。现网目录 id 恒字符串 slug，属防御性硬化，红绿留证。
+
+穷举排除：mbFetch/mbHeaders（头注入齐全、缺 token 无鉴权头族、缺 accountId 无 X-Account-Id、数字 accountId→String、extra=null 安全、mbFetch 显式>__mbFetchImpl>fetch 动态求值；extra 异大小写双键唯一生产调用点同大小写不可达、token 含换行 verifyToken catch 不落库）；构造矩阵（五模态显式布尔、双路径 toolcall text true/audio false、limit.context 非 context、costMultiplier→rate 防御串/负/0/NaN、audio rate 回落 1、familyOf 精确 7+前缀剥 tokenhub+推不出不编、categoryTag 多类目去重/空/未知、static 10 条；familyOf/categoryTag 原型名继承读生产不可达——loadModels guard+类目过滤）；flattenContent（字符串/null/undefined/空数组/对象/数字/布尔、多段拼接、image/file 全 6 别名降级占位 base64 零上送、线 8 非空保证[空消息]兜底、system 同口径；audio 段静默丢弃 input.audio=false 闸门在前不可达）；错误映射（codeOfRunError/codeOfStatus/fromNetworkError 全输入域不炸、STATUS_OF 12 码全覆盖、signIn 透传、redact 边界、EXPIRED_CODES 单一真源；codeOfStatus 串输入生产调用点恒数字域外）；auth 生命周期（expires=0、credsOf 三级回退+顶层兼容、import 复合前缀端到端、refresh epoch+1 清 thread、三增量点 persist/import/refresh、多账号同 sessionID 不串 thread、缺 token 401 expired/缺 accountId 400 kept、纠偏在途重登 freshThread 不落缓存、usage 顶层 balance 串/窗口数字/钱包无 used/limit）。
+
+测试 276 → 278（+2）。check.mjs 全绿。真机（0.2.27 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 5/5、流式 sanity finish=stop [DONE] charged_points=2 billing_status=settled usage 26553、quota 自洽（98+10788=10886）。
+
 ## 0.2.27 — 第十三轮全面自检（chat 429 丢 Retry-After / 翻页畸形分值与空洞 / 目录原型名 id 崩溃 / insights null 变 0）
 
 第十三轮扫剩余薄面（模型目录解析、insights claim 并发幂等、daily-usage 翻页聚合、usage-cache inflight 竞态、errors 词表/retry-after），修 4 处真缺陷：

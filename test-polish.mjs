@@ -1780,3 +1780,58 @@ test("code13: errors 词表完整 / errorFrame status 优先 / redact 短值边�
   assert.equal(E.redact("token=abcd1234 end", ["abcd1234"]), "token=abcd…34 end")
   assert.equal(E.errorResponse("x").headers.get("x-magpie-sign-in"), "kept")
 })
+
+// 第十四轮：构造器非字符串 id 防御 + forgetAccount 模型键全清（实证见 _tmp_code14 探针 2.11/2.12/5.6b）
+
+test("code14: audioModelEntry 非字符串 id 不崩；目录里一条畸形 music 条目不拖垮整份", async () => {
+  // 构造器契约与 modelEntry/familyOf 对齐：String 防御。旧版 id.startsWith 对数字 id
+  // 抛 TypeError，loadModels 里一条畸形 music 条目就把整份动态目录打成静态兜底。
+  const m = C.audioModelEntry({ id: 123, name: "畸形作歌" })
+  assert.equal(m.family, "腾讯音乐")
+  assert.equal(m.capabilities.output.text, false)
+  assert.equal(C.audioModelEntry({ id: "mureka_9.5", name: "x" }).family, "Mureka")
+  const mock = async () => json({ code: "0", models: [
+    { id: "glm-5.3", label: "GLM", category: "text", costMultiplier: 0.6 },
+    { id: 123, label: "畸形作歌", category: "music", costMultiplier: 1 },
+  ] })
+  const models = await loadModels("tok", "1", mock)
+  assert.ok(models["glm-5.3"], "正常条目必须在")
+  assert.ok(models["123"], "畸形 music 条目降级保留，不崩整份目录")
+  assert.equal(models["123"].capabilities.output.text, false)
+})
+
+test("code14: 重登清掉该账号全部模型目录键（旧 token 后缀键不再永久残留），他账号键不误删", async () => {
+  const modelCache = globalThis.__mbModelCache
+  const usageCache = globalThis.__mbUsageCache
+  const dailyCache = globalThis.__mbDailyCache
+  const { threadCache } = _internal
+  const epochMap = globalThis.__mbAuthEpoch
+  modelCache.clear(); usageCache.clear(); dailyCache.clear(); threadCache.clear()
+  const acc = "999014", other = "999015"
+  const oldTok = "OLDTOK14aaaa1111", newTok = "NEWTOK14bbbb2222"
+  modelCache.set(`${acc}|${oldTok.slice(-8)}`, { at: Date.now(), models: { old: true } })
+  modelCache.set(`${acc}|${newTok.slice(-8)}`, { at: Date.now(), models: { cur: true } })
+  modelCache.set(`${other}|${oldTok.slice(-8)}`, { at: Date.now(), models: { keep: true } })
+  threadCache.set(`${acc}\u0000s`, { id: "t", at: Date.now() })
+  usageCache.set(acc, { at: Date.now(), ttl: 30000, value: {} })
+  dailyCache.set(`daily|${acc}`, { at: Date.now(), value: { spent: 1 } })
+  const e0 = epochMap.get(acc) ?? 0
+  await withInjectedFetch(async (u) => {
+    const url = String(u)
+    if (url.includes("/user/info")) return json({ code: "0", data: { accountId: Number(acc), displayName: "x" } })
+    return json({ code: "0", data: { availablePoints: 1 } })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const out = await p.auth.import(`${newTok}\t${acc}`)
+    assert.equal(out[0].type, "success")
+  })
+  assert.equal(modelCache.has(`${acc}|${oldTok.slice(-8)}`), false, "旧 token 键必须清（无淘汰机制，否则随重登次数累积）")
+  assert.equal(modelCache.has(`${acc}|${newTok.slice(-8)}`), false)
+  assert.equal(modelCache.has(`${other}|${oldTok.slice(-8)}`), true, "他账号键不误删")
+  assert.equal(threadCache.has(`${acc}\u0000s`), false)
+  assert.equal(usageCache.has(acc), false)
+  assert.equal(dailyCache.has(`daily|${acc}`), false)
+  assert.equal(epochMap.get(acc), e0 + 1)
+  modelCache.clear(); usageCache.clear(); dailyCache.clear(); threadCache.clear()
+  epochMap.delete(acc)
+})

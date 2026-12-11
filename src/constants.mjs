@@ -297,7 +297,9 @@ export function audioModelEntry({ id, name, costMultiplier }) {
     variants: {},
     category: "music",
     tag: "作歌 · 以上游报价为准（约 300 积分/首）",
-    family: id.startsWith("mureka") ? "Mureka" : "腾讯音乐",
+    // ⚠ 与 modelEntry/familyOf 同口径 String 防御（第十四轮）：目录里一条非字符串 id
+    //   的 music 条目（如数字）旧版在此抛 TypeError，loadModels 整份动态目录被打成静态兜底。
+    family: String(id ?? "").startsWith("mureka") ? "Mureka" : "腾讯音乐",
     // 倍率缺省回落 1：mureka_* 上游不带 costMultiplier 时别显示 0 倍率（0.2.13）
     rate: Number(costMultiplier) > 0 ? Number(costMultiplier) : 1,
   }

@@ -200,12 +200,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
   // 重登/换号后的缓存失效（persist 与 import 共用）：旧 thread 绑在旧会话上，
   // 旧额度是旧账号的数。thread 的键是 `${accountId}\u0000${sessionID}`，分隔符是 NUL。
-  const forgetAccount = (acc, token = "") => {
+  const forgetAccount = (acc) => {
     if (!acc) return
     // 代际 +1：在途的纠偏重试等异步写回据此放弃落缓存（第七轮）
     authEpoch.set(acc, (authEpoch.get(acc) ?? 0) + 1)
     for (const k of [...threadCache.keys()]) if (k.startsWith(`${acc}\u0000`)) threadCache.delete(k)
-    modelCache.delete(`${acc}|${String(token ?? "").slice(-8)}`)
+    // 模型目录键带 token 后缀（acc|tokenLast8）：只删新 token 键会把旧 token 键永久留下
+    // （无人再读、无淘汰，随重登次数累积）。按账号前缀全清，与 thread 同款（第十四轮）。
+    // 在途 pending 被清后，其写回守卫（pending 仍是登记的那个）自然失效，不会写回陈旧目录。
+    for (const k of [...modelCache.keys()]) if (k.startsWith(`${acc}|`)) modelCache.delete(k)
     usageCache.delete(acc)
     dailyCache.delete(`daily|${acc}`)
   }
@@ -216,7 +219,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     //   · thread 会绑在旧会话上，继续用可能被上游当成别人的会话
     //   · 缓存里的额度是旧账号的数
     // refresh 钩子靠不住 —— expires 是 0，宿主永远不会调它。
-    forgetAccount(acc, record?.metadata?.token)
+    forgetAccount(acc)
     try { await client?.auth?.set?.({ path: { id: PROVIDER }, body: record }) } catch (e) {
       log(`保存登录态失败：${e?.message ?? e}`, "warn")
     }
@@ -892,7 +895,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             const v = await verifyToken(token, accountId)
             // 与 persist 同口径：import 也是重登路径，成功后旧 thread/旧额度缓存必须失效
             // （宿主保存记录不会经过 persist，这里不清就会拿旧 token 时代的缓存继续用）。
-            if (v.ok) forgetAccount(accountId, token)
+            if (v.ok) forgetAccount(accountId)
             out.push(v.ok ? successOf(v.creds) : { type: "failed", error: v.reason })
           }
         }
