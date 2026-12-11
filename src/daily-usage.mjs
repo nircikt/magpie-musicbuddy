@@ -70,16 +70,27 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
     if (String(doc?.code ?? "") !== "0") { if (page === 1) return null; break }
 
     const items = doc?.data?.items
-    if (!Array.isArray(items) || !items.length) { hitOlder = true; break }
+    // 畸形页（items 非数组）：首页当读不到（与 code 非 0 同口径，不编造「今日 0」）；
+    // 后续页保留已数到的，但 hitOlder 保持 false ⇒ truncated=true，不谎报完整（第十三轮）。
+    if (!Array.isArray(items)) { if (page === 1) return null; break }
+    if (!items.length) { hitOlder = true; break }
     pages = page
 
     for (const i of items) {
+      // 畸形空洞（null/非对象）跳过、不当日界：一个空洞不该让今日合计提前收口
+      // 还谎报 truncated=false（第十三轮实证 [今天,null,今天] 只数到第一条）。
+      if (!i || typeof i !== "object") continue
       if (!isToday(i?.occurredTime)) { hitOlder = true; break }
       // ⚠ 只算 DEDUCTION（扣分）。这个列表里混着 GRANT（赠送，如首次登录 +10000），
       //   之前用 Math.abs 一律累加，把一个刚登录的新账号算成「今日消耗 9998」——
       //   用户看到的是一个根本不存在的高消耗。
       const kind = String(i?.entryType ?? "").toUpperCase()
-      const delta = Number(i?.pointDelta ?? 0)
+      // 畸形分值跳过：null/缺失不算 0 分扣分条，NaN 不得污染整页合计
+      // （窗口侧 ||0 会把 NaN 静默显示成 0 消耗，第十三轮实证）。
+      const raw = i?.pointDelta
+      if (raw == null) continue
+      const delta = Number(raw)
+      if (!Number.isFinite(delta)) continue
       if (kind === "DEDUCTION" || (kind === "" && delta < 0)) {
         spent += Math.abs(delta)
         count++

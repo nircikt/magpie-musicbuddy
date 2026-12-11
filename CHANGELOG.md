@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.27 — 第十三轮全面自检（chat 429 丢 Retry-After / 翻页畸形分值与空洞 / 目录原型名 id 崩溃 / insights null 变 0）
+
+第十三轮扫剩余薄面（模型目录解析、insights claim 并发幂等、daily-usage 翻页聚合、usage-cache inflight 竞态、errors 词表/retry-after），修 4 处真缺陷：
+
+- **P2 chat 429 丢 Retry-After**：chat 429 分支对非数字 Retry-After（HTTP-date/缺失/0/负/abc）一律丢头（retry-after=null），违反插件自身「429 必带 Retry-After」（契约 A3/N5，作歌路径已保证回退 60）→ 宿主指数重试放大限流。修复：数字秒透传封顶 60；非数字才试 HTTP-date 按瞬时换算（clamp [1,60]）；缺失/0/负/非法回退 60；数字串不走 Date.parse（V8 宽松解析会把 "0"/"-3" 当过去日期得 1）。修前 date/0/-3/abc/缺失全 null → 修后 12→12、120→60、date→瞬时、其余→60。
+- **P2 daily-usage 翻页畸形分值与空洞**：① null/非对象空洞被当日界停（[今,null,今,今] 只数到首条且 truncated=false 谎报完整）；② pointDelta:"abc" 把合计染成 NaN，窗口侧 ||0 静默显示「0/100 剩余100%」，null/缺失分值被计成 0 分扣分条；③ items 非数组畸形页首页编造「今日0完整」、后续页谎报完整。修复：空洞跳过不当日界；null/非有限分值跳过；畸形页首页=null、后续页 truncated=true。修前 spent:2/count:1/truncated:false、spent:NaN→used:0 → 修后 spent:9/count:3、spent:5/count:2/used:4.76、truncated:true。
+- **P3 目录原型名 id 崩溃**：畸形 id 与 Object.prototype 同名（__proto__/constructor/toString）→ seenCategory[m.id].includes is not a function TypeError，整份目录解析崩溃（钩子 catch fellBack 兜底Contained，但违反解析器「跳过畸形条目」设计）。修复：整条跳过。现网固定 slug 目录触不到，属防御性硬化，红绿留证。
+- **P3 insights num(null) 变 0**：num(null) 经 Number(null)=0 变 0，invitedCount:null 显示「邀请 0/5」而非隐藏窗口、availableCount:null 报「可用热点 0」（null=上游没给值应隐藏，真 0 仍显示）。修复：null 保持 null（隐藏）。
+
+穷举排除：目录解析（15→10 唯一 id、双类目合并、metrics 非数组不崩、缺 label 回退 id、costMultiplier 防御、未知 category 滤除、空数组静态兜底、090001 signIn expired、401 缺账号 ID 不误杀、music+text 同 id chat 胜）；claim 并发幂等（插件无本地锁/账本，服务端裁决，两路如实转述，claim 只打两 claim 端点绝不 bind，WAF 冷却零上游）；翻页聚合（空页/单页/多页/末页/5 页封顶 truncated/跨日即停/GRANT 不计/首页失败 null/后续页失败保留已数/死循环防护）；usage-cache inflight（并发单飞、TTL 过期与在途交错、重登清缓存写回守卫、失败快速重试）；errors（CODES 12 码→STATUS_OF 无缺、显式 status 优先、signIn 分流、redact 边界、errorFrame type 恒 upstream_error 但 status 携带 429/499 宿主按 status 消费）。
+
+测试 263 → 276（+13）。check.mjs 全绿。真机（0.2.26 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 7/7、流式 sanity finish=stop [DONE] charged_points=2 billing_status=settled usage 26362、quota 自洽（94+10792=10886）。
+
 ## 0.2.26 — 第十二轮全面自检（计费 updatedAt NaN 毒化比较 + 内部机制穷举）
 
 第十二轮扫最后几块尚未穷举的内部机制（fetchWithRetry 重试边界、recordBilling 账本、audio 轮询边角、threadCache LRU/TTL 并发、openaiToAgui 完整映射），101 项边界穷举，修 1 项真 bug，100 项排除：

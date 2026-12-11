@@ -39,7 +39,9 @@ const post = async (path, body, { token, accountId, signal, fetchImpl }) => {
 /** 可选第二参数 fetchImpl 优先于 ctx.fetchImpl；都没有则走 globalThis 注入链。单参调用完全兼容。 */
 const withFetch = (ctx, fetchImpl) => ({ ...ctx, fetchImpl: fetchImpl ?? ctx?.fetchImpl })
 
-const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null)
+// null/undefined/空串 = 上游没给值 ⇒ null（隐藏窗口/不报数），不得经 Number(null)=0
+// 编造「邀请 0 / 热点 0」（第十三轮）；真 0 仍原样返回。
+const num = (v) => (v == null || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null)
 const clip = (s, n = 600) => String(s ?? "").slice(0, n)
 
 /** 邀请进度（只读）。形状实测自对方插件：data.{invitedCount, campaign.inviteLimit, inviteCode, canClaimMilestone} */

@@ -102,6 +102,10 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
   const seenCategory = {}
   for (const m of doc.models) {
     if (!m?.id) continue
+    // 畸形 id 与 Object.prototype 同名（__proto__/constructor/toString…）：普通对象
+    // 装不下这类键（seenCategory 会命中继承属性致 .includes 崩溃、__proto__ 赋值
+    // 改原型），整条跳过，不崩整份目录（第十三轮；现网目录 id 为固定 slug，触不到）。
+    if (Object.prototype.hasOwnProperty.call(Object.prototype, String(m.id))) continue
     const cat = String(m.category ?? "")
     // 作歌模型（music）走 audio-only 条目：进 /v1/audio/speech 路由，不进 chat 列表
     if (cat === "music") {

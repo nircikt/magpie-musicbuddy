@@ -20,7 +20,7 @@ import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { browserTokenLogin, cdpToken, _internal as blInternal } from "./src/browser-login.mjs"
@@ -1505,4 +1505,278 @@ test("code12: 作歌轮询 429 的 HTTP-date Retry-After 回退 60，数字透�
   assert.equal(r2.headers.get("retry-after"), "12")
   const r3 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429("120")) })
   assert.equal(r3.headers.get("retry-after"), "60", "封顶 60")
+})
+
+// ─── 第十三轮代码猎查（code13）：daily 畸形 item / chat 429 必带 Retry-After /
+//     目录畸形 id / insights null 解析 / 单飞与词表回归锁 ─────────────────────
+const bjDay13 = (off = 0) => new Date(Date.now() + 8 * 3600_000 + off).toISOString().slice(0, 10)
+const dItem13 = (delta, day = bjDay13(), kind = "DEDUCTION") =>
+  ({ title: "t", pointDelta: delta, balanceAfter: 1, occurredTime: `${day} 12:00:00`, entryType: kind })
+const dPage13 = (items) => json({ code: "0", data: { items } })
+const dRun13 = async (pages) => {
+  let calls = 0
+  const r = await todayConsumption("tok", "42", {
+    fetchImpl: async (u) => {
+      calls++
+      const p = Number(new URL(u).searchParams.get("page"))
+      const pg = pages[p - 1]
+      return typeof pg === "function" ? pg() : (pg ?? dPage13([]))
+    },
+  })
+  return { r, calls }
+}
+
+test("code13: daily null/非对象空洞跳过不当日界（合计完整且 truncated=false）", async () => {
+  const { r } = await dRun13([dPage13([dItem13(-2), null, "x", 42, dItem13(-3), dItem13(-4)])])
+  assert.equal(r.spent, 9, "空洞后的今日扣分必须继续数")
+  assert.equal(r.count, 3)
+  assert.equal(r.truncated, false)
+})
+
+test("code13: daily 畸形分值（非数值/null/缺失）跳过，NaN 不得污染合计", async () => {
+  const { r } = await dRun13([dPage13([
+    dItem13(-2), dItem13("abc"), dItem13(null),
+    { occurredTime: `${bjDay13()} 12:00:00`, entryType: "DEDUCTION" },
+    dItem13(-3),
+  ])])
+  assert.equal(r.spent, 5, "NaN 会把整页合计染成 NaN")
+  assert.equal(r.count, 2, "畸形分值不计条数")
+  const w = DU.dailyUsageWindow({ spent: r.spent, balance: 100, truncated: r.truncated })
+  assert.equal(w.used, 4.76, "窗口不得静默显示 0 消耗")
+})
+
+test("code13: daily 畸形页（items 非数组）首页读不到返 null，后续页保留已数且标不完整", async () => {
+  const bad = json({ code: "0", data: { items: "x" } })
+  assert.equal((await dRun13([bad])).r, null, "首页畸形信封=读不到，不编造今日 0")
+  const { r } = await dRun13([dPage13(Array.from({ length: 100 }, () => dItem13(-1))), bad])
+  assert.equal(r.spent, 100)
+  assert.equal(r.truncated, true, "畸形末页不得谎报完整")
+})
+
+test("code13: daily 分页边界回归（空/单页/多页末页不满/5页封顶/跨日即停）", async () => {
+  assert.deepEqual((await dRun13([dPage13([])])).r, { spent: 0, count: 0, pages: 0, truncated: false })
+  assert.deepEqual((await dRun13([dPage13([dItem13(-2), dItem13(-3)])])).r, { spent: 5, count: 2, pages: 1, truncated: false })
+  const full = Array.from({ length: 100 }, () => dItem13(-1))
+  const multi = await dRun13([dPage13(full), dPage13(full), dPage13([dItem13(-7)])])
+  assert.deepEqual(multi.r, { spent: 207, count: 201, pages: 3, truncated: false })
+  assert.equal(multi.calls, 3, "末页不满即停，不再翻")
+  const cap = await dRun13([dPage13(full), dPage13(full), dPage13(full), dPage13(full), dPage13(full), dPage13(full)])
+  assert.equal(cap.calls, 5, "翻页死循环防护：maxPages 封顶")
+  assert.equal(cap.r.truncated, true)
+  const cross = await dRun13([dPage13([dItem13(-2), dItem13(-9, bjDay13(-86400_000))])])
+  assert.deepEqual(cross.r, { spent: 2, count: 1, pages: 1, truncated: false })
+})
+
+const chat429ra = (ra) => withWaf(() => withInjectedFetch(async (u) => {
+  const url = String(u)
+  if (url.includes("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th13" } })
+  if (url.includes("/api/agui/chat")) return new Response(JSON.stringify({ code: "042900", message: "rate limited" }), { status: 429, headers: { "content-type": "application/json", ...(ra === undefined ? {} : { "retry-after": ra }) } })
+  return json({ code: "0", data: {} })
+}, async () => {
+  const p = await MusicBuddyPlugin({})
+  const ld = await p.auth.loader(async () => ({ access: "token:tok13", metadata: { token: "tok13", accountId: "9" } }))
+  return ld.fetch("http://x/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "m", stream: false, messages: U("你好呀今天天气如何") }) })
+}))
+
+test("code13: chat 429 必带 Retry-After（数字透传封顶 60；HTTP-date/缺失/非法回退 60，与作歌同口径）", async () => {
+  assert.equal((await chat429ra("12")).headers.get("retry-after"), "12")
+  assert.equal((await chat429ra("120")).headers.get("retry-after"), "60")
+  const rd = await chat429ra(new Date(Date.now() + 5000).toUTCString())
+  const v = Number(rd.headers.get("retry-after"))
+  assert.ok(Number.isFinite(v) && v >= 1 && v <= 60, `HTTP-date 必须换算退避秒，实际 ${rd.headers.get("retry-after")}`)
+  for (const ra of [undefined, "0", "-3", "abc"]) {
+    const r = await chat429ra(ra)
+    assert.equal(r.status, 429)
+    assert.equal(r.headers.get("retry-after"), "60", `ra=${ra} 缺失/非法必须回退 60，不得丢头让宿主指数重试`)
+  }
+})
+
+test("code13: 目录畸形 id（Object.prototype 同名）整条跳过，不崩整份目录", async () => {
+  const models = await loadModels("tok", "acc", async () => json({ ok: true, models: [
+    { id: "__proto__", category: "text", label: "畸形" },
+    { id: "constructor", category: "text", label: "畸形" },
+    { id: "toString", category: "lyrics", label: "畸形" },
+    { id: "glm-5.3", category: "text", label: "GLM-5.3", costMultiplier: 0.6 },
+  ] }))
+  assert.ok(models["glm-5.3"], "其余模型必须存活")
+  assert.equal(Object.keys(models).length, 1)
+})
+
+test("code13: 目录 15 条→10 唯一 id、双类目合并、非数组 metrics 与未知类目回归", async () => {
+  const dup = (id, cat) => ({ id, label: id, category: cat, costMultiplier: 0.1, metrics: [{ label: "推理", value: "中" }] })
+  const models = await loadModels("tok", "acc", async () => json({ ok: true, models: [
+    dup("ds-v4.1-flash-official", "text"), dup("ds-v4.1-flash-official", "lyrics"),
+    dup("glm-5.3", "text"), dup("glm-5.3", "text"),
+    dup("tokenhub-glm-5.3-flash-conversation", "text"), dup("tokenhub-kimi-k3.1-pro", "text"), dup("kimi-k2.8-preview", "text"),
+    dup("versea", "lyrics"), dup("wenqu", "lyrics"), dup("versea", "text"), dup("wenqu", "text"),
+    { id: "tme-standard", category: "music" }, { id: "mureka_9.5", category: "music" }, { id: "mureka_8", category: "music" }, { id: "tme-standard", category: "music" },
+    { id: "unknown-cat", category: "video" }, { id: "metrics-obj", category: "text", metrics: { contextWindow: 9 } },
+  ] }))
+  assert.equal(Object.keys(models).length, 11, "10 唯一 id + metrics-obj")
+  assert.equal(models["ds-v4.1-flash-official"].category, "text/lyrics")
+  assert.equal(models["ds-v4.1-flash-official"].tag, "文本/歌词")
+  assert.equal(models["glm-5.3"].category, "text", "同类目重复不叠加")
+  assert.equal(models["metrics-obj"].limit.context, C.CONTEXT_WINDOW, "非数组 metrics 不崩、窗口落常量")
+  assert.equal(models["unknown-cat"], undefined, "未知类目不进 chat 目录")
+  assert.equal(models["tme-standard"].capabilities.output.text, false)
+})
+
+test("code13: insights num(null) 不得变 0（invitedCount=null 隐藏窗口；热点 null 不报 0）", async () => {
+  const ctx = { token: "t", accountId: "42" }
+  const prog = await INS.referralProgress(ctx, async () => json({ code: "0", data: { invitedCount: null, campaign: { inviteLimit: 5 } } }))
+  assert.equal(prog, null, "null=上游没给值，隐藏窗口而不是编造 0")
+  const zero = await INS.referralProgress(ctx, async () => json({ code: "0", data: { invitedCount: 0, campaign: { inviteLimit: 5 } } }))
+  assert.equal(zero.invited, 0, "真 0 仍要显示")
+  const lines = await INS.hotspotTopics(ctx, async (u) => {
+    const url = String(u)
+    if (url.includes("available-count")) return json({ code: "0", data: { availableCount: null } })
+    if (url.includes("hotspot-events")) return json({ code: "0", data: { events: [{ title: "热点" }] } })
+    return json({ code: "0", data: {} })
+  })
+  assert.ok(!lines.includes("可用热点 0"), `null 不得编造 0：${lines}`)
+})
+
+test("code13: claim 并发双领如实转述服务端裁决、重复领幂等措辞、失败信封带 code", async () => {
+  let codeClaimed = false, msClaimed = false, posts = 0
+  const server = async (u) => {
+    const url = String(u)
+    if (url.endsWith("/api/referral/code/claim")) { posts++; if (codeClaimed) return json({ code: "0", data: {} }); codeClaimed = true; return json({ code: "0", data: { inviteCode: "MB-13" } }) }
+    if (url.endsWith("/api/referral/milestone/claim")) { posts++; if (msClaimed) return json({ code: "0", data: { rewardStage: "NONE" } }); msClaimed = true; return json({ code: "0", data: { rewardStage: "MILESTONE", pointsAmount: 500 } }) }
+    return json({ code: "0", data: {} })
+  }
+  const ctx = { token: "t", accountId: "42" }
+  const [a, b] = await Promise.all([INS.claimReferralRewards(ctx, server), INS.claimReferralRewards(ctx, server)])
+  assert.equal(posts, 4, "插件无本地锁/无本地账本，发放由服务端幂等裁决")
+  assert.ok(a.includes("MB-13") || b.includes("MB-13"))
+  assert.ok(a.includes("已领过") || b.includes("已领过"))
+  const again = await INS.claimReferralRewards(ctx, server)
+  assert.match(again, /已领过或活动未开放/)
+  assert.match(again, /暂不可兑换/)
+  const fail = await INS.claimReferralRewards(ctx, async () => json({ code: "050001", message: "closed" }))
+  assert.match(fail, /领码失败（code 050001）/)
+  assert.match(fail, /\u91cc\u7a0b\u7891\u5151\u6362\u5931\u8d25\uff08code 050001\uff09/)
+})
+
+test("code13: usage 并发单飞 + asked 加入在途 + TTL 过期与在途交错后来者加入（零重复上游）", async () => {
+  const usageCache = globalThis.__mbUsageCache
+  const dailyCache = globalThis.__mbDailyCache
+  usageCache.clear(); dailyCache.clear()
+  let release, points = 0
+  const gate = new Promise((r) => { release = r })
+  await withWaf(() => withInjectedFetch(async (u) => {
+    const url = String(u)
+    if (url.includes("/api/points/current")) { points++; await gate; return json({ code: "0", data: { availablePoints: 7 } }) }
+    if (url.includes("/user/info")) return json({ code: "0", data: { vipName: "免费版" } })
+    if (url.includes("/api/points/consumptions")) return json({ code: "0", data: { items: [] } })
+    return json({ code: "0", data: {} })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const auth = async () => ({ access: "token:tok13", metadata: { token: "tok13", accountId: "9" } })
+    const a = p.auth.usage(auth)
+    await new Promise((r) => setTimeout(r, 10))
+    const b = p.auth.usage(auth, "musicbuddy", { asked: true })
+    const realNow = Date.now.bind(Date)
+    Date.now = () => realNow() + 60_000   // 在途期间 TTL 过期
+    try {
+      const c = p.auth.usage(auth)
+      await new Promise((r) => setTimeout(r, 10))
+      assert.equal(points, 1, "过期后来者仍加入在途，不双打")
+      release()
+      const [ra, rb, rc] = await Promise.all([a, b, c])
+      assert.equal(ra, rb)
+      assert.equal(ra, rc)
+      assert.equal(ra.balance, "7 积分")
+    } finally { Date.now = realNow }
+  }))
+  usageCache.clear(); dailyCache.clear()
+})
+
+test("code13: usage 成功 30s / 失败 5s TTL 边界与 asked 失败快速重试", async () => {
+  const usageCache = globalThis.__mbUsageCache
+  const dailyCache = globalThis.__mbDailyCache
+  usageCache.clear(); dailyCache.clear()
+  let fail = true, points = 0
+  const realNow = Date.now.bind(Date)
+  let off = 0
+  Date.now = () => realNow() + off
+  try {
+    await withWaf(() => withInjectedFetch(async (u) => {
+      const url = String(u)
+      if (url.includes("/api/points/current")) { points++; if (fail) throw new Error("boom"); return json({ code: "0", data: { availablePoints: 7 } }) }
+      if (url.includes("/user/info")) return json({ code: "0", data: { vipName: "免费版" } })
+      if (url.includes("/api/points/consumptions")) return json({ code: "0", data: { items: [] } })
+      return json({ code: "0", data: {} })
+    }, async () => {
+      const p = await MusicBuddyPlugin({})
+      const auth = async () => ({ access: "token:tok13", metadata: { token: "tok13", accountId: "9" } })
+      const f1 = await p.auth.usage(auth)
+      assert.match(String(f1.error), /额度读取失败/)
+      off = 4000
+      const f2 = await p.auth.usage(auth)
+      assert.ok(f2.error && points === 1, "4s 内吃失败缓存")
+      fail = false
+      const asked = await p.auth.usage(auth, "musicbuddy", { asked: true })
+      assert.equal(asked.balance, "7 积分", "asked 失败快速重试不等 5s")
+      off = 4000 + 29_000
+      await p.auth.usage(auth)
+      const n = points
+      off = 4000 + 31_000
+      await p.auth.usage(auth)
+      assert.equal(points, n + 1, "成功 30s 过期重拉")
+    }))
+  } finally { Date.now = realNow; usageCache.clear(); dailyCache.clear() }
+})
+
+test("code13: 重登清缓存后旧在途写回放弃、且不得误删新登记的 pending", async () => {
+  const usageCache = globalThis.__mbUsageCache
+  const dailyCache = globalThis.__mbDailyCache
+  usageCache.clear(); dailyCache.clear()
+  let releaseOld, releaseNew, newPoints = 0
+  const gateOld = new Promise((r) => { releaseOld = r })
+  const gateNew = new Promise((r) => { releaseNew = r })
+  await withWaf(() => withInjectedFetch(async (u, init) => {
+    const url = String(u)
+    const tok = init?.headers?.["tme-header-token"] ?? ""
+    if (url.includes("/api/points/current")) {
+      if (tok === "OLDTOK9999") { await gateOld; return json({ code: "0", data: { availablePoints: 111 } }) }
+      newPoints++
+      if (newPoints > 1) await gateNew   // 第 1 次是 verifyToken 探针，第 2 次才是 usage 在途
+      return json({ code: "0", data: { availablePoints: 222 } })
+    }
+    if (url.includes("/user/info")) return json({ code: "0", data: { singerInfo: { id: 9 }, accountId: 9 } })
+    if (url.includes("/api/points/consumptions")) return json({ code: "0", data: { items: [] } })
+    return json({ code: "0", data: {} })
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const authOld = async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9" } })
+    const authNew = async () => ({ access: "token:NEWTOK9999", metadata: { token: "NEWTOK9999", accountId: "9" } })
+    const u1 = p.auth.usage(authOld)
+    await new Promise((r) => setTimeout(r, 10))
+    const az = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
+    await az.callback("NEWTOK9999")
+    const u2 = p.auth.usage(authNew)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.ok(usageCache.get("9")?.pending, "新 pending 已登记")
+    releaseOld()
+    const old = await u1
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(old.balance, "111 积分", "旧在途结果仍交付它的调用方")
+    assert.ok(usageCache.get("9")?.pending, "旧 finally 不得误删新 pending")
+    releaseNew()
+    const nu = await u2
+    assert.equal(nu.balance, "222 积分")
+    assert.equal(usageCache.get("9")?.value?.balance, "222 积分", "旧 token 余额不得顶掉新值")
+  }))
+  usageCache.clear(); dailyCache.clear()
+})
+
+test("code13: errors 词表完整 / errorFrame status 优先 / redact 短值边界 / signIn 默认 kept", () => {
+  for (const c of Object.values(E.CODES)) assert.ok(E.STATUS_OF[c] >= 400, `${c} 缺默认状态码`)
+  assert.equal(E.errorFrame("x", E.CODES.rateLimited, { status: 499 }).error.status, 499)
+  assert.equal(E.errorFrame("x", E.CODES.rateLimited).error.status, 429)
+  assert.equal(E.errorFrame("x", "unknown_code").error.status, 504)
+  assert.equal(E.errorResponse("x", "unknown_code").status, 502)
+  assert.equal(E.redact("token=abcd123 end", ["abcd123"]), "token=abcd123 end", "<8 字符跳过")
+  assert.equal(E.redact("token=abcd1234 end", ["abcd1234"]), "token=abcd…34 end")
+  assert.equal(E.errorResponse("x").headers.get("x-magpie-sign-in"), "kept")
 })

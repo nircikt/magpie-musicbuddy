@@ -485,11 +485,20 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         return errorResponse(`上游拒绝（403，非登录失效）：${detail.slice(0, 200)}`, CODES.upstreamError, { status: 403 })
       }
       if (upstream.status === 429) {
+        // 429 必带 Retry-After（契约 A3/N5，与作歌路径同口径）：数字秒透传封顶 60；
+        // HTTP-date 按瞬时换算；缺失/0/负/不可解析回退 60 —— 绝不丢头让宿主
+        // 指数重试放大限流（第十三轮实证：date 形态与缺失时旧版丢头）。
         const ra = upstream.headers?.get?.("retry-after")
         const secs = Number(ra)
-        const headers = Number.isFinite(secs) && secs > 0
-          ? { "retry-after": String(Math.min(secs, 60)) } : undefined
-        return errorResponse(`上游限流（429）：${detail.slice(0, 300)}`, CODES.rateLimited, { headers })
+        let wait = 60
+        // 数字串（含 0/负/空串）只走数字分支：V8 宽松 Date.parse 会把 "0"/"-3"
+        // 解析成过去日期，退避秒变成 1，与「非法回退 60」口径冲突。
+        if (Number.isFinite(secs)) { if (secs > 0) wait = Math.min(secs, 60) }
+        else {
+          const when = Date.parse(ra ?? "")
+          if (Number.isFinite(when)) wait = Math.max(1, Math.min(Math.ceil((when - Date.now()) / 1000), 60))
+        }
+        return errorResponse(`上游限流（429）：${detail.slice(0, 300)}`, CODES.rateLimited, { headers: { "retry-after": String(wait) } })
       }
       return errorResponse(`上游 HTTP ${upstream.status}：${detail.slice(0, 300)}`, codeOfStatus(upstream.status))
     }
