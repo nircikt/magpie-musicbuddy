@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.30 — 卡片按钮 4 上限取舍（领邀请奖励提进前 4，去掉死按钮）
+
+第十五轮查证的宿主侧 4 按钮上限缺口（宿主 actionsOf 硬截断前 4，契约 snapshot:6228 `if(out.length>=4)break` + skill contract.md「最多前 4 个」双源），按用户 2026-12-11 定夺收口：
+
+- **usage 卡片按钮只声明恰好 4 个**：旧版声明 7 个（points/invite/hotspot/works/messages/prices/referral-claim），宿主只留前 4，messages/prices/referral-claim 永不可达——其中 referral-claim 是唯一能直接领积分的写动作却点不到，0.2.0 CHANGELOG 宣称的 5 新按钮实际只 2 个生效。现重排为 **points（查消费明细）/ hotspot（热点选题）/ works（作品数据）/ referral-claim（领邀请奖励）**：保留唯一领积分写动作 + 创作核心热点/作品 + 消费透明，去掉只开 URL 的 invite 与纯信息的 messages/prices。不再声明会被宿主静默丢弃的死按钮。
+- action() 仍保留全量 handler（invite/messages/prices）作防御覆盖，仅声明面收敛到 4；宿主只执行本次 usage 声明过的 id，未声明的 handler 不可达但无害。
+- 修正 0.2.0 以来的按钮过度宣称：卡片实际生效按钮以本次声明的 4 个为准。
+
+测试 279 → 280（+1：code16 钉死 4 按钮声明顺序 + referral-claim 可达 + invite/messages/prices 不再声明）。check.mjs 全绿。
+
 ## 0.2.29 — 第十五轮全面自检（空目录未标记回退顶掉好目录 / 集成接缝与卫生 sweep）
 
 第十五轮扫剩余集成接缝（action 包装器、threadFor conversationKey 哈希、loadModels fellBack/refresh 旁路、handleChat 钩子时序并发）+ 代码卫生 sweep，修 1 处真 bug，查证 1 处宿主侧集成缺口（留 UX 决策），其余穷举排除：

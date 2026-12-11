@@ -1088,14 +1088,18 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             balance: has ? `${avail} 积分` : "",
             windows,
             signIn: "kept",
-            // 卡片按钮：id 必须出现在这次 reading 里，否则宿主拒绝执行
+            // 卡片按钮：id 必须出现在这次 reading 里，否则宿主拒绝执行。
+            // ⚠ 宿主 actionsOf 硬截断前 4 个（契约 snapshot:6228 `if(out.length>=4)break`，
+            //   skill contract.md「最多前 4 个」）。所以这里**只声明恰好 4 个**，不再声明
+            //   会被静默丢弃的死按钮（第十五轮查证：旧版声明 7 个，messages/prices/
+            //   referral-claim 永不可达，0.2.0 CHANGELOG 宣称 5 新按钮实际只 2 个生效）。
+            //   取舍（用户 2026-12-11 定）：保留唯一能领积分的写动作 referral-claim，
+            //   配创作核心 hotspot/works 与消费透明 points；去掉只开 URL 的 invite 与
+            //   纯信息的 messages/prices。action() 仍保留全量 handler 作防御覆盖。
             actions: [
               { id: "points", label: "查消费明细" },
-              { id: "invite", label: "邀请页" },
               { id: "hotspot", label: "热点选题" },
               { id: "works", label: "作品数据" },
-              { id: "messages", label: "消息中心" },
-              { id: "prices", label: "工具价目" },
               { id: "referral-claim", label: "领邀请奖励" },
             ],
           }

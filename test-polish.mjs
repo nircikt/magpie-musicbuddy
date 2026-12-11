@@ -1879,3 +1879,28 @@ test("code15: 空目录（ok 但 0 条 / 全条目被跳过）与失败同口径
   })))
   modelCache.clear()
 })
+
+// 第十六轮：宿主 actionsOf 硬截断前 4（契约 snapshot:6228），usage 只声明恰好 4 个按钮，
+// 把唯一能领积分的写动作 referral-claim 提进前 4（用户 2026-12-11 定），不再声明会被静默
+// 丢弃的死按钮 invite/messages/prices（第十五轮查证 0.2.0 宣称 5 新按钮实际只 2 个生效）。
+test("code16: usage 卡片按钮恰好 4 个且含 referral-claim，不声明宿主会截断的死按钮", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes("/user/info")) return new Response(JSON.stringify({ code: "0", data: { displayName: "M_1", vipName: "免费版" } }), { status: 200, headers: { "content-type": "application/json" } })
+    if (u.includes("/points/consumptions")) return new Response(JSON.stringify({ code: "0", data: { total: 0, items: [] } }), { status: 200, headers: { "content-type": "application/json" } })
+    return new Response(JSON.stringify({ code: "0", data: { availablePoints: 990, frozenPoints: 0, totalPoints: 990, productId: null } }), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  try {
+    const u = await p.auth.usage(async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId: "424242" } }))
+    const ids = u.actions.map((a) => a.id)
+    assert.equal(ids.length, 4, "宿主只留前 4，声明恰好 4 个不养死按钮")
+    assert.deepEqual(ids, ["points", "hotspot", "works", "referral-claim"], "前 4 取舍：消费透明+创作核心+领积分写动作")
+    assert.ok(ids.includes("referral-claim"), "唯一能领积分的写动作必须可达")
+    for (const dead of ["invite", "messages", "prices"]) assert.ok(!ids.includes(dead), `被宿主截断的死按钮 ${dead} 不应再声明`)
+    for (const a of u.actions) assert.equal(typeof a.label, "string", "每个按钮要有 label")
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
