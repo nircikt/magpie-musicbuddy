@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.32 — 第十七轮全面自检（parseActions 未配平跨度 break 丢动作）
+
+第十七轮重审第一轮覆盖、后续未再穷举的复杂面（normalizeClientTools 全矩阵、bridgeUserNote 预算+parseActions 失败跨度重扫、localPersonaAnswer 问候变体、chat.headers sessionID 注入边界、auth.options/methods 声明矩阵 + 数值溢出 sweep），修 1 处真 bug，176 项穷举排除：
+
+- **P2 parseActions 未配平跨度 break 丢动作**：`if (end < 0) break` 把未配平 span 之后所有完整动作一起丢掉——外壳缺闭括号 `{"result":<动作>`、正文游离花括号 `{ 开头的 JSON：<动作>` 均丢动作（第四轮外壳重扫哲学漏了未配平分支）。修复：未配平也从 start+1 重扫（与坏 JSON 外壳重扫同哲学），work 预算耗尽才收口；病态输入（5000 未配平 span/10 万游离 {/3000 层嵌套）均 <2s 有界。对配平输入是严格超集（285 测试零副作用）。
+
+穷举排除：normalizeClientTools（60 截断保序、媒体后缀 exact/__/。三形态钉住置顶非边界不误钉、CORE 7 工具钉住 threads_read/read_file 不误钉、分组序媒体→核心→其余、同名/trim/跨形状去重首个胜出、缺 name/空/null/纯空白跳过不崩、parameters 8 种畸形 props=[] 不崩、desc 10k→80+空白折叠、空/null/非数组→[]、function 包裹优先 function:null 回落平铺，24 检查）；tool_choice 恒不转发（0.2.9 有意设计上游忽略客户端 tools）；8 参数键上限（0.2.15 有意预算取舍）；bridgeUserNote 预算（60 长名工具 note≤4000 截尾标记精确用户原文预算>3500）；bridgeOn 开关（false 路由失效无桥注入走上游、无 tools bridgeOn false）；localPersonaAnswer 问候（15 变体+大小写+标点+空白全命中、24 字符边界 24 拦 25 放、音乐域/长消息放行、多轮问候不拦身份任何轮拦、reminder 过滤、优先级你好+tools 本地答零上游，34 检查；早/早安/你好呀未列入 GREETING_RE 走上游宁可漏判）；chat.headers sessionID（注入/错 provider 不注入/info.id 回落、空/null/0 提前返回陷阱 #105、500→128 截断、数字→String、option off 不注入、既有 headers 保留、loader 大小写不敏感、多账号同 session 键隔离、无头首条 user 哈希兜底，20 检查；CRLF 病态值来源宿主内部 UUID 非用户可控）；auth 声明（options 2 项布尔线 10、methods oauth 浏览器+粘贴、import/importFrom 齐全、expires=0 线 5、successOf type 值覆盖键序无关）；recordBilling 溢出（1e5 轮×300=3e7 精确、2^53 边界内精确、300 分/轮需~3e13 轮≈95 万年才触 2^53 理论溢出不成立、total 普通+=无 int32 截断、NaN/Infinity/0/负守卫不入账、sessions 500 上限）；hash int32/slice(-8)（conversationKey 与 BigInt 参考 30 随机串全一致 h*31+c≤6.6e10<2^53 无精度损失、碰撞概率活跃 500 thread 内~3e-5 有意取舍、短 token/空边界、尾 8 碰撞重登 forgetAccount 按 acc|* 全清残留≤60s TTL）。
+
+测试 283 → 285（+2）。check.mjs 全绿。真机（0.2.31 装机，付费 1 次流式）：smoke exit 0、routeLocalAction+问候 5/5（你好本地问候零上游）、流式 sanity finish=stop [DONE] charged_points=1 billing_status=settled usage 26346、quota 自洽（108+10778=10886）+ actions 恰为 4 按钮。口径说明：修复对配平输入严格超集零副作用，未配平触发频率取决于上游模型实际输出分布（全 mock 实证）。十七轮后代码高度收敛——178 项穷举仅 1 真 bug，且是第四轮已修机制的未配平分支遗漏非新面。
+
 ## 0.2.31 — 第十六轮全面自检（insights num 强制转换残余 / messagesDigest 非对象编造 / planOf 空串回退失效）
 
 第十六轮扫剩余 least-audited 面（insights 五解析函数畸形输入全矩阵、planOf/credsOf 显示 helper、audioModelEntry 完整构造、toolbridge 响应构造器全变体），修 3 处真 bug（全属「编造数据/回退失效」类，含十三轮 num(null) 同类残余），约 13 类面穷举排除：

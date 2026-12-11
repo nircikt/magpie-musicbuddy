@@ -297,6 +297,8 @@ export function parseActions(text, knownNames, toolIndex) {
   // 3) 文本里嵌的 JSON 对象（花括号配对，跳过字符串内的括号）。
   //    span 没产出动作（外层 wrapper 如 {"result":{…}} / 外层坏 JSON）时从 start+1
   //    重扫，否则内层真动作会被外壳整段跳过（模型包装输出是常见偏差，第四轮实证）。
+  //    未配平的 span（外壳缺闭括号 / 正文游离 {）同样从 start+1 重扫而非 break：
+  //    旧版 break 会把其后所有完整动作一起丢掉（第十七轮实证）。
   //    work 预算封顶总扫描成本：病态嵌套花括号不会 O(n²) 挂死；命中动作的 span
   //    （含去重掉的重复）仍整段跳过，args 里的嵌套数据不会被误提取成动作。
   let i = 0
@@ -322,7 +324,14 @@ export function parseActions(text, knownNames, toolIndex) {
         if (depth === 0) { end = j; break }
       }
     }
-    if (end < 0) break
+    if (end < 0) {
+      // 未配平（外壳缺闭括号 / 正文游离 {）：不 break 整段——内层/其后的完整动作
+      // 仍可从 start+1 重扫恢复（与坏 JSON 外壳重扫同哲学）。work 预算耗尽则收口，
+      // 病态输入（海量未闭合 {）仍有界。
+      if (work > workCap) break
+      i = start + 1
+      continue
+    }
     const parsed = tryParse(s.slice(start, end + 1))
     add(parsed)
     i = parsed ? end + 1 : start + 1

@@ -1983,3 +1983,37 @@ test("code16: planOf 空串/空白 vipName 回退 currentPlanName/isVip，不显
   assert.equal((await run({ vipName: "免费版" })).plan, "免费版", "正常 vipName 原样")
   assert.equal((await run({ vipName: "VIP会员" })).plan, "VIP会员")
 })
+
+// ─── 第十七轮 bug 猎查回归 ────────────────────────────────────────────────────
+// parseActions 旧版：未配平 span（end<0）直接 break 整段扫描——外壳缺闭括号、
+// 或正文里游离的 { 都会把其后所有完整动作一起丢掉（模型忘写外壳闭括号 / 正文
+// 提到花括号都是现实偏差）。与第四轮「坏 JSON 外壳重扫」同哲学：从 start+1 重扫；
+// work 预算耗尽才收口，病态输入仍有界。
+test("code17: parseActions 未闭合外壳/正文游离 { ⇒ 重扫恢复完整动作（旧版 break 全丢）", () => {
+  const known = ["read", "pwsh"]
+  const A = '{"tool":"read","args":{"file_path":"D:\\\\a.md"}}'
+  const B = '{"tool":"pwsh","args":{"command":"Get-Date"}}'
+  assert.equal(parseActions('{"result":' + A, known).length, 1, "未闭合外壳内的完整动作必须恢复")
+  assert.equal(parseActions(`花括号 { 开头的 JSON：${A}`, known).length, 1, "游离 { 之后的完整动作必须恢复")
+  assert.equal(parseActions(`{ 未配平前缀 ${A}\n${B}`, known).length, 2, "其后多个动作全部恢复")
+  assert.equal(parseActions('{"result":' + A + '\n' + B, known).length, 2, "未闭合外壳 + 独立动作都恢复")
+  // 配平外壳 / 坏 JSON 外壳行为不变（polish17 回归基线）
+  assert.equal(parseActions('{"result":' + A + '}', known).length, 1)
+  assert.equal(parseActions('{"broken": oops, "inner":' + A + '}', known).length, 1)
+  // 命中动作的 span 仍整段跳过：args 嵌套数据不误提取（哲学不变）
+  assert.equal(parseActions('{"tool":"read","args":{"meta":' + A + '}}', known).length, 1)
+})
+
+test("code17: parseActions 重扫修复后海量未配平 span 仍有界（workCap 收口不挂死）", () => {
+  const known = ["read"]
+  let t0 = Date.now()
+  assert.deepEqual(parseActions('{"a":'.repeat(5000), known), [])
+  assert.ok(Date.now() - t0 < 2000, `5000 未配平 span 耗时 ${Date.now() - t0}ms`)
+  t0 = Date.now()
+  assert.deepEqual(parseActions("{".repeat(100000), known), [])
+  assert.ok(Date.now() - t0 < 2000, `10 万游离 { 耗时 ${Date.now() - t0}ms`)
+  // 去重哲学不变：键序不同的同一动作仍只执行一次（副作用命令不双发）
+  const a1 = '{"tool":"read","args":{"file_path":"x","limit":5}}'
+  const a2 = '{"tool":"read","args":{"limit":5,"file_path":"x"}}'
+  assert.equal(parseActions("{ 游离 " + a1 + "\n" + a2, known).length, 1)
+})
