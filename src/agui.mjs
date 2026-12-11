@@ -277,9 +277,16 @@ export const isReminderMessage = (m) => {
 /**
  * 把 endExclusive 之前的对话压成一段可读记录（0.2.36）。
  *
- * 只取用户/助手正文：system 不进（另走 state.system_prompt）、reminder 不进、
- * 工具结果不进（由当前轮承载，历史里的工具输出没有回放价值且容易污染）。
+ * 只取用户/助手正文 + **工具结果**：system 不进（另走 state.system_prompt）、reminder 不进。
  * 超预算时保留**最近**的部分（越近越重要），并标注省略。
+ *
+ * ⚠ 0.2.41（BUG #468）：旧版把 role==="tool" 一律跳过，理由是「工具结果由当前轮承载」。
+ *   该假设只在**当前轮就是工具结果轮**时成立。agent 循环里极常见的形态是
+ *   user → assistant(tool_calls) → tool×N → **user 追问**：此时当前轮是用户消息，
+ *   工具输出落在历史里，被整体丢弃 ⇒ 新 thread 上模型明说「前面的查询结果没有留在
+ *   当前上下文里」，用户刚拿到的数据下一轮就消失（真机实证）。
+ *   现在工具结果按 `工具X返回：…` 入账，单条受 MAX_TOOL_RESULT_CHARS 约束，
+ *   超预算仍尾优先（保最新），与当前轮工具结果装配同口径。
  *
  * 用途：上游会话**新建**时恢复上下文。上游每轮只读最后一条消息、靠 threadId
  * 记忆；新 thread 没有记忆，而本插件只发最后一条 ⇒ 不并历史就是失忆。
@@ -290,6 +297,12 @@ export function historyTranscript(messages, endExclusive, maxChars) {
   for (let i = 0; i < limit; i++) {
     const m = messages[i]
     if (!m || m.role === "system" || isReminderMessage(m)) continue
+    if (m.role === "tool") {
+      const t = capForUpstream(flattenContent(m.content).trim(), MAX_TOOL_RESULT_CHARS)
+      if (!t) continue
+      lines.push(`工具${m.name ? `${m.name} ` : ""}返回：${t}`)
+      continue
+    }
     if (m.role !== "user" && m.role !== "assistant") continue
     let text = flattenContent(m.content).trim()
     if (!text && Array.isArray(m.tool_calls) && m.tool_calls.length) {
