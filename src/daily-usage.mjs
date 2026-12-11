@@ -12,8 +12,9 @@
 // 所以这个模块只做一件事：取第一页、按今天过滤、求和。今天超过 100 条时标 truncated，
 // 不假装知道完整数字。
 
-import { API_BASE, P_POINTS_CONSUMPTIONS, SUCCESS_BIZ_CODES } from "./constants.mjs"
+import { API_BASE, P_POINTS_CONSUMPTIONS, SUCCESS_BIZ_CODES, num } from "./constants.mjs"
 import { mbFetch, mbHeaders } from "./credential.mjs"
+import { guardReadOnlyWaf, wafCooldownRemaining } from "./waf.mjs"
 
 const PAGE_MOST = 100
 
@@ -55,12 +56,19 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
   let pages = 0
 
   for (let page = 1; page <= maxPages; page++) {
+    // 0.2.39：WAF 冷却期内不打上游 —— 宿主周期刷新额度卡（失败 TTL 仅 5s），
+    // 冷却期里继续请求只会持续撞风控。首页撞冷却 ⇒ 整体读不到（null，退回钱包型窗口）。
+    if (wafCooldownRemaining() > 0) { if (page === 1) return null; break }
     let doc
     try {
       const res = await doFetch(head(page), {
         headers,
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
       })
+      // 0.2.39：只读面 WAF 守卫（与 agui.loadModels 同口径）——风控页记冷却并按读不到处理，
+      // 不再走 res.json() 失败那条「不记账」的 catch（旧版持续撞风控的根源之一）。
+      const wafMs = await guardReadOnlyWaf(res)
+      if (wafMs > 0) { if (page === 1) return null; break }
       doc = await res.json()
     } catch {
       // 第一页就失败 ⇒ 整体读不到；后续页失败 ⇒ 用已经数到的
@@ -100,10 +108,10 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
       const kind = String(i?.entryType ?? "").toUpperCase()
       // 畸形分值跳过：null/缺失不算 0 分扣分条，NaN 不得污染整页合计
       // （窗口侧 ||0 会把 NaN 静默显示成 0 消耗，第十三轮实证）。
-      const raw = i?.pointDelta
-      if (raw == null) continue
-      const delta = Number(raw)
-      if (!Number.isFinite(delta)) continue
+      // 0.2.39：改用共享 num 严格归一 —— Number(true)=1、Number([-5])=-5、Number(" ")=0
+      // 会把布尔/数组/空白串编造成扣分条；只认有限 number 与非空白数字串。
+      const delta = num(i?.pointDelta)
+      if (delta === null) continue
       if (kind === "DEDUCTION" || (kind === "" && delta < 0)) {
         spent += Math.abs(delta)
         count++
@@ -138,9 +146,13 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
  * @returns 窗口对象；算不出（没余额或没消耗数据）时返回 null，调用方改用钱包型
  */
 export function dailyUsageWindow({ spent, balance, truncated, partial }) {
-  const used = Math.max(0, Number(spent) || 0)
-  const left = Number(balance)
-  if (!Number.isFinite(left) || left < 0) return null
+  // 0.2.39：严格 num（constants 共享单一真源）—— Number(null)=0、Number(false)=0、
+  // Number([])=0、Number(" ")=0 会把「上游没给余额」编造成「余额 0」画假进度条；
+  // 余额取不到 ⇒ null，调用方退回钱包型。数字串（"990"）仍认。
+  const amount = num(spent)
+  const left = num(balance)
+  if (amount === null || left === null || left < 0) return null
+  const used = Math.max(0, amount)
   if (used === 0 && left === 0) return null
 
   const limit = used + left

@@ -114,7 +114,30 @@ export const capForUpstream = (text, max) => {
   const s = String(text ?? "")
   if (s.length <= max) return s
   const marker = `\n…[内容过长已截断：原 ${s.length} 字符，上游单条消息上限约 1 万]`
-  return s.slice(0, Math.max(0, max - marker.length)) + marker
+  let head = s.slice(0, Math.max(0, max - marker.length))
+  // 0.2.39：slice 可能从**代理对中间**切断 —— 末尾留下孤高代理（如 😀=D83D+DE00 切掉
+  // DE00），编码成 UTF-8 变 U+FFFD，上游收到损坏字符。探针实证：8000 边界裁
+  // "a".repeat(7999)+"😀Z" 末字符 code=D83D。切到孤代理就丢弃它（宁丢半个字）。
+  const last = head.charCodeAt(head.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) head = head.slice(0, -1)
+  return head + marker
+}
+
+/**
+ * 上游数值字段单一真源（0.2.39）：只认有限 number 与**非空白数字串**；
+ * null/undefined/布尔/数组/对象/空白串一律 null（=「上游没给值」，隐藏/不报数）。
+ * 旧版散落四份的 `Number(v ?? 0)` / `Number(v)` 是编造数据温床：
+ * Number(null)=0、Number(false)=0、Number("")=0、Number([])=0、Number([5])=5 ——
+ * 上游没报的数额被编成 0/5 展示或入账。insights/daily-usage/index usage/action/
+ * agui 计费全部改用这一份，不再各持副本。
+ */
+export function num(v) {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v)
+    return Number.isFinite(n) ? n : null
+  }
+  return null
 }
 
 // 平台目录里 isDefault=true 的文本模型；也是未登录时的兜底默认

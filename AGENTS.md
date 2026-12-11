@@ -5,8 +5,8 @@
 ## 一分钟上手
 
 ```powershell
-node --test test.mjs        # 单测，全 mock，不需要登录态
-node scripts/check.mjs      # 契约/语法/词表/NUL 自检
+node --test "test*.mjs"     # 全部单测（根目录所有 test*.mjs，含 test-r4*.mjs），全 mock，不需要登录态
+node scripts/check.mjs      # 契约/语法/词表/NUL 自检；单测步自动发现根目录全部 test*.mjs
 node scripts/contract-diff.mjs   # magpie 升级后比对内嵌契约
 ```
 
@@ -123,8 +123,13 @@ node scripts/contract-diff.mjs   # magpie 升级后比对内嵌契约
 最低标准（三条全绿）：
 
 ```
-node --test test.mjs && node scripts/check.mjs && node --check index.mjs
+node --test "test*.mjs" && node scripts/check.mjs && node --check index.mjs
 ```
+
+根目录**所有** `test*.mjs` 都要跑，别只跑两个旧文件；`scripts/check.mjs` 的单测步会自动发现它们。
+`test-r4-checks.mjs` 是第四轮（0.2.39）修复的永久回归：真实读取 `scripts/check.mjs`、
+`scripts/verify-release.mjs`、测试与文档源码，断言跨平台路径归一、provider on 断言门、
+北京日界夹具与 4 按钮文档在位——改回去它就红。
 
 再加一条实测：通过 magpie 真发一轮流式对话，确认 `completion_tokens` 不为 0、
 `finish_reason` 正常、结尾有 `[DONE]`。
@@ -134,8 +139,8 @@ node --test test.mjs && node scripts/check.mjs && node --check index.mjs
 - 附件通道：**已确认上游没有这个能力**。`message.content` 只收字符串（传数组 400），
   顶层 `attachments` 字段被完全忽略（传了图，模型明确回「没有附件节点」）。
   所以「支持图片」不是未做，是做不了 —— 插件把图片降级成占位文字（见 `flattenContent`）
-- 工具调用桥：上游不注入客户端工具；0.1.9 起插件本地桥把动作 JSON 翻成标准 `tool_calls`（卡片开关，默认开）。**0.2.8 起能力声明已修正**：文本模型两条路径（config 顶层 `tool_call` + `provider.models` 的 `capabilities.toolcall`）都声明 true——此前沿用 0.1.9 之前「上游不收客户端工具」的旧结论声明 false，宿主据此根本不发 tools，开关开着桥也永不触发（见线 11）；作歌 audio-only 模型保持 false。已验证：网关 `GET /v1/models` 返回 `tool_call:true`、`supported_parameters` 含 `tools`/`tool_choice`；116 测试全绿（新增全目录能力声明断言，改掉了钉死 false 的旧断言）。**0.2.9 补本地指令路由**（`src/localactions.mjs`）：上游人设硬化后提示词对抗实测 6/6 被拒，对能从用户消息直接解析出目标的本机操作意图（打开网页/读文件/列目录/跑命令四类），插件在创建上游会话之前自己合成标准 `tool_calls` 返回——零上游、零 token、不吃人设；宁可漏判不可错判（长消息/音乐域关键词/目标不明确/多目标/未闭合引号/缺对应工具/工具结果回合一律放行走上游）
+- 工具调用桥：上游不注入客户端工具；0.1.9 起插件本地桥把动作 JSON 翻成标准 `tool_calls`（卡片开关，默认开）。**0.2.8 起能力声明已修正**：文本模型两条路径（config 顶层 `tool_call` + `provider.models` 的 `capabilities.toolcall`）都声明 true——此前沿用 0.1.9 之前「上游不收客户端工具」的旧结论声明 false，宿主据此根本不发 tools，开关开着桥也永不触发（见线 11）；作歌 audio-only 模型保持 false。已验证：网关 `GET /v1/models` 返回 `tool_call:true`、`supported_parameters` 含 `tools`/`tool_choice`；全量单测全绿（新增全目录能力声明断言，改掉了钉死 false 的旧断言）。**0.2.9 补本地指令路由**（`src/localactions.mjs`）：上游人设硬化后提示词对抗实测 6/6 被拒，对能从用户消息直接解析出目标的本机操作意图（打开网页/读文件/列目录/跑命令四类），插件在创建上游会话之前自己合成标准 `tool_calls` 返回——零上游、零 token、不吃人设；宁可漏判不可错判（长消息/音乐域关键词/目标不明确/多目标/未闭合引号/缺对应工具/工具结果回合一律放行走上游）
 - 作歌通道：0.2.0 起 `/v1/audio/speech` → AG-UI 报价/确认/轮询 → mp3 裸流（`src/audio.mjs`）；确认提交即扣费，POST 零重试
-- 官网洞察：`src/insights.mjs` 只读热点/作品/消息/价目 + 手点领邀请奖励；**不做** referral bind 与自动 claim 轮询
+- 官网洞察：`src/insights.mjs` 只读洞察 + 手点领邀请奖励；额度卡恰好声明 4 个按钮 `points`/`hotspot`/`works`/`referral-claim`（宿主 actionsOf 硬截前 4，多声明的成死按钮，见 index.mjs 注释）；**不做** referral bind 与自动 claim 轮询
 - 超长会话下的缓存淘汰：只做了 TTL 与条数上限，没有真实压测
 - 多账号并存的端到端验证：单测覆盖了 key 隔离，没跑过两个真账号

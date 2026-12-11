@@ -16,7 +16,7 @@ import {
   staticModels, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_POINTS_EXPIRATIONS, P_CHAT, LOGIN_URL, INVITE_URL,
   P_SESSION_BOOTSTRAP,
-  MAX_FORWARDED_USER_CHARS, MAX_FORWARDED_SYSTEM_CHARS, MAX_TOOL_RESULT_CHARS, CONTEXT_REPLAY_MAX_CHARS, SUCCESS_BIZ_CODES, capForUpstream,
+  MAX_FORWARDED_USER_CHARS, MAX_FORWARDED_SYSTEM_CHARS, MAX_TOOL_RESULT_CHARS, CONTEXT_REPLAY_MAX_CHARS, SUCCESS_BIZ_CODES, capForUpstream, num,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, mbHeaders,
@@ -26,13 +26,13 @@ import {
   loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage, historyTranscript
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
-import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
+import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage, guardReadOnlyWaf } from "./src/waf.mjs"
 import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
-import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact } from "./src/errors.mjs"
+import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact, STATUS_OF } from "./src/errors.mjs"
 
 const snapshotModels = () => staticModels()
 
@@ -379,6 +379,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       if (e?.code === CODES.missingAccount && e?.status === 400) {
         return errorResponse(e.message, CODES.missingAccount, { status: 400 })
       }
+      // 0.2.39：createSession 现在保留真实 HTTP 状态/退避头 —— 429 仍是 429+Retry-After、
+      // 超时仍是 504，不再一律吞成 502 upstream_error 诱导宿主重试（与 chat POST 同口径）。
+      if (e?.status === 429) {
+        const secs = Math.max(1, Math.ceil((e.retryAfterMs ?? 60_000) / 1000))
+        return errorResponse(e.message, CODES.rateLimited, { status: 429, headers: { "retry-after": String(secs) } })
+      }
+      if (e?.status === 504 || e?.name === "TimeoutError") {
+        return errorResponse(e.message, CODES.upstreamTimeout, { status: 504 })
+      }
       // ⚠ 不能退化去「不带 threadId 继续」：实测空 threadId 时上游回的是
       //   HTTP 200 + RUN_ERROR safety_revoke「当前内容生成异常，请调整后重新发起」——
       //   用户会以为是内容违规，改半天 prompt 也修不好。这里必须硬失败并说清原因。
@@ -595,6 +604,18 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             CODES.upstreamError,
           )
         }
+        // 0.2.39：HTTP 200 + OpenAI 形状**错误信封**（doc.error）不许当正文透传（A1 新形状）。
+        // 旧版只查顶层 code/success/ok，{error:{code:"rate_limited",message:"…token=…"}}
+        // 直接 200 放行（宿主把错误当回答），错误内回显的 token 也未脱敏。映射 code/status、
+        // 脱敏 message、429 补退避头。
+        if (doc?.error && (doc.error.code || doc.error.message)) {
+          const ecode = Object.values(CODES).includes(String(doc.error.code)) ? String(doc.error.code) : CODES.upstreamError
+          const estatus = Number(doc.error.status) || STATUS_OF[ecode] || 502
+          return errorResponse(redact(String(doc.error.message ?? doc.error.code), [creds.token]), ecode, {
+            status: estatus,
+            ...(estatus === 429 ? { headers: { "retry-after": "60" } } : {}),
+          })
+        }
         // 真业务 JSON 放行 ⇒ 风控退避清零。⚠ 必须在桥动作分支**之前**清（第七轮）：
         // 动作放行同样是成功业务响应，此前只在文本透传前清，动作路径漏清 ⇒
         // hits 连击计数不复位，下次 WAF 命中冷却翻倍，违反「成功一次即清零」。
@@ -607,6 +628,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           if (act.length) {
             return wantStream ? toolCallSseResponse({ model, action: act, usage: doc?.usage }) : toolCallJsonResponse({ model, action: act, usage: doc?.usage })
           }
+        }
+        // 0.2.39：放行必须是合法 OpenAI completion 形状（有 choices 数组）——
+        // {} 空信封 / 未知形状没有回答，原样 200 透传会让宿主把空 JSON 当模型回答。
+        if (!Array.isArray(doc?.choices)) {
+          return errorResponse(`MusicBuddy 返回了非预期内容：${redact(text, [creds.token]).slice(0, 200)}`, CODES.upstreamError)
         }
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
       }
@@ -629,15 +655,19 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       }
       let source = upstream
       if (wantStream) {
-        const probe = await peekAguiStream(upstream, { peekChars: BRIDGE_PEEK_CHARS })
+        const probe = await peekAguiStream(upstream, { peekChars: BRIDGE_PEEK_CHARS, signal })
         if (!probe.signalled && !probe.ended && !probe.failed) {
-          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token })
+          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal })
         }
         source = probe.replay()
       }
       const doc = await aggregate(source)
       if (!doc || doc.error) {
-        return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, { status: doc?.error?.status ?? 502 })
+        const est = doc?.error?.status ?? 502
+        return errorResponse(doc?.error?.message ?? "上游返回无法解析", doc?.error?.code ?? CODES.upstreamError, {
+          status: est,
+          ...(est === 429 ? { headers: { "retry-after": "60" } } : {}),
+        })
       }
       let content = String(doc?.choices?.[0]?.message?.content ?? "")
       let actions = parseActions(content, toolNames, toolIndex)
@@ -665,9 +695,20 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION },
             creds.accountId, upstreamFetch, signal)
           aguiBody.threadId = freshThread
+          // 0.2.39：纠偏换全新 thread 后必须**回放此前对话**，否则动作成功重绑到
+          // 只收到一条消息的新 thread ⇒ 后续每轮 fresh=false 不再回放 ⇒ 整段对话失忆
+          //（探针实证：thread-2 首消息与工具轮都不含早期项目上下文）。0.2.37 只挡了
+          // 文本分支重绑，动作分支仍丢上下文。这里把历史并进当前消息头部（上游只读
+          // 最后一条），让干净 thread 也带全上下文，重绑才安全。
+          const replayHeader = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
+          const replaySep = "\n\n【当前消息】\n"
+          const baseContent = String(aguiBody.messages[0].content ?? "")
+          const replayBudget = Math.max(0, MAX_FORWARDED_USER_CHARS - baseContent.length - DENIAL_CORRECTION.length - replayHeader.length - replaySep.length - 60)
+          const transcript = historyTranscript(allMsgs, lastRealUserIdx >= 0 ? lastRealUserIdx + 1 : allMsgs.length, Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
+          const withReplay = transcript ? `${replayHeader}${transcript}${replaySep}${baseContent}` : baseContent
           // 0.2.37：纠偏文本必须保留 —— 旧版追加后整体按头部截断，长用户消息下
           // 纠偏整段被切掉（重试变成「同问题换个新 thread 再问一遍」）。
-          aguiBody.messages[0].content = `${capForUpstream(aguiBody.messages[0].content, MAX_FORWARDED_USER_CHARS - DENIAL_CORRECTION.length - 2)}\n\n${DENIAL_CORRECTION}`
+          aguiBody.messages[0].content = `${capForUpstream(withReplay, MAX_FORWARDED_USER_CHARS - DENIAL_CORRECTION.length - 2)}\n\n${DENIAL_CORRECTION}`
           const up2 = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
             method: "POST",
             headers: mbHeaders(creds.token, creds.accountId),
@@ -709,7 +750,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       return wantStream ? contentSseResponse({ model, content, usage: doc?.usage }) : contentJsonResponse({ model, content, usage: doc?.usage })
     }
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal })
       : translateAguiJson(upstream, { model, sessionID: sid, token: creds.token })
   }
 
@@ -743,7 +784,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       id: PROVIDER,
       async models(given, { auth, signal, refresh } = {}) {
         const creds = credsOf(auth)
-        if (!creds.token || !creds.accountId) return snapshotModels()
+        if (!creds.token || !creds.accountId) {
+          const fallback = given?.models ?? snapshotModels()
+          try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
+          try { fallback[Symbol.for("magpie.fellBackWhy")] = "未登录 MusicBuddy" } catch {}
+          return fallback
+        }
 
         // WAF 冷却期内不打上游（与 handleChat 同口径）：宿主会反复调 models 钩子，
         // 冷却期里每次拉目录都是一次撞风控。直接交回带 fellBack 标记的兜底表。
@@ -797,8 +843,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             try { fallback[Symbol.for("magpie.fellBack")] = true } catch {}
             try { fallback[Symbol.for("magpie.fellBackWhy")] = `MusicBuddy 模型目录拉取失败：${e?.message ?? e}` } catch {}
             // 失败短 TTL：兜底表带 fellBack 标记缓存 30s，故障期宿主反复调钩子不再反复打上游。
-            // 同样只在「本 pending 仍是登记的那个」时写回（重登清缓存后不得写回陈旧兜底）
-            if (modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models: fallback, failed: true })
+            // 同样只在「本 pending 仍是登记的那个」时写回（重登清缓存后不得写回陈旧兜底）。
+            // 0.2.39：调用方取消不缓存兜底（否则一次取消让目录 30s 停在 fellBack 静态表）。
+            if (!signal?.aborted && modelCache.get(key)?.pending === pending) modelCache.set(key, { at: Date.now(), models: fallback, failed: true })
             return fallback
           }
         })()
@@ -918,15 +965,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const creds = credsOf(auth)
         if (!creds.token) throw Object.assign(new Error("未登录"), { signIn: "expired" })
         // MusicBuddy 无独立 refresh 端点；配合 expires: 0，宿主永远不会走到这里。
-        // 重登/换号时把该账号的 thread 缓存清掉：新 token 复用旧 threadId，
-        // 上游会把它当成别人的会话。
-        if (creds.accountId) {
-          // 与 forgetAccount 同口径：清 thread 的同时 bump 代际，
-          // 在途纠偏重试的 threadSet 据此放弃写回（第七轮）
-          authEpoch.set(creds.accountId, (authEpoch.get(creds.accountId) ?? 0) + 1)
-          const prefix = `${creds.accountId}\u0000`
-          for (const k of [...threadCache.keys()]) if (k.startsWith(prefix)) threadCache.delete(k)
-        }
+        // 重登/换号时清掉该账号的全部缓存（thread/model/usage/daily）并 bump 代际。
+        // 0.2.39：直接复用 forgetAccount —— 旧版手写副本只清 thread + bump 代际，
+        // 漏了 model/usage/daily（第十四轮给 forgetAccount 补全时这份副本没跟上，
+        // 注释声称「与 forgetAccount 同口径」实际只清 1/4，跨路径漂移）。
+        if (creds.accountId) forgetAccount(creds.accountId)
         return undefined
       },
 
@@ -1062,6 +1105,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             headers: mbHeaders(creds.token, creds.accountId),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
           })
+          // 0.2.39：只读面 WAF 守卫 —— 风控页先命中余额端点时记冷却并说人话（旧版只报
+          // 通用「code 」错误且不记账，宿主周期刷新额度卡持续撞风控）。
+          const wms = await guardReadOnlyWaf(res)
+          if (wms > 0) return { error: wafMessage(wms), windows: [], signIn: "kept" }
           const { doc, ok, expired, missingAccount, code } = await parseMb(res)
           if (missingAccount) {
             return { error: "上游不认这个账号 ID（X-Account-Id），请重新登录导入", windows: [], signIn: "kept" }
@@ -1073,9 +1120,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           // 注意：没有 currentPlanName，也没有冻结积分的解冻时间。plan 得另打 user/info。
           const data = doc?.data ?? {}
           const availRaw = data.availablePoints ?? data.balance ?? data.points
-          const has = availRaw !== undefined && availRaw !== null && Number.isFinite(Number(availRaw))
-          const avail = has ? Number(availRaw) : 0
-          const frozen = Number(data.frozenPoints ?? 0)
+          const availN = num(availRaw)
+          const has = availN !== null
+          const avail = availN ?? 0
+          const frozen = num(data.frozenPoints)
 
           // 额度卡的主窗口。优先用「今日消耗 / 今日起始池」的数量型窗口 ——
           // 只有这样才有进度条（契约里没有 used 的窗口是 text-only，路由也不计入）。
@@ -1124,9 +1172,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               headers: mbHeaders(creds.token, creds.accountId),
               signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000),
             })
+            if (await guardReadOnlyWaf(er) > 0) throw new Error("waf-skip") // 记冷却，跳过过期窗口
             const ed = await parseMb(er)
-            const exp = Number(ed?.doc?.data?.totalExpiringPoints ?? 0)
-            const days = Number(ed?.doc?.data?.windowDays ?? 0)
+            const exp = num(ed?.doc?.data?.totalExpiringPoints)
+            const days = num(ed?.doc?.data?.windowDays)
             if (ed.ok && Number.isFinite(exp) && exp > 0) {
               windows.push({
                 name: "即将过期",
@@ -1173,8 +1222,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           return out
         } catch (e) {
           const fail = { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
-          // 失败结果同样守卫：重登后不得把旧登录时代的失败缓存回去
-          if (usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
+          // 0.2.39：调用方取消（signal.aborted）不是上游故障 —— 不写失败缓存。
+          // 旧版无条件缓存 5s，单飞里第一个调用方取消后，后续全新调用方也吃缓存失败
+          //（探针实证 E2：第三个新调用方未打上游仍失败）。失败结果同样守卫重登竞态。
+          if (!signal?.aborted && usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
           return fail
         }
         })()
@@ -1223,21 +1274,23 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             headers: mbHeaders(creds.token, creds.accountId),
             signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
           })
+          const awms = await guardReadOnlyWaf(res)
+          if (awms > 0) return { message: wafMessage(awms) }
           const { doc, ok, code } = await parseMb(res)
           if (!ok) return { message: `消费明细读取失败（code ${code}）` }
           // 响应对应实测（2026-12-08）：data.{total, pageNo, pageSize, items[]}
           //   items[].{consumptionId, title, pointDelta, entryType, displayDelta, balanceAfter, occurredTime}
           const items = doc?.data?.items ?? doc?.data?.list ?? doc?.data?.records ?? []
-          const total = Number(doc?.data?.total ?? 0)
+          const total = num(doc?.data?.total)
           if (!Array.isArray(items) || !items.length) return { message: "还没有消费记录" }
           const last = items[0]
-          const delta = Number(last.pointDelta ?? last.displayDelta ?? 0)
+          const delta = num(last?.pointDelta ?? last?.displayDelta)
           const what = String(last.title ?? "对话")
-          const after = Number(last.balanceAfter)
+          const after = num(last?.balanceAfter)
           const when = String(last.occurredTime ?? "")
           const tail = Number.isFinite(after) ? `，余额 ${after}` : ""
           return {
-            message: `共 ${total} 条。最近一条：${what} ${delta < 0 ? `消耗 ${-delta}` : `增加 ${delta}`} 积分${tail}${when ? `（${when}）` : ""}`,
+            message: `${total !== null ? `共 ${total} 条。` : ""}最近一条：${what} ${delta === null ? "数额上游未报" : `${delta < 0 ? `消耗 ${-delta}` : `增加 ${delta}`} 积分`}${tail}${when ? `（${when}）` : ""}`,
           }
         } catch (e) {
           return { message: `消费明细读取失败：${e?.message ?? e}` }
@@ -1284,11 +1337,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CONSUMPTIONS}?page=1&pageSize=100`, {
             headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
           })
+          if (await guardReadOnlyWaf(res) > 0) return { error: "queryFailed" } // 记冷却
           const { doc, ok, expired, missingAccount } = await parseMb(res)
           if (missingAccount) return { error: "missingAccount" }
           if (expired) return { error: "expired" }
           if (!ok) return { error: "queryFailed" }
-          const items = doc?.data?.items ?? []
+          if (!Array.isArray(doc?.data?.items)) return { error: "queryFailed" }
+          const items = doc.data.items
           const daily = items.find((x) => {
             if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
             if (!/每日登录/.test(String(x?.title ?? ""))) return false
@@ -1312,10 +1367,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           const boot = await upstreamFetch(`${API_BASE}${P_SESSION_BOOTSTRAP}`, {
             method: "POST", body: "{}", headers: mbHeaders(creds.token, creds.accountId), signal: sig(),
           })
+          const bwms = await guardReadOnlyWaf(boot)
+          if (bwms > 0) return { outcome: "failed", message: wafMessage(bwms) }
           const b = await parseMb(boot)
           if (b.expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (b.missingAccount) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
-          if (!b.ok) return { outcome: "failed", message: `触发登录奖励失败：${b.message?.slice(0, 120) ?? "上游拒绝"}` }
+          if (!b.ok) return { outcome: "failed", message: `触发登录奖励失败：${redact(b.message || "上游拒绝", [creds.token]).slice(0, 120)}` }
 
           // ③ bootstrap 成功 ≠ 一定到账：再查流水实证，仍无则如实回 captcha
           await new Promise((r) => setTimeout(r, 500))
@@ -1333,7 +1390,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             message: "已触发登录，但今日每日登录积分未观察到入账（可能已领取、标题变化或流水未读全），插件不虚报到账。" }
         } catch (e) {
           if (e?.name === "AbortError") return { outcome: "failed", message: "签到被取消" }
-          return { outcome: "failed", message: `自动签到失败：${e?.message ?? e}` }
+          return { outcome: "failed", message: redact(`自动签到失败：${e?.message ?? e}`, [creds.token]) }
         }
       },
     },
@@ -1350,6 +1407,7 @@ async function planOf(creds, signal) {
       headers: mbHeaders(creds.token, creds.accountId),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000),
     })
+    if (await guardReadOnlyWaf(res) > 0) return "MusicBuddy" // 记冷却，plan 读不到回中性
     const { doc, ok } = await parseMb(res)
     if (!ok) return "MusicBuddy"
     const d = doc?.data ?? {}

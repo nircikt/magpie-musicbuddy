@@ -64,3 +64,20 @@ export function wafMessage(remainingMs) {
   const secs = Math.ceil(remainingMs / 1000)
   return `MusicBuddy 上游风控（腾讯 WAF）暂时拦下了请求，不是登录问题也不是内容问题。已自动退避 ${secs} 秒，稍后重试即可；期间请不要连续重发，连续撞风控会让风控更严。`
 }
+
+/**
+ * 只读面 WAF 守卫（0.2.39）。chat/audio 走 fetchWithRetry 出口统一识别+记账，
+ * 但 usage/models/checkin/insights/daily-usage 这些只读端点直连 mbFetch/upstreamFetch，
+ * 绕过 WAF 判定：风控页先命中只读端点时只报通用「code 」错误、**不记冷却**，
+ * 宿主周期刷新额度卡（失败 TTL 仅 5s）会持续撞风控（正是本模块要打断的恶性循环）。
+ * 本 helper 给只读面补上与 chat 同口径的识别+记账：命中 ⇒ 记一次冷却（已在冷却中
+ * 则不重复翻倍），返回剩余毫秒供调用方说人话；未命中返回 0。
+ * ⚠ 只 clone().text() 判定，不消费原 body（调用方随后还要 parseMb）。
+ */
+export async function guardReadOnlyWaf(res) {
+  let text = ""
+  try { text = await res.clone().text() } catch { return 0 }
+  if (!looksLikeWaf(text)) return 0
+  // 已在冷却中就不重复 noteWafHit（避免同一次风控被多个只读端点翻倍记账）
+  return wafCooldownRemaining() || noteWafHit()
+}

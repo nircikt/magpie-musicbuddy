@@ -6,11 +6,12 @@ import {
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
   MAX_UPSTREAM_TOOLS, MAX_SYSTEM_PROMPT_CHARS,
-  MAX_FORWARDED_USER_CHARS, CONTEXT_REPLAY_MAX_CHARS,
-  familyOf, categoryTag,
+  MAX_FORWARDED_USER_CHARS, CONTEXT_REPLAY_MAX_CHARS, MAX_TOOL_RESULT_CHARS, capForUpstream,
+  familyOf, categoryTag, num,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
-import { CODES, errorFrame, codeOfRunError, STATUS_OF, redact } from "./errors.mjs"
+import { CODES, errorFrame, codeOfRunError, STATUS_OF, codeOfStatus, redact } from "./errors.mjs"
+import { guardReadOnlyWaf, wafMessage } from "./waf.mjs"
 
 
 // ─── 计费账本 ────────────────────────────────────────────────────────────────
@@ -45,8 +46,11 @@ export function billingSnapshot() {
 export function chargedPointsOf(ev) {
   if (ev?.type !== "CUSTOM" || ev?.name !== "musicbuddy.run_billing_summary") return null
   const v = ev.value ?? {}
-  const cp = Number(v.chargedPoints)
-  if (!Number.isFinite(cp) || cp < 0) return null
+  // 0.2.39：严格数值判定（单一真源 constants.num）。旧版 Number(v.chargedPoints) 会把
+  // null/false/""/[] 编成 0、[5] 编成 5 —— pending(300)→settled(缺失) 被 preferBilling
+  // 升级成 settled 0，真实扣分一分不记（账本与 usage 显示双双失真）。
+  const cp = num(v.chargedPoints)
+  if (cp === null || cp < 0) return null
   // ⚠ updatedAt 必须归一成有限数（第十二轮）：非数值（如 ISO 日期串）经 Number() 变 NaN，
   //   而 NaN >= x 恒 false ⇒ preferBilling 的同态比较被首帧永久冻结，之后更新的
   //   settled 真值一律被丢弃（账本记旧值、usage 显示旧值）。非有限一律当 0（最旧），
@@ -79,6 +83,10 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
     // 宿主放弃列目录时（signal）要能立刻停，别为一个没人要的列表继续等
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
   })
+  // 0.2.39：只读面 WAF 守卫 —— 风控页先命中目录端点时记冷却并说人话（旧版只报
+  // 通用「code 」错误且不记账，宿主反复列目录持续撞风控）。
+  const wafMs = await guardReadOnlyWaf(res)
+  if (wafMs > 0) throw new Error(wafMessage(wafMs))
   const { doc, ok, expired, code } = await parseMb(res)
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
@@ -153,12 +161,22 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
   // 兼容旧调用 createSession(token, stateObj, fetchImpl)
   if (typeof accountId === "function") { fetchImpl = accountId; accountId = "" }
   // 实测 2026-12-08：body 要裸 state 对象，不是 {state: "..."}（后者 400「state 必须是对象」）
-  const res = await fetchImpl(`${API_BASE}${P_SESSION_CREATE}`, {
-    method: "POST",
-    headers: mbHeaders(token, accountId),
-    body: JSON.stringify(stateObj ?? {}),
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
-  })
+  let res
+  try {
+    res = await fetchImpl(`${API_BASE}${P_SESSION_CREATE}`, {
+      method: "POST",
+      headers: mbHeaders(token, accountId),
+      body: JSON.stringify(stateObj ?? {}),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000),
+    })
+  } catch (e) {
+    // 0.2.39：网络层异常必须带真实 status —— 旧版裸 Error 落上层 catch 吞成 502，
+    // 超时被降级成「上游故障」诱导宿主重试（与 chat POST 的 fromNetworkError 口径漂移）。
+    if (e?.name === "TimeoutError") {
+      throw Object.assign(new Error(`会话创建超时：${e?.message ?? e}`), { status: 504, code: CODES.upstreamTimeout })
+    }
+    throw e
+  }
   const { doc, ok, expired, missingAccount, code } = await parseMb(res)
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
@@ -181,7 +199,19 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
     const why = code
       ? `code ${code}`
       : redact(JSON.stringify(doc ?? {}), [token]).slice(0, 200)
-    throw new Error(`创建会话失败：${why}`)
+    // 0.2.39：保留真实 HTTP 状态与退避头 —— 429 落上层必须还是 429+Retry-After
+    //（旧版裸 Error 被吞成 502 upstream_error 且丢 Retry-After，宿主指数重试放大限流）。
+    const st = Number(res.status) || 0
+    const e = new Error(`创建会话失败：${why}`)
+    if (st >= 400) {
+      e.status = st
+      e.code = codeOfStatus(st)
+      if (st === 429) {
+        const ra = Number(res.headers?.get?.("retry-after"))
+        e.retryAfterMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : 60_000
+      }
+    }
+    throw e
   }
   return String(id)
 }
@@ -320,21 +350,43 @@ export function openaiToAgui(body, threadId, modelId, opts = {}) {
   //   记得它上一轮要求调用工具，等来的却是同一个问题，只好回「没收到执行结果」。
   //   正确语义：原问题之后若还有工具结果，当前轮就应发**工具结果**（上游自有记忆，
   //   不需要重发原问题）。
-  let toolResults = []
+  let toolBlocks = []
   if (pickedIdx >= 0) {
     for (let i = pickedIdx + 1; i < messages.length; i++) {
       const m = messages[i]
       if (m?.role === "tool") {
         const t = flattenContent(m.content).trim()
-        toolResults.push(`【工具${m.name ? ` ${m.name}` : ""}返回】${t || "(空)"}`)
+        toolBlocks.push({ label: `【工具${m.name ? ` ${m.name}` : ""}返回】`, text: t || "(空)" })
       }
     }
+  }
+  // 0.2.39：工具结果**尾部优先**装配（与桥路径 0.2.37 同口径）——旧版把全部结果
+  // join 后交给最终防线保头截断，并行 3+ 工具且总长超 8000 时**最新**结果整段丢失，
+  // 模型以为后面的工具没返回、反复重跑（探针实证 10077→8000 丢 R3-NEWEST）。
+  // 关桥只应改变动作识别方式，不该改变工具结果保存语义。
+  let toolText = ""
+  if (toolBlocks.length) {
+    const kept = []
+    let used = 0
+    let omitted = 0
+    // 标注也占预算；工具名是调用方可控字符串，裁短标签防单条长名挤掉全部结果。
+    const markerBudget = `（更早的 ${toolBlocks.length} 条工具结果因长度限制省略）\n\n`.length
+    for (let i = toolBlocks.length - 1; i >= 0; i--) {
+      const b = toolBlocks[i]
+      const block = capForUpstream(b.label, 160) + capForUpstream(b.text, MAX_TOOL_RESULT_CHARS)
+      const sep = kept.length ? 2 : 0
+      if (used + block.length + sep + markerBudget > MAX_FORWARDED_USER_CHARS) { omitted = i + 1; break }
+      kept.unshift(block)
+      used += block.length + sep
+    }
+    toolText = kept.join("\n\n")
+    if (omitted > 0) toolText = `（更早的 ${omitted} 条工具结果因长度限制省略）\n\n${toolText}`
   }
 
   const aguiMessages = picked ? [(() => {
     // 工具结果轮：上一轮动作的回执，作为当前用户消息发上游（含 note 注入的锚点）
-    if (toolResults.length) {
-      return { id: msgId(), role: "user", content: toolResults.join("\n\n") }
+    if (toolBlocks.length) {
+      return { id: msgId(), role: "user", content: toolText }
     }
     const text = flattenContent(picked.content)
     // tool 结果（退化路径）仍标注来源，避免模型把工具输出当成用户原话
@@ -362,7 +414,7 @@ export function openaiToAgui(body, threadId, modelId, opts = {}) {
     const sep = "\n\n【当前消息】\n"
     const cur = String(aguiMessages[0].content ?? "")
     // 工具结果轮：原问题在 pickedIdx，必须一并回放（否则新 thread 只看到工具输出）
-    const end = toolResults.length ? pickedIdx + 1 : pickedIdx
+    const end = toolBlocks.length ? pickedIdx + 1 : pickedIdx
     // reserveChars：调用方还要在用户消息尾部追加身份块/工具 note（桥接模式），
     // 回放必须先把这部分预算留出来，否则历史会把当前消息挤出硬限（0.2.37）。
     const reserve = Number.isFinite(opts?.reserveChars) ? Math.max(0, opts.reserveChars) : 0
@@ -378,9 +430,9 @@ export function openaiToAgui(body, threadId, modelId, opts = {}) {
   //   旧版对非字符串 JSON.stringify：数组多段 text 变 JSON 语法噪声、null 变 '""'、
   //   image_url 段把整块 base64 塞进 system_prompt（一张图直接吃光 4000 预算，
   //   真正的指令一个字都进不去）。降级成占位文字才与 user 路径一致。
-  const systemText = messages.filter((m) => m?.role === "system").map((m) =>
+  const systemText = capForUpstream(messages.filter((m) => m?.role === "system").map((m) =>
     flattenContent(m.content)
-  ).join("\n").slice(0, MAX_SYSTEM_PROMPT_CHARS)
+  ).join("\n"), MAX_SYSTEM_PROMPT_CHARS)
 
   const state = {
     model_id: modelId || body?.model || DEFAULT_MODEL,
@@ -439,9 +491,28 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
  * ③ **结尾没有 \n\n**。上游正常结束但最后一帧没补空行时，那帧不能被丢掉。
  *    旧代码只在 buf.trim() 时处理，用 \n 结尾的合法帧会漏。
  */
-export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0 } = {}) {
+export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0, signal = null } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
+  // 0.2.39：取消穿透 —— signal abort 时**立刻** cancel 已锁定的 reader 并抛 AbortError，
+  // 不等 45s 空闲看门狗。fetch 的 signal 只保证「请求在途」的取消；Response 交回后
+  // body 由本层持有 reader 锁，外部直接 body.cancel() 会 TypeError（body already locked），
+  // 只有持锁的这里能立即释放上游连接（V2 同族）。
+  let abortPromise = null
+  let onAbort = null
+  if (signal) {
+    abortPromise = new Promise((_, reject) => {
+      onAbort = () => {
+        // 先 reject 再 cancel：cancel 会把在途 read()  resolves 成 {done:true}，
+        // 若先 cancel，Promise.race 可能先收到 done 而把取消误判成正常流尽。
+        reject(new DOMException("This operation was aborted", "AbortError"))
+        try { reader.cancel()?.catch?.(() => {}) } catch {}
+      }
+    })
+    abortPromise.catch(() => {})   // 竞速没消费时不要变成 unhandled rejection
+    if (signal.aborted) onAbort()
+    else signal.addEventListener("abort", onAbort, { once: true })
+  }
   // 大帧优化：未成帧文本只 append 进数组，见到 \n\n 才 join 一次。
   // 旧实现每 chunk 对整串 split，2MB 单帧按 1KB 切片是 O(n²)（对方实测 454ms）；
   // 现在无分隔符的块零拷贝（~2ms）。
@@ -533,7 +604,11 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
       const waits = [reader.read()]
       if (idle) waits.push(idle)
       if (terminalDrain) waits.push(terminalDrain)
+      if (abortPromise) waits.push(abortPromise)
       const { done, value } = await Promise.race(waits)
+      // 双保险：reader.cancel() 会把在途 read 解成 {done:true}，微任务排序可能让
+      // done 先赢竞速 —— abort 已发生就必须按取消抛，不能当正常流尽收口。
+      if (signal?.aborted) throw new DOMException("This operation was aborted", "AbortError")
       if (done) break
 
       // stream 模式：中文一个字符 3 字节，可能被切在两个 chunk 之间
@@ -562,9 +637,13 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
   } finally {
     clearTimeout(timer)
     clearTimeout(terminalTimer)
+    // 摘掉 abort 监听：流已收口，迟到的 abort 不该再碰已释放的 reader（防泄漏）
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort)
     // RUN_ERROR / RUN_FINISHED 让调用方提前 break 时上游连接还开着 ——
     // 不取消就是一条半开连接，上游继续算、继续扣积分。
-    try { await reader.cancel() } catch {}
+    // cancel 的底层清理 Promise 也可能挂死；发起取消后立即释放锁，不让 finally
+    // 延迟 AbortError 的交付（取消钩子已同步通知 source、在途 read 已被终结）。
+    try { reader.cancel()?.catch?.(() => {}) } catch {}
     try { reader.releaseLock() } catch {}
   }
 }
@@ -584,8 +663,24 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
  *   · usage.completion_tokens 是 ceil(chars/1.5) 估算，加 estimated:true 标注；
  *     prompt_tokens 仍是上游 context_usage_updated 的真值。
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false, token = "" }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false, token = "", signal = null }) {
   const enc = new TextEncoder()
+  // 0.2.39：取消穿透 —— 内部 AbortController 把「外部 signal abort」与「下游
+  // reader.cancel()」统一转发给 parseAguiSSE：body 的 reader 锁在解析层手里，
+  // 只有它能立刻 cancel（直接 upstream.body.cancel() 会因 body already locked 抛
+  // TypeError，旧版因此只剩 45s 看门狗兜底：abort 后上游 cancel=0 直到超时误报 504）。
+  const ac = new AbortController()
+  let onExternalAbort = null
+  if (signal) {
+    if (signal.aborted) ac.abort(signal.reason)
+    else {
+      onExternalAbort = () => ac.abort(signal.reason)
+      signal.addEventListener("abort", onExternalAbort, { once: true })
+    }
+  }
+  // 下游 cancel / 流已收口后禁止再 enqueue/close（cancel 后 controller.close() 会抛
+  // TypeError，enqueue 同理）；所有出口统一走 send()。
+  let dead = false
   const stream = new ReadableStream({
     async start(controller) {
       let finished = false
@@ -594,6 +689,10 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       let sentRole = false
       let usedInput = 0
       let text = ""
+      const send = (frameStr) => {
+        if (dead) return
+        try { controller.enqueue(enc.encode(frameStr)) } catch { dead = true }
+      }
       // 正文通道去重（第二十轮）：同一 messageId 首见通道锁定，与 audio runChatTurn 同口径
       const textChannels = new Map()
       // 真实扣分来自 run_billing_summary（settled 优先）
@@ -627,18 +726,18 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       const deltaFrame = (delta) => {
         const d = sentRole ? delta : { role: "assistant", ...delta }
         sentRole = true
-        controller.enqueue(enc.encode(sseFrame(chunk(id, model, d))))
+        send(sseFrame(chunk(id, model, d)))
       }
       // 正常结束帧：include_usage 开启时 usage 独立 choices:[] 帧（OpenAI 规范）
       const finishFrame = (usage) => {
         if (includeUsage) {
-          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop"))))
-          if (usage) controller.enqueue(enc.encode(sseFrame({
+          send(sseFrame(chunk(id, model, {}, "stop")))
+          if (usage) send(sseFrame({
             id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model,
             choices: [], usage,
-          })))
+          }))
         } else {
-          controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "stop", usage))))
+          send(sseFrame(chunk(id, model, {}, "stop", usage)))
         }
       }
       // 错误出口：finish_reason:"error" 的 chunk（只读 choices 的客户端可见）
@@ -648,11 +747,11 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       const errorOut = (message, code, usage = null, status) => {
         errored = true
         const safe = redact(message, [token])
-        controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "error", usage))))
-        controller.enqueue(enc.encode(sseFrame(errorFrame(safe, code, { status }))))
+        send(sseFrame(chunk(id, model, {}, "error", usage)))
+        send(sseFrame(errorFrame(safe, code, { status })))
       }
       try {
-        for await (const ev of parseAguiSSE(upstream.body, { terminalDrainMs: SSE_BODY_IDLE_MS })) {
+        for await (const ev of parseAguiSSE(upstream.body, { terminalDrainMs: SSE_BODY_IDLE_MS, signal: ac.signal })) {
           const t = ev?.type
           if (t === "CUSTOM") {
             // 平台自报的账单与上下文用量（实测事件名）。
@@ -714,7 +813,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           settleBilling()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
-          errorOut(
+          if (!errored) errorOut(
             sawContent
               ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
               : "上游没有返回任何内容就结束了",
@@ -723,19 +822,19 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           )
         }
         // [DONE] 只在正常结束发：错误后补 [DONE] 会被标准客户端当成功收尾
-        if (!errored) controller.enqueue(enc.encode("data: [DONE]\n\n"))
+        if (!errored) send("data: [DONE]\n\n")
       } catch (e) {
         settleBilling()
         // run 已成功结束（RUN_FINISHED 已见）后，drain 晚到计费帧时的读流失败/取消/空闲超时
         // 不应把成功轮翻成错误：正文早已流式送达，按成功收口（与旧版见 FIN 即 finish 同语义）。
         if (finished && !errored) {
           finishFrame(usageOf())
-          controller.enqueue(enc.encode("data: [DONE]\n\n"))
+          send("data: [DONE]\n\n")
         } else {
-          // 用户取消（宿主 abort ⇒ 读流抛 AbortError）与上游故障分流，口径同 translateAguiJson：
-          // 499 取消不当 504 失败（agent 不该重试用户已放弃的请求）；
+          // 用户取消（宿主 abort / 下游 cancel ⇒ 解析层抛 AbortError）与上游故障分流，
+          // 口径同 translateAguiJson：499 取消不当 504 失败（agent 不该重试用户已放弃的请求）；
           // 自有超时是 TimeoutError、空闲看门狗带 idle 标记，仍归 upstream_timeout/504。
-          const aborted = e?.name === "AbortError" && !e?.idle
+          const aborted = (e?.name === "AbortError" && !e?.idle) || ac.signal.aborted
           errorOut(
             aborted ? "请求已取消" : `AG-UI 流解析失败：${e?.message ?? e}`,
             aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
@@ -744,8 +843,22 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           )
         }
       } finally {
-        controller.close()
+        if (signal && onExternalAbort) signal.removeEventListener("abort", onExternalAbort)
+        // 兜底释放：解析层若仍挂着（异常路径）由 abort 穿透取消；body 未被锁说明
+        // 解析层没启动过，直接 cancel。正常收口时两者都已是 no-op。
+        ac.abort()
+        if (upstream.body && !upstream.body.locked) {
+          try { upstream.body.cancel()?.catch?.(() => {}) } catch {}
+        }
+        if (!dead) { try { controller.close() } catch {} }
+        dead = true
       }
+    },
+    // 下游 reader.cancel()（客户端断开/停止）⇒ abort 穿透解析层，立刻取消上游
+    // 已锁定的 reader，不等看门狗（0.2.39）。reason 透传给 AbortController。
+    cancel(reason) {
+      dead = true
+      ac.abort(reason)
     },
   })
   return new Response(stream, {
@@ -787,17 +900,37 @@ const hasActionSignal = (text) => ACTION_SIGNAL_RE.test(text) || FENCE_SIGNAL_RE
  * 窗口只计 TEXT_MESSAGE_CONTENT 的字符（reasoning 不占窗口，动作在正文里）；
  * maxEvents 是内存上限，reasoning 长流也不会无限缓存。
  */
-export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 4096 } = {}) {
-  const gen = parseAguiSSE(upstream.body)
+export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 4096, signal = null } = {}) {
+  // 0.2.39：取消穿透 —— 探测窗口与 replay 共用一个内部 AbortController：外部 abort /
+  // replay 下游 cancel 都立刻取消 parseAguiSSE 锁定的 reader。只靠 gen.return() 不够：
+  // 生成器卡在在途 next()（上游挂死）时 return 会排队到 next settle 之后，最长拖满
+  // 45s 看门狗；abort 让解析层当场 cancel reader 并抛 AbortError。
+  const ac = new AbortController()
+  let onExternalAbort = null
+  const detach = () => {
+    if (signal && onExternalAbort) {
+      signal.removeEventListener("abort", onExternalAbort)
+      onExternalAbort = null
+    }
+  }
+  if (signal) {
+    if (signal.aborted) ac.abort(signal.reason)
+    else {
+      onExternalAbort = () => ac.abort(signal.reason)
+      signal.addEventListener("abort", onExternalAbort, { once: true })
+    }
+  }
+  const gen = parseAguiSSE(upstream.body, { signal: ac.signal })
   const buffered = []
   let text = ""
   let signalled = false
   let ended = false
+  let genDone = false
   let failure = null
   try {
     while (buffered.length < maxEvents) {
       const { value, done } = await gen.next()
-      if (done) { ended = true; break }
+      if (done) { ended = true; genDone = true; break }
       buffered.push(value)
       const t = value?.type
       // 终态帧：流已逻辑结束（后续可能还有计费帧，replay 会继续 drain）
@@ -810,7 +943,9 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
     }
   } catch (e) {
     failure = e   // 空闲超时 / 取消 / 读流失败：replay 时重抛，交给现有错误归一
+    genDone = true   // next() 拒绝 ⇒ 生成器已收口
   }
+  if (genDone) detach()
   const enc = new TextEncoder()
   let replayed = false
   const replay = () => {
@@ -823,15 +958,21 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
           if (i < buffered.length) { c.enqueue(enc.encode(sseFrame(buffered[i++]))); return }
           if (failure) throw failure
           const { value, done } = await gen.next()
-          if (done) { c.close(); return }
+          if (done) { detach(); c.close(); return }
           c.enqueue(enc.encode(sseFrame(value)))
         } catch (e) {
+          detach()
+          ac.abort()   // 立刻释放解析层锁定的上游 reader（gen.return 可能排队）
           try { await gen.return() } catch {}
-          c.error(e)
+          try { c.error(e) } catch {}
         }
       },
-      // 下游提前 break（RUN_FINISHED/RUN_ERROR）⇒ 取消原生成器，释放上游连接
-      async cancel() { try { await gen.return() } catch {} },
+      // 下游提前 break / cancel ⇒ abort 穿透解析层（当场取消上游），gen.return() 只做收尾
+      cancel() {
+        detach()
+        ac.abort()
+        try { gen.return()?.catch?.(() => {}) } catch {}
+      },
     })
     return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } })
   }
@@ -839,7 +980,7 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
 }
 
 /** 非流式：聚合 AG-UI SSE → chat.completion JSON */
-export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", token = "" }) {
+export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", token = "", signal = null }) {
   let content = ""
   let reasoning = ""
   const textChannels = new Map()   // 正文通道去重（第二十轮，与流式/audio 同口径）
@@ -855,8 +996,24 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
     }
   }
   try {
-  for await (const ev of parseAguiSSE(upstream.body)) {
+  for await (const ev of parseAguiSSE(upstream.body, { signal })) {
     const t = ev?.type
+    // CUSTOM（计费/上下文）不绑终态：settled 常在 RUN_FINISHED 之后才结算下发，
+    // 终态后仍要吸收（与 translateAguiStream / audio 同口径，F31）。
+    if (t === "CUSTOM") {
+      const name = String(ev?.name ?? "")
+      if (name === "context_usage_updated") {
+        const n = Number(ev?.value?.usedInputTokens)
+        if (Number.isFinite(n) && n > 0) usedInput = n
+      }
+      const cp = chargedPointsOf(ev)
+      if (cp) billing = preferBilling(billing, cp)
+      continue
+    }
+    // 0.2.39：post-FIN 守卫 —— RUN_FINISHED 之后正文/错误/重复终态一律忽略（run 已成功
+    // 收口）。旧版 JSON 路径无此守卫：晚到 RUN_ERROR 把成功轮翻成 429（流式却成功），
+    // 晚到正文被拼进答案。探针实证 stream has-error=false 而 json status=429。
+    if (finished) continue
     if ((t === "TEXT_MESSAGE_CONTENT" || t === "TEXT_MESSAGE_CHUNK") && typeof ev.delta === "string") {
       // CHUNK 通道去重（第二十轮）：与 translateAguiStream / audio runChatTurn 同口径
       const messageId = String(ev?.messageId ?? "")
@@ -867,37 +1024,36 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
     else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
     else if (t === "RUN_ERROR") error = { message: redact(ev.message || ev.code || "上游运行错误", [token]), code: codeOfRunError(ev.code, ev.message) }
     else if (t === "RUN_FINISHED") finished = true
-    else if (t === "CUSTOM") {
-      const name = String(ev?.name ?? "")
-      if (name === "context_usage_updated") {
-        const n = Number(ev?.value?.usedInputTokens)
-        if (Number.isFinite(n) && n > 0) usedInput = n
-      }
-      const cp = chargedPointsOf(ev)
-      if (cp) {
-        billing = preferBilling(billing, cp)
-      }
-    }
   }
   settleBilling()
   } catch (e) {
     settleBilling()
-    // 读流被取消 / 中途断开：返回 Response，别把异常抛给宿主
-    const aborted = e?.name === "AbortError"
-    return new Response(JSON.stringify({
-      error: {
-        message: aborted ? "请求已取消" : redact(`读取上游流失败：${e?.message ?? e}`, [token]),
-        type: "error",
-        code: aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
-        status: aborted ? 499 : 504,
-      },
-    }), { status: aborted ? 499 : 504, headers: { "content-type": "application/json" } })
+    // 0.2.39：run 已成功收口（RUN_FINISHED 已见）后 drain 晚到计费帧时的读流失败/取消，
+    // 不应把成功轮翻成错误（与流式 catch 的 finished 分支同口径）。落到下方成功装配。
+    if (finished && !error) {
+      // fall through to success assembly
+    } else {
+      // 读流被取消 / 中途断开：返回 Response，别把异常抛给宿主
+      const aborted = e?.name === "AbortError"
+      return new Response(JSON.stringify({
+        error: {
+          message: aborted ? "请求已取消" : redact(`读取上游流失败：${e?.message ?? e}`, [token]),
+          type: "error",
+          code: aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
+          status: aborted ? 499 : 504,
+        },
+      }), { status: aborted ? 499 : 504, headers: { "content-type": "application/json" } })
+    }
   }
   if (error) {
     // 状态码跟 code 走（M1）：rate_limited→429 让宿主退避，而不是 5xx 换号重试
     const status = STATUS_OF[error.code] ?? 502
+    // 0.2.39：429 必带 Retry-After（与 HTTP429 分支同口径）——旧版 JSON/桥聚合出口
+    // 丢头，宿主指数重试放大限流。缺省 60s 封顶。
+    const headers = { "content-type": "application/json" }
+    if (status === 429) headers["retry-after"] = "60"
     return new Response(JSON.stringify({ error: { message: error.message, type: "upstream_error", code: error.code, status } }), {
-      status, headers: { "content-type": "application/json" },
+      status, headers,
     })
   }
   if (!finished && !content && !reasoning) {

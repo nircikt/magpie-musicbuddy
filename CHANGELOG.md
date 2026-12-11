@@ -1,5 +1,97 @@
 # Changelog
 
+## 0.2.39 — 第四次全面自检（4×P1 / 11×P2 / 14×P3：错误吞 200 / 成功翻 429 / 双扣 / 纠偏失忆 / 取消穿透 / 编造数值 / 只读 WAF / 跨平台检查）
+
+三路并行审计（chat/bridge、auth/data、audio/scripts/docs）+ 主线复核，全 mock 探针实证。
+本轮主线仍是**历轮修复只落一处、同源副本漏改**的漂移残留，外加取消语义与数值编造两族。
+新增永久回归 `test-r4.mjs`（24）/`test-r4-stream.mjs`（31）/`test-r4-auth.mjs`（12）/
+`test-r4-checks.mjs`（9），全量 **412 测试全绿**，`scripts/check.mjs` 全通过。
+
+### P1（灾难级：双扣 / 成功翻失败 / 错误吞 200 / 失忆）
+- **作歌 pre-FIN 断流丢弃已扣费产品**：`audio.runChatTurn` 未见 `RUN_FINISHED` 就一律抛 502，
+  但此时 `taskId`（=确认已提交、已扣费）或确认卡可能已收到。宿主当上游故障重试 ⇒ **双重扣费**
+  （作歌约 300 分）。改为已收产品且非用户取消时保留收集结果继续后续链路，不翻转失败。
+- **非流式翻译缺 post-FIN 守卫**：`translateAguiJson` 在 `RUN_FINISHED` 后仍吸收晚到
+  `RUN_ERROR`/正文 —— 成功轮被晚帧翻成 429（流式却成功），晚到正文被拼进答案。与流式同口径：
+  CUSTOM（计费）终态后仍吸收，其余事件 `if(finished)continue`；读流异常已 FIN 时按成功收口。
+- **HTTP 200 错误信封当正文透传（A1 新形状）**：chat 非 SSE 分支只查顶层 `code/success/ok`，
+  `{error:{code:"rate_limited",message:"…token=…"}}` 直接 200 放行（宿主把错误当回答），
+  错误内回显 token 未脱敏；`{}` 空信封同样被当回答。新增 `doc.error` 映射（code/status/脱敏/
+  429 退避头），放行必须是有 `choices` 的合法 completion，否则 502 非预期内容。
+- **纠偏动作成功重绑无历史 thread ⇒ 失忆**：能力否认纠偏换全新 thread，0.2.37 只挡了文本分支
+  重绑，动作分支仍 `threadSet` 到只收到一条消息的新 thread ⇒ 后续每轮 fresh=false 不再回放 ⇒
+  整段对话失忆（探针实证 thread-2 不含早期项目上下文）。纠偏新 thread 先回放此前对话再追加纠偏指令，
+  重绑才安全。
+
+### P2（功能静默失效 / 误分类 / 数据错 / 资源泄漏）
+- **createSession 超时/429 被吞成 502**：裸 Error 落 threadFor catch 一律 502 upstream_error，
+  超时被降级成「上游故障」诱导重试、429 丢 Retry-After。createSession 保留真实 status/code/
+  retryAfter（TimeoutError→504、HTTP429→429+退避头），threadFor catch 透传，与 chat POST 同口径。
+- **响应交回后取消不穿透**：`translateAguiStream`/`peekAguiStream` 只有 45s 空闲看门狗兜底，
+  宿主 abort / 下游 `reader.cancel()` 后上游连接迟迟不释放（探针：abort 后 35ms cancel=0）。
+  解析层接 signal、abort 立刻 cancel 已锁定 reader 并抛 AbortError；翻译层内部 AbortController
+  把外部 abort 与下游 cancel 统一转发，监听器 finally detach。取消用例 20–31ms 即释放。
+- **计费数字强制转换编造 settled 0**：`chargedPointsOf` 用 `Number(v.chargedPoints)`，
+  null/false/""/[]→0、[5]→5，pending(300)→settled(缺失) 被升级成 settled 0，真实扣分一分不记。
+  改用共享 `constants.num` 严格判定（只认有限 number / 非空白数字串）。
+- **usage/action 组装层编造数值**：`usage` 的 `Number(availRaw)` 把 ""/false/[]→0 且 has=true ⇒
+  「0 积分」+ used=100 误判耗尽（健康账号被智能路由弃用）；frozen/expirations 同族；`action(points)`
+  `?? 0` 编「共 0 条 / 增加 0」、`Number("abc")`→NaN。全部改用共享 `num`，缺值如实「上游未报」。
+- **签到失败文案泄 token + items 非数组裸 TypeError**：`checkin` bootstrap 失败 `b.message` 只截断
+  不脱敏（上游回显 token 直进卡片）；流水 items 非数组时 `.find` 抛裸英文 TypeError。先 redact 再截断，
+  items 非数组归 queryFailed。
+- **只读面 WAF 不记账**：usage/models/checkin/insights/daily-usage 直连 mbFetch，绕过 chat 的
+  WAF 识别+冷却 —— 风控页先命中只读端点时只报通用「code 」错误且不记冷却，宿主周期刷新持续撞风控。
+  新增 `waf.guardReadOnlyWaf`（clone().text() 判定、命中记一次冷却不重复翻倍），各只读面接入。
+- **JSON/桥聚合 429 缺 Retry-After**：RUN_ERROR rate_limited 与桥聚合错误出口丢退避头，宿主指数
+  重试放大限流。429 统一补 Retry-After（缺省 60s）。
+- **单飞取消污染失败缓存**：usage/models 单飞 pending 绑首个调用方 signal，首个取消 ⇒ 失败被按
+  5s/30s 缓存，后续全新调用方也吃缓存失败/兜底目录。catch 里 `signal?.aborted` 时不写失败缓存。
+- **关桥工具结果保头截断丢最新**：0.2.37 尾部优先装配只落 bridgeOn 分支，`openaiToAgui` 非桥路径
+  仍全部 join 后保头 cap，并行 3+ 工具超 8000 时最新结果整段丢失。非桥路径同改尾部优先（单结果
+  1500、逆序保最新、标注早期省略）。
+- **能力否认误判正常报错解释**：`capabilityDenial` 第 235 行独立模式无第一人称限制，
+  「日志里的「无法访问文件」错误是路径写错了」这类引用/解释也命中 ⇒ 额外 POST 并丢正确答案。
+  要求第一人称 + 自身能力否认语义。
+- **浏览器登录 exit-0 转交误判关闭 + profile 泄漏**：转交型启动器秒退 0，此后任一次 CDP 瞬断被
+  322 行判「进程已退出」立即中止（与 292 行设计注释自相矛盾），cleanup 只杀已死启动器 PID ⇒
+  真浏览器/profile 双泄漏。CDP 失败先重探 HTTP `/json/list`，仍活就换 target 继续；cleanup 按
+  `--user-data-dir` 精确匹配本 profile 的 Chromium 残留进程（不碰用户自己的浏览器）。
+
+### P3（文案 / 边界 / 泄漏 / 描述与实现不符 / 检查可靠性）
+- **截断切断 UTF-16 代理对**：`capForUpstream` 与 system `.slice(0,4000)` 从代理对中间切断留孤高
+  代理，编码成 U+FFFD。capForUpstream 切到孤高代理即丢弃；system 改走 capForUpstream。
+- **parseMb code 未收口**：code 是上游可控任意文本，回显 token / 5000 字无截断直进 reason/错误。
+  单一真源收口：只认短业务码形状（`[\w.-]{1,16}`），其余归 unknown（仍非成功码），空串保留。
+- **refresh 只清 1/4 缓存**：注释称「与 forgetAccount 同口径」实际只清 thread+bump 代际，漏
+  model/usage/daily。直接复用 forgetAccount。
+- **未登录 models 无 fellBack 标记**：早于 0.2.29 修复，新造静态表无标记且丢 given.models。
+  复用 WAF 分支的 fallback 构造（given 优先 + 双 Symbol 标记）。
+- **credsOf 空 token: 前缀**：`access:"token:"` 把字面量 "token:" 当 token 绕过未登录守卫。排除。
+- **verifyToken 显式 accountId 不归一**：`"42abc"` 原样入库带脏 X-Account-Id。与 guessed 同口径 `\D` 归一。
+- **cdpToken accountId:true→1**：CDP 表达式 `Number(o.accountId)` 对布尔强转编造账号 ID「1」。
+  仅接受 number / 非空白数字串。
+- **insights 无上限文本**：messagesDigest 条目无 slice、toolPrices name/price 无 clip。条目限 20、
+  键限 40 字符、价目限 20 条/name 60 字符/price 严格 num。
+- **daily-usage 数值与文案**：delta/window 改共享严格 num；truncated 文案按实际页数计算。
+- **check.mjs 跨平台路径**：硬编码 `root+"\\"`/`src\\`/`[^\\]`，POSIX CI 上夹具误红、isSource 门
+  假绿。改 `path.relative`+sep 归一 `/`，测试排除正则 `/^test[^/]*\.mjs$/`。
+- **verify-release provider 门假绿**：只 ok() 打印 provider 行不断言；且 `magpie plugin list` 的
+  provider 子行 on/off 同形（不含 on 字样），据此判开关永远假绿/假红。改为读 `magpie providers`
+  实时状态（`switched off`=关，否则=开）硬门，off 或缺行即失败。
+- **测试时区炸弹**：本地日期夹具 vs 北京日界，UTC 机器每天红 8 小时。三处夹具改北京日
+  （`Date.now()+8h` 取 UTC 日期），与 isToday 同口径。
+- **README/AGENTS 文档漂移**：额度按钮实为 4 个（points/hotspot/works/referral-claim），去掉过时的
+  消息中心/工具价目/邀请页；测试命令含全部 test*.mjs；不再硬写旧测试数。
+
+### 排除项（设计取舍，记录不修）
+- `peekAguiStream` 只识别 CONTENT 不识别 CHUNK：CHUNK-only 最终 FIN 仍聚合、动作未丢，属 TTFT 性能取舍。
+- CONTENT 窗口满后才出现的动作 JSON 按正文透传：既有「窗口外宁可漏判」取舍。
+- `parseActions` 接受 `{"tool":"name"}` 无 args / `{name,args:[]}`：宁可认空动作交宿主报错。
+- POSIX 文件 `/etc/passwd` 不本地路由：本插件主打 Windows 目标。
+- `cdpToken` `o.token===t` 守卫（全新隔离 profile）、`redact` 只精确匹配传入 secret（<8 字符跳过）、
+  `files` 白名单不含测试（安装走 git/本地路径非 npm）、audio 不入 billingLedger、CDN 音频 content-type 信任。
+
 ## 0.2.38 — 第三次全面自检（3×P2 / 6×P3：成功码第三处漏改 / 登录错误泄 token / 401 判定漂移 / 死 WS 空转 / 编造 +0 / 源码按钮）
 
 三路并行审计（auth/data、bridge/actions、audio/waf/insights/scripts）+ 主线复核。

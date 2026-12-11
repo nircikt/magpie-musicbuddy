@@ -31,10 +31,8 @@ const html = (text, status = 200) =>
   new Response(text, { status, headers: { "content-type": "text/html" } })
 const WAF_PAGE = '<!DOCTYPE html><html><head><script src="https://waf.tencent.com/501page.html"></script></head><body>blocked</body></html>'
 const U = (text) => [{ role: "user", content: text }]
-const todayStr = () => {
-  const d = new Date()
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
-}
+// 北京日界（Date.now()+8h 取 UTC 日期），与 src/daily-usage.mjs isToday 同口径，与本机 TZ 无关
+const todayStr = () => new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
 
 /** globalThis.__mbFetchImpl 快照/还原；mock===undefined 表示临时摘掉注入。 */
 async function withInjectedFetch(mock, fn) {

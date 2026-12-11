@@ -4,7 +4,7 @@
 让 Claude Desktop 这类宿主把 MusicBuddy 当成一个模型供应商来用。
 
 **能干什么**：7 个聊天模型读写纯文本对话；3 个作歌模型走 `/v1/audio/speech` 出 mp3；
-本地工具桥让 agent 模式真正操作本机文件；额度卡带积分/冻结/即将过期/邀请进度与五个洞察按钮。
+本地工具桥让 agent 模式真正操作本机文件；额度卡带积分/冻结/即将过期/邀请进度与四个洞察按钮。
 **不能干什么**：不收图片和文件进模型；不做 referral 绑定与自动领奖轮询；不碰支付/签约/实名。下面逐条写清。
 
 ## 能力边界
@@ -52,14 +52,14 @@ curl -s http://127.0.0.1:3425/v1/audio/speech -H "Authorization: Bearer $KEY" \
 
 ## 额度卡洞察按钮
 
-| 按钮 | 端点（只读，除领奖励） |
-|---|---|
-| 查消费明细 | `/api/points/consumptions` |
-| 热点选题 | `/api/hotspot-events*` + `/api/inspiration-center/prompt-templates` |
-| 作品数据 | `/api/business-analysis/data-overview` / `promotion-overview` |
-| 消息中心 | `/api/messages/realtime-unread` / `latest` |
-| 工具价目 | `/api/points/tools/price` |
-| 领邀请奖励 | `/api/referral/code/claim` + `milestone/claim`（**仅手点触发**） |
+宿主只保留卡片**前 4 个**按钮，多声明的会被静默丢弃成死按钮，所以恰好声明这 4 个：
+
+| 按钮 | id | 端点（只读，除领奖励） |
+|---|---|---|
+| 查消费明细 | `points` | `/api/points/consumptions` |
+| 热点选题 | `hotspot` | `/api/hotspot-events*` + `/api/inspiration-center/prompt-templates` |
+| 作品数据 | `works` | `/api/business-analysis/data-overview` / `promotion-overview` |
+| 领邀请奖励 | `referral-claim` | `/api/referral/code/claim` + `milestone/claim`（**仅手点触发**） |
 
 窗口：今日消耗进度、积分余额、冻结积分、即将过期（31 天）、邀请进度 x/10。
 **不做** referral bind（不可逆 + 链式互绑封号风险）、不做自动 claim 轮询。
@@ -91,7 +91,7 @@ token 没有 refresh 端点，失效只能重登。插件因此不声明自动�
   每日送的 1000 分不作为分母——那是当天赠送的量，用户实际从累计余额里扣，拿它当分母会算出「已用 180%」。
 - 积分余额单独一条窗口，看还剩多少。
 - 冻结积分再单独一条：它会在某个时间点解冻，和余额不是同一笔钱。
-- 卡片上有两个按钮：查消费明细、邀请页。
+- 卡片按钮就是上面那 4 个：`points` / `hotspot` / `works` / `referral-claim`，没有更多。
 - 拿不到今日消耗时只显示余额，不编分母。
 
 每日积分在登录时由服务端自动发放，规则来自 `/api/points/reward-rules`：
@@ -126,6 +126,13 @@ magpie quota musicbuddy --json
 | 回答被截断，带 `upstream_timeout` | 上游的流断了 | 重试一次；反复出现看日志 |
 
 先跑 `magpie quota musicbuddy --json`：能读到余额，说明 token 和 `X-Account-Id` 都有效，问题在后面几步。
+
+## 开发自检
+
+```powershell
+node --test "test*.mjs"     # 全部单测（test.mjs / test-polish.mjs / test-r4*.mjs …），全 mock，不需要登录态
+node scripts/check.mjs      # 语法/词表/文件卫生/manifest 自检；单测步自动发现根目录全部 test*.mjs
+```
 
 ## 文件
 

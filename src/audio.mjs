@@ -165,7 +165,13 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
   }
   const collected = { confirmation: null, generateToolCallId: "", taskId: "", text: "", failure: null, finished: false }
   const textChannels = new Map()
-  for await (const ev of parseAguiSSE(res.body)) {
+  // 0.2.39：pre-FIN 断流产品守卫 —— 已收 taskId（=确认已提交、已扣费）或确认卡时，
+  // 读流中断/超时**不能**翻成 502：宿主按 502 重试 ⇒ 同一首歌双扣。保留已收集产品
+  // 交上层继续（报价→提交 / 提交→轮询）；无产品仍按失败上抛。用户主动取消例外：
+  // 按取消上抛（handleAudioSpeech 归 499，不诱导重试），别替用户继续提交扣费请求。
+  let streamError = null
+  try {
+  for await (const ev of parseAguiSSE(res.body, { signal })) {
     const type = String(ev?.type ?? "")
     // CUSTOM 先处理且终态后仍吸收（第十八轮）：task_id/确认卡常在 RUN_FINISHED 之后
     // 才下发（与 translateAguiStream 计费帧同口径，F31）。continue 保证晚到 CUSTOM
@@ -208,8 +214,18 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
     }
     if (collected.failure) break
   }
+  } catch (e) { streamError = e }
   if (collected.failure) throw collected.failure
-  if (!collected.finished) throw Object.assign(new Error("作歌 SSE 流中断（未见 RUN_FINISHED）"), { status: 502 })
+  if (!collected.finished) {
+    const hasProduct = Boolean(collected.taskId || collected.confirmation)
+    // 只有调用方 signal 才证明用户取消；上游 reader 自发抛 AbortError 也可能是
+    // 传输层断流，已收产品同样保留（别把已扣费任务翻成失败诱导重试）。
+    const userAbort = Boolean(signal?.aborted)
+    // 有产品且不是用户取消：断流不翻转（taskId 已扣费 / 确认卡已下发），继续后续链路
+    if (hasProduct && !userAbort) return collected
+    if (streamError) throw streamError
+    throw Object.assign(new Error("作歌 SSE 流中断（未见 RUN_FINISHED）"), { status: 502 })
+  }
   return collected
 }
 

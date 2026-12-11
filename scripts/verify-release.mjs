@@ -100,7 +100,19 @@ try {
       } catch { bad("installed package.json unreadable: " + pj) }
     }
     const provider = lines.slice(idx + 1).find((l) => /^\s+\S+\s+\(/.test(l))
-    if (provider) ok("provider: " + provider.trim())
+    // Provider on/off is NOT reflected in `magpie plugin list` — its provider
+    // sub-line reads identically whether the provider is on or off. The real
+    // state lives in `magpie providers`: off reads "○ switched off", on reads
+    // "● signed in …" / "● ready". Gate on that live state, not the sub-line.
+    const providerId = (provider && provider.trim().match(/^(\S+)\s+\(/)?.[1]) || needle
+    let provRow = ""
+    try {
+      const provs = sh("magpie", ["providers"]).split(/\r?\n/)
+      const idRe = new RegExp("\\b" + providerId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\b")
+      provRow = provs.find((l) => idRe.test(l) && /signed in|switched off|ready|no account/i.test(l)) || ""
+    } catch (e) { bad("magpie providers failed: " + String(e.message).split("\n")[0]) }
+    const providerOn = !!provRow && !/switched off/i.test(provRow)
+    check(providerOn, providerOn ? "provider on: " + provRow.trim() : "provider not on (magpie providers): " + (provRow.trim() || "no state row for " + providerId))
   }
 } catch (e) { bad("magpie plugin list failed: " + String(e.message).split("\n")[0]) }
 

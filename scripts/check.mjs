@@ -6,10 +6,12 @@
 // 退出码 0 = 全过。任何一项失败即 exit 1，不吞。
 import { execFileSync } from "node:child_process"
 import { readFileSync, readdirSync, statSync } from "node:fs"
-import { join, dirname, extname } from "node:path"
+import { join, dirname, extname, relative, sep } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+// 相对路径一律 path.relative + sep 归一成 "/"，不硬编码 Windows "\"（POSIX 上同样成立）。
+const relPath = (f) => relative(root, f).split(sep).join("/")
 const withSmoke = process.argv.includes("--smoke")
 const fails = []
 const ok = (name, extra = "") => console.log(`PASS  ${name}${extra ? "  " + extra : ""}`)
@@ -39,12 +41,16 @@ function walk(dir, out = [], { allFiles = false } = {}) {
 const allTextFiles = walk(root, [], { allFiles: true })
 for (const f of walk(root)) {
   try { execFileSync(process.execPath, ["--check", f], { cwd: root, stdio: "pipe" }) }
-  catch (e) { bad(`语法 ${f.replace(root + "\\", "")}`, String(e?.stderr ?? e).slice(0, 200)) }
+  catch (e) { bad(`语法 ${relPath(f)}`, String(e?.stderr ?? e).slice(0, 200)) }
 }
 if (!fails.length) ok("语法（全部 .mjs）")
 
 // ── 2. 单测 ────────────────────────────────────────────────────────────────
-run("单测", process.execPath, ["--test", "test.mjs", "test-polish.mjs"])
+// 根目录全部 test*.mjs 都跑（test-r4*.mjs 等后续新增自动纳入），不再钉死两个文件。
+const testFiles = readdirSync(root)
+  .filter((n) => /^test[^/]*\.mjs$/.test(n) && statSync(join(root, n)).isFile())
+  .sort()
+run("单测", process.execPath, ["--test", ...testFiles])
 
 // ── 3. 文件里不许有裸 NUL（曾经因为用它做 key 分隔符，把 index.mjs 变成二进制文件）──
 // ── 3. 文件卫生：裸 NUL / U+FFFD / BOM / 开发机绝对路径 ─────────────────────
@@ -52,14 +58,14 @@ run("单测", process.execPath, ["--test", "test.mjs", "test-polish.mjs"])
 {
   const nul = [], fffd = [], bom = [], leak = []
   for (const f of allTextFiles) {
-    const rel = f.replace(root + "\\", "")
+    const rel = relPath(f)
     const buf = readFileSync(f)
     if (buf.includes(0)) nul.push(rel)
     if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) bom.push(rel)
     const s = buf.toString("utf8")
     if (s.includes("\uFFFD")) fffd.push(rel)
     // 源码写死别人的用户目录 = 开发机路径泄漏；测试夹具与脚本注释里的示例路径不算
-    const isSource = rel.startsWith("src\\") || rel === "index.mjs"
+    const isSource = rel.startsWith("src/") || rel === "index.mjs"
     if (isSource && /[A-Za-z]:\\Users\\/.test(s)) leak.push(rel)
   }
   const line = (name, xs) => xs.length ? bad(name, xs.join(", ")) : ok(name)
@@ -84,9 +90,9 @@ run("单测", process.execPath, ["--test", "test.mjs", "test-polish.mjs"])
   // 兜底：源码里手写的 snake_case code 字面量也要在词表内（绕过 CODES 的出最容易漏）
   const hard = []
   for (const f of walk(root)) {
-    const base = f.replace(root + "\\", "")
+    const base = relPath(f)
     // 测试夹具里的上游业务码/事件码（success、safety_revoke 等）不是本插件自造错误码
-    if (f.endsWith("errors.mjs") || /^test[^\\]*\.mjs$/.test(base)) continue
+    if (f.endsWith("errors.mjs") || /^test[^/]*\.mjs$/.test(base)) continue
     const s = readFileSync(f, "utf8")
     for (const m of s.matchAll(/\bcode:\s*"([a-z][a-z0-9_]{2,})"/g)) {
       if (!vocab.has(m[1])) hard.push(`${base}:${m[1]}`)

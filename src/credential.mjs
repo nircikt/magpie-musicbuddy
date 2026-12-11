@@ -34,7 +34,7 @@ export function credsOf(auth) {
     const m = cookiePrefix.match(/(?:tme-header-token|musicBuddyHeaderToken)=([^;]+)/i)
     if (m) token = m[1].trim()
   }
-  if (!token && raw && !raw.includes("{") && !raw.startsWith("cookie:")) token = raw
+  if (!token && raw && !raw.includes("{") && !raw.startsWith("cookie:") && !/^token:\s*$/i.test(raw)) token = raw
   const uid = String(meta.uid ?? auth.uid ?? "") || (token ? createHash("sha256").update(token).digest("hex").slice(0, 12) : "")
   return {
     token,
@@ -104,7 +104,12 @@ export const mbFetch = (fetchImpl) =>
 export async function parseMb(res) {
   let doc
   try { doc = await res.json() } catch { doc = null }
-  const code = String(doc?.code ?? "")
+  // 0.2.39：code 是上游可控任意文本 —— 实测信封会回显请求头 token（BUG #166 同族），
+  // 旧版把任意长 code 原样内插进 reason/错误/fellBackWhy（5000 字无截断、token 直进 GUI）。
+  // 单一真源收口：只认短业务码形状（字母数字._- ≤16），其余归 "unknown"（仍非成功码，
+  // 走错误出口）；空串保留（= 信封没有 code 字段）。
+  const rawCode = String(doc?.code ?? "")
+  const code = rawCode === "" || /^[\w.-]{1,16}$/.test(rawCode) ? rawCode : "unknown"
   const message = String(doc?.message ?? doc?.msg ?? "")
   // 0.2.37：与 chat 路径共用成功码白名单（单一真源 constants.SUCCESS_BIZ_CODES）。
   // 旧版只认 code:"0"，上游回 "200"/"success" 时整条只读面集体误报失败。
@@ -154,7 +159,9 @@ export async function verifyToken(token, accountId = "", fetchImpl, signal) {
   const displayName = String(singer?.name ?? data?.displayName ?? "")
   // 尽量从 user/info 里把账号 ID 捞出来（抓包只确认过 localStorage 那份，接口有就更好）
   const guessed = String(data?.accountId ?? data?.account?.id ?? "").replace(/\D/g, "")
-  const acc = String(accountId ?? "").trim() || guessed
+  // 0.2.39：显式 accountId 也做 \D 归一（与 guessed 同口径）——"42abc" 原样入库会让
+  // X-Account-Id 头带脏值，上游 401 后误标 expired。现有调用方都预归一，这是防御纵深。
+  const acc = String(accountId ?? "").replace(/\D/g, "") || guessed
 
   if (!acc) {
     return {

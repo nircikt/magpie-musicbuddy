@@ -648,8 +648,9 @@ test("契约: auth.options 只能是布尔开关", async () => {
 test("契约: usage 顶层 balance 是字符串；有今日消耗时给数量型进度条", async () => {
   const p = await MusicBuddyPlugin({})
   const origFetch = globalThis.fetch
-  const today = new Date()
-  const stamp = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")} 10:00:00`
+  // 北京日界（Date.now()+8h 取 UTC 日期），与 src/daily-usage.mjs isToday 同口径，与本机 TZ 无关
+  const today = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const stamp = `${today} 10:00:00`
 
   globalThis.fetch = async (url) => {
     const u = String(url)
@@ -1250,8 +1251,9 @@ test("契约: 额度缓存按账号分开", async () => {
 test("契约: 赠送的积分不能算成今日消耗", async () => {
   const p = await MusicBuddyPlugin({})
   const origFetch = globalThis.fetch
-  const now = new Date()
-  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")} 09:00:00`
+  // 北京日界（+8h 取 UTC 日期），与 isToday 同口径；本机 TZ 不再影响夹具
+  const now = new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
+  const stamp = `${now} 09:00:00`
   globalThis.fetch = async (url) => {
     const u = String(url)
     if (u.includes("/user/info")) {
