@@ -20,7 +20,7 @@ import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { browserTokenLogin, cdpToken, _internal as blInternal } from "./src/browser-login.mjs"
@@ -1402,4 +1402,107 @@ test("code11: browserTokenLogin 全链路本地 HTTP+WS 捕获及 cleanup", asyn
   } finally {
     childProcess.spawn = oldSpawn; childProcess.execFileSync = oldExec; syncBuiltinESMExports(); await mock.close()
   }
+})
+
+// ─── 第十二轮代码猎查（code12）：计费 updatedAt 归一 / threadCache pending 淘汰 / 轮询 429 日期退避 ───
+
+test("code12: chargedPointsOf updatedAt 非有限归一 0，数值/数字串/缺省行为不变", () => {
+  const mk = (updatedAt) => ({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 6, status: "settled", updatedAt } })
+  // 非数值（ISO 串/乱串/对象）→ 0，不再产 NaN（NaN >= x 恒 false 会冻结 preferBilling 同态比较）
+  for (const bad of ["2026-12-11T06:00:00Z", "bad", {}, []]) {
+    assert.equal(chargedPointsOf(mk(bad)).updatedAt, 0, JSON.stringify(bad))
+  }
+  assert.equal(chargedPointsOf(mk(true)).updatedAt, 1, "Number(true)=1 有限，当最旧时间戳，无害")
+  assert.equal(chargedPointsOf(mk(123)).updatedAt, 123)
+  assert.equal(chargedPointsOf(mk("123")).updatedAt, 123)
+  assert.equal(chargedPointsOf(mk(undefined)).updatedAt, 0)
+  assert.equal(chargedPointsOf(mk(null)).updatedAt, 0)
+  // points 侧守卫不变
+  assert.equal(chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: -1 } }), null)
+})
+
+test("code12: 首帧 updatedAt 非数值不冻结同态比较，settled 真值取新帧入账（流式/非流式双路径）", async () => {
+  const c12Bill = (points, status, updatedAt) => ({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: points, status, updatedAt } })
+  const events = [
+    { type: "TEXT_MESSAGE_CONTENT", delta: "ok" },
+    c12Bill(6, "settled", "2026-12-11T06:00:00Z"),   // 首帧 updatedAt 非数值（修前 NaN 冻结）
+    c12Bill(3, "settled", 1765432100000),            // 更新的 settled 真值必须覆盖
+    { type: "RUN_FINISHED" },
+  ]
+  const sseBody = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
+  for (const translate of [translateAguiJson, translateAguiStream]) {
+    const before = billingSnapshot()
+    const out = await (await translate(new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } }), { model: "m", sessionID: "c12-billing" })).text()
+    assert.match(out, /"charged_points":3/)
+    assert.match(out, /"billing_status":"settled"/)
+    assert.equal(billingSnapshot().total - before.total, 3, "账本按最新 settled 真值记 3，不是被冻结的 6")
+    assert.equal(billingSnapshot().runs - before.runs, 1)
+  }
+})
+
+test("code12: pending 条目被 LRU 淘汰 ⇒ 写回守卫放弃缓存，请求仍成功且下一轮重建会话", async () => {
+  const { threadCache, threadSet, THREAD_MOST } = _internal
+  threadCache.clear()
+  let release, creates = 0
+  const gate = new Promise((r) => { release = r })
+  const chatSse = () => new Response(
+    `data: {"type":"TEXT_MESSAGE_CONTENT","delta":"好"}\n\ndata: {"type":"RUN_FINISHED"}\n\n`,
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  )
+  const mock = async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) {
+      creates++
+      if (creates === 1) await gate
+      return json({ ok: true, session: { id: `th-${creates}` } })
+    }
+    if (u.endsWith("/api/agui/chat")) return chatSse()
+    throw new Error(`意外 ${u}`)
+  }
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(mock, async () => {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "9" } }))
+    const chat = (sid) => ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": sid },
+      body: JSON.stringify({ model: "m", stream: false, messages: [{ role: "user", content: "聊聊今天的天气怎么样" }] }),
+    })
+    const p1 = chat("c12-evict")
+    await new Promise((r) => setTimeout(r, 30))
+    assert.ok(threadCache.get("9\u0000c12-evict")?.pending, "在途 pending 已登记")
+    for (let i = 0; i < THREAD_MOST; i++) threadSet(`c12-fill${i}`, `tf${i}`)  // 把队头 pending 挤出去
+    assert.ok(!threadCache.has("9\u0000c12-evict"), "pending 已被 LRU 淘汰")
+    release()
+    assert.equal((await p1).status, 200, "淘汰不影响本请求成功")
+    assert.ok(!threadCache.has("9\u0000c12-evict"), "被淘汰的 pending resolve 后不得写回")
+    assert.equal((await chat("c12-evict")).status, 200)
+    assert.equal(creates, 2, "下一轮重建会话")
+    assert.equal(threadCache.get("9\u0000c12-evict")?.id, "th-2")
+  })))
+  threadCache.clear()
+})
+
+test("code12: threadGet 对未过期 pending 返回 falsy 且不误删；过期 pending 删除", () => {
+  const { threadCache, threadGet } = _internal
+  threadCache.clear()
+  const pending = Promise.resolve("t")
+  threadCache.set("9\u0000c12-p", { pending, at: Date.now() })
+  assert.ok(!threadGet("9\u0000c12-p"), "pending 无 id，必须落 falsy 让 threadFor 走 inflight 分支")
+  assert.ok(threadCache.get("9\u0000c12-p")?.pending === pending, "未过期 pending 不得被 threadGet 删掉")
+  threadCache.get("9\u0000c12-p").at = Date.now() - (30 * 60_000 + 1)
+  assert.equal(threadGet("9\u0000c12-p"), "")
+  assert.ok(!threadCache.has("9\u0000c12-p"))
+  threadCache.clear()
+})
+
+test("code12: 作歌轮询 429 的 HTTP-date Retry-After 回退 60，数字透传封顶 60", async () => {
+  const ra429 = (ra) => new Response(JSON.stringify({ code: "042900" }), { status: 429, headers: { "content-type": "application/json", ...(ra ? { "retry-after": ra } : {}) } })
+  const dateRa = new Date(Date.now() + 5000).toUTCString()
+  const r1 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429(dateRa)) })
+  assert.equal(r1.status, 429)
+  assert.equal(r1.headers.get("retry-after"), "60", "Number(HTTP-date)=NaN ⇒ 回退 60，不是 NaN/0")
+  const r2 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429("12")) })
+  assert.equal(r2.headers.get("retry-after"), "12")
+  const r3 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429("120")) })
+  assert.equal(r3.headers.get("retry-after"), "60", "封顶 60")
 })

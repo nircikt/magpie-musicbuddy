@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.26 — 第十二轮全面自检（计费 updatedAt NaN 毒化比较 + 内部机制穷举）
+
+第十二轮扫最后几块尚未穷举的内部机制（fetchWithRetry 重试边界、recordBilling 账本、audio 轮询边角、threadCache LRU/TTL 并发、openaiToAgui 完整映射），101 项边界穷举，修 1 项真 bug，100 项排除：
+
+- **P3 计费 updatedAt NaN 毒化同态比较**：chargedPointsOf 的 `Number(v.updatedAt)` 对非数值（如 ISO 日期串）变 NaN，而 `NaN >= x` 恒 false ⇒ preferBilling 同态比较被首帧永久冻结，之后更新的 settled 真值一律被丢弃（账本记旧值、usage 显示旧值）。mock 实证 settled6(updatedAt=ISO 串)→settled3(数值更新) 修前实得 6/账本+6 → 修后 3/+3。修复：updatedAt 非有限一律归一 0（最旧），让后续任何正常帧覆盖它；数值输入行为零变化；跨态 pending→settled 升级本就不受 updatedAt 影响。口径说明：抓包从未见非数值 updatedAt，此修是补全已有 Number() 防御的不完整（防御产生 NaN 毒化），属逻辑缺陷修复非已观测故障。
+
+穷举排除（给证据）：fetchWithRetry 31 项（生产 3 调用点全 retries=0 POST 扣费零重试、429/5xx 重试 4xx/WAF 绝不重试、次数上限、Retry-After 秒/HTTP-date/非法/0/负全解析封顶 10s、退避期取消不再重发、重试前 cancel 旧 body、SSE/音频不 clone peek）；recordBilling 20 项（拒 0/负/NaN/Infinity、session 键控、globalThis 跨实例、LRU 500 重排、settled-only/升级增量/晚到 pending 不回退/重复 settled 单次）；audio 轮询 24 项（固定间隔无退避、429 数字 RA 透传封顶 60/HTTP-date 回退 60、轮询中 WAF 单次记账、终态判定优先 deadline、取消 499、outcome 矩阵）；threadCache 8 项（LRU 命中重排、TTL 续期、pending 被 LRU 淘汰→写回守卫放弃缓存请求仍成功下轮重建、重登交错不写回旧 token、并发同 key 去重）；openaiToAgui 18 项（末条真实 user、四类 reminder 跳过、工具回合合并不重发 Q、image/file 六变体占位降级 base64 零上送、system flatten+4000 截断、model_id 三级优先）。账本归属查证：插件账本纯内部 globalThis 内存不写盘不写宿主 usage.jsonl，billingSnapshot 仅供测试/对账。
+
+真机观察（host 侧，非插件 bug）：网关 magpie.exe（Go）对**非流式** usage 走类型化结构归一，丢弃插件扩展字段 charged_points/billing_status/estimated（二进制含 CompletionTokensDetails 类型、无这些字符串）；流式 SSE 透传保留（第十/十一轮流式探针实证）。settled 真值由消费明细证实（DEDUCTION pointDelta=-1）。上游 consumptions 逐行 balanceAfter 与 /api/points/current 口径不一致但聚合恒等式成立（上游账本快照怪癖，仅记录）。
+
+测试 258 → 263（+5）。check.mjs 全绿。真机（0.2.25 装机，付费 1 次非流式）：smoke exit 0、routeLocalAction 16/16、sanity finish=stop usage 26342、quota 自洽（90+10796=10886）+ 独立 GET 复核排除缓存陈旧。
+
 ## 0.2.25 — 第十一轮全面自检（pending 冻结价误入账 / 终态后无限 drain / verifyToken 错误信封误通过 / missingAccount 正则越界）
 
 第十一轮聚焦第十轮流式改动引入的新接缝 + 最后薄面（credential 鲁棒性、browser-login 忠实 CDP mock、constants 漂移），修 4 项有 mock 实证的真 bug：

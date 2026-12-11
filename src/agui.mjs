@@ -46,7 +46,12 @@ export function chargedPointsOf(ev) {
   const v = ev.value ?? {}
   const cp = Number(v.chargedPoints)
   if (!Number.isFinite(cp) || cp < 0) return null
-  return { points: cp, status: String(v.status ?? ""), updatedAt: Number(v.updatedAt ?? 0) }
+  // ⚠ updatedAt 必须归一成有限数（第十二轮）：非数值（如 ISO 日期串）经 Number() 变 NaN，
+  //   而 NaN >= x 恒 false ⇒ preferBilling 的同态比较被首帧永久冻结，之后更新的
+  //   settled 真值一律被丢弃（账本记旧值、usage 显示旧值）。非有限一律当 0（最旧），
+  //   让后续任何正常帧都能覆盖它；跨态 pending→settled 升级本就不受 updatedAt 影响。
+  const ua = Number(v.updatedAt ?? 0)
+  return { points: cp, status: String(v.status ?? ""), updatedAt: Number.isFinite(ua) ? ua : 0 }
 }
 
 /** 计费快照取舍（第九轮）：settled 是终态真值，**任何**晚到 pending 都不许回退它
