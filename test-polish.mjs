@@ -1904,3 +1904,82 @@ test("code16: usage 卡片按钮恰好 4 个且含 referral-claim，不声明宿
     globalThis.fetch = origFetch
   }
 })
+
+// 第十六轮猎查：insights num() 第十三轮只修了 null/""，布尔/数组/空白串仍经
+// Number(false)=0 / Number([])=0 / Number(" ")=0 把「上游没给数值」编造成「邀请 0 /
+// 热点 0 个 / 未读 true」。同类残余：只认数字与非空白数字串，其余一律 null（不报数）。
+test("code16: insights num() 布尔/数组/空白串不得编造 0（第十三轮 num(null) 同类残余）", async () => {
+  const ctx = { token: "t", accountId: "1" }
+  const refRoute = (data) => async (url) => {
+    if (String(url).includes("/api/referral/overview")) return json({ code: "0", data })
+    throw new Error("意外 " + url)
+  }
+  for (const bad of [false, true, [], [5], " ", "\t", {}]) {
+    assert.equal(await INS.referralProgress(ctx, refRoute({ invitedCount: bad, campaign: { inviteLimit: 10 } })), null,
+      `invitedCount=${JSON.stringify(bad)} 上游没给数值应隐藏窗口`)
+  }
+  // 真 0 与数字串仍原样（不误伤）
+  assert.equal((await INS.referralProgress(ctx, refRoute({ invitedCount: 0, campaign: { inviteLimit: 10 } }))).invited, 0)
+  assert.equal((await INS.referralProgress(ctx, refRoute({ invitedCount: "5", campaign: { inviteLimit: 10 } }))).invited, 5)
+  const hotRoute = (cnt) => async (url) => {
+    const u = String(url)
+    if (u.includes("/available-count")) return json({ code: "0", data: cnt })
+    if (u.includes("/api/hotspot-events")) return json({ code: "0", data: { events: [{ title: "X" }] } })
+    if (u.includes("/prompt-templates")) return json({ code: "0", data: { templates: [] } })
+    throw new Error("意外 " + u)
+  }
+  for (const bad of [[], false, " ", [5]]) {
+    const out = await INS.hotspotTopics(ctx, hotRoute(bad))
+    assert.ok(!out.includes("本月可用热点 0 个"), `availableCount=${JSON.stringify(bad)} 不得编造「0 个」`)
+  }
+  assert.ok((await INS.hotspotTopics(ctx, hotRoute(0))).includes("本月可用热点 0 个"), "真 0 仍报")
+  const msgRoute = (unread) => async (url) => {
+    const u = String(url)
+    if (u.includes("/realtime-unread")) return json({ code: "0", data: unread })
+    if (u.includes("/messages/latest")) return json({ code: "0", data: { messages: [] } })
+    throw new Error("意外 " + u)
+  }
+  assert.equal(await INS.messagesDigest(ctx, msgRoute({ rewards: true })), "没有未读消息", "布尔值不得显示成未读数")
+  assert.equal(await INS.messagesDigest(ctx, msgRoute({ rewards: [2] })), "没有未读消息", "数组值不得显示成未读数")
+  assert.ok((await INS.messagesDigest(ctx, msgRoute({ rewards: 2 }))).includes("rewards 2"))
+})
+
+// 第十六轮：messagesDigest 的 data 必须是普通对象（类目→数量映射）。字符串/数组会被
+// Object.entries 拆成索引键，把 "123" 编造成「未读：0 1，1 2，2 3」、[5] 编造成「未读：0 5」。
+test("code16: messagesDigest data 非对象（字符串/数组）不得拆成索引键编造未读", async () => {
+  const ctx = { token: "t", accountId: "1" }
+  const route = (unread) => async (url) => {
+    const u = String(url)
+    if (u.includes("/realtime-unread")) return json({ code: "0", data: unread })
+    if (u.includes("/messages/latest")) return json({ code: "0", data: { messages: [] } })
+    throw new Error("意外 " + u)
+  }
+  assert.equal(await INS.messagesDigest(ctx, route("123")), "没有未读消息")
+  assert.equal(await INS.messagesDigest(ctx, route([5])), "没有未读消息")
+  assert.equal(await INS.messagesDigest(ctx, route(null)), "没有未读消息")
+  assert.ok((await INS.messagesDigest(ctx, route({ rewards: 3 }))).includes("rewards 3"), "正常对象仍报")
+})
+
+// 第十六轮：planOf 用 ?? 选 vipName，空串/空白不被跳过 ⇒ vipName="" 挡住 currentPlanName
+// 并让卡片 plan 显示为空。空串/空白/非字符串视为「读不到」，回退 currentPlanName→isVip→中性。
+test("code16: planOf 空串/空白 vipName 回退 currentPlanName/isVip，不显示空 plan", async () => {
+  const p = await MusicBuddyPlugin({})
+  let acc = 960000
+  const run = async (info) => {
+    const accountId = String(++acc)
+    return withWaf(() => withGlobalFetch(async (url) => {
+      const u = String(url)
+      if (u.includes("/user/info")) return json({ code: "0", data: info })
+      if (u.includes("/points/consumptions")) return json({ code: "0", data: { total: 0, items: [] } })
+      if (u.includes("/referral/overview")) return json({ code: "0", data: { invitedCount: null } })
+      if (u.includes("/upcoming-expirations")) return json({ code: "0", data: { totalExpiringPoints: 0 } })
+      return json({ code: "0", data: { availablePoints: 100, frozenPoints: 0 } })
+    }, () => p.auth.usage(async () => ({ access: "token:t", metadata: { token: "t", uid: "u", accountId } }), null, { asked: true })))
+  }
+  assert.equal((await run({ vipName: "", currentPlanName: "专业版" })).plan, "专业版", "空串 vipName 不得挡住 currentPlanName")
+  assert.equal((await run({ vipName: " ", isVip: true })).plan, "会员", "空白 vipName 回退 isVip")
+  assert.equal((await run({ vipName: "", isVip: false })).plan, "免费版", "空串 vipName 回退中性")
+  assert.equal((await run({ vipName: null, isVip: true })).plan, "会员")
+  assert.equal((await run({ vipName: "免费版" })).plan, "免费版", "正常 vipName 原样")
+  assert.equal((await run({ vipName: "VIP会员" })).plan, "VIP会员")
+})

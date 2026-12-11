@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.31 — 第十六轮全面自检（insights num 强制转换残余 / messagesDigest 非对象编造 / planOf 空串回退失效）
+
+第十六轮扫剩余 least-audited 面（insights 五解析函数畸形输入全矩阵、planOf/credsOf 显示 helper、audioModelEntry 完整构造、toolbridge 响应构造器全变体），修 3 处真 bug（全属「编造数据/回退失效」类，含十三轮 num(null) 同类残余），约 13 类面穷举排除：
+
+- **P2 insights num() 强制转换残余**：Number(false)=0 / Number([])=0 / Number(" ")=0 把「上游没给数值」编造成计数——invitedCount=false/[]/" " 显「邀请 0/10」、availableCount=[]/false/" " 显「本月可用热点 0 个」、rewards=true 显「未读：rewards true」。修复：num 只认有限 number 与非空白数字串（Number 有限），布尔/数组/对象/空白串一律 null；真 0、"5"、" 5 " 不误伤。
+- **P2 messagesDigest data 非对象编造**：data 为字符串/数组时 Object.entries 拆成索引键编造未读类目——data="123" 显「未读：0 1，1 2，2 3」、data=[5] 显「未读：0 5」。修复：data 加普通对象守卫（typeof==="object" && !Array.isArray），非对象当空→「没有未读消息」。
+- **P3 planOf 空串 vipName 回退失效**：?? 不跳空串，vipName="" 挡住 currentPlanName 且卡片 plan 显示空——{vipName:"",currentPlanName:"专业版"} 显 plan=""、{vipName:" ",isVip:true} 显 plan=" "。修复：pick(v)=typeof string && trim!==""?v:null，pick(vipName) ?? pick(currentPlanName) ?? (isVip?"会员":"免费版")。
+
+穷举排除：referralProgress（null/缺字段/abc/NaN/{}/data null/串/数组/错误信封/非 JSON 全→null，真 0 与"5"保留，负值/limit=-1 透传上游真值，inviteCode 对象不进 display）；hotspotTopics（events null/含 null 空洞/非数组/裸数组、count null/真 0/裸数字、templates 非数组/含 null、title 超长 clip60/对象/数字、全失败均不崩，原始数据兜底 clip300）；worksOverview（纯 JSON.stringify clip400 全降级）；toolPrices（null 空洞/串/数字元素→?：? 诚实占位、price 真 0/null/空串/负、缺字段、data {}/null/串/tools 非数组、错误信封、20 条封顶）；base64/敏感泄漏（兜底 dump 同一登录用户自己的上游业务数据 clip 截断，token 在请求头不在响应 data）；credsOf 三级回退+顶层兼容+空串 accountId（25 例）；successOf type 最后写/expires=0；audioModelEntry 全矩阵（output.text=false 踢出 chat、五模态双路径显式布尔、modalities input[text]/output[audio]、rate 缺/0/-1/NaN/null→1 且"2"→2、tool_call=false+capabilities.toolcall=false 线 11、limit.context、api 形状与 modelEntry 一致、String(id) 防御）；toolbridge 响应构造器（toolCallJson/SseResponse 单/多动作/args 缺 null→{}/usage 透传/SSE data: 前缀+[DONE]+finish=tool_calls/id 生成、contentSseResponse content null 空→占位帧/超长切片/usage 独立 choices:[] 帧/首帧 role/末帧 finish=stop、parseActions 空/null/纯文本/未知 tool/缺 tool→[]/args 数组串 null→{}/arguments 回退/多动作去重围栏/tool 数字丢弃/超长病态嵌套 workCap 有界）。
+
+测试 280 → 283（+3）。check.mjs 全绿。真机（0.2.30 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 9/9、流式 sanity finish=stop [DONE] charged_points=1 billing_status=settled usage 26533、quota 自洽（106+10780=10886）+ actions 恰为 4 按钮。口径说明：3 处修复是对畸形形状的防御（布尔/数组/空白计数、空 vipName 现网未观测），与历轮「不编/读不到回退」哲学一致，非针对已观测现网故障。
+
 ## 0.2.30 — 卡片按钮 4 上限取舍（领邀请奖励提进前 4，去掉死按钮）
 
 第十五轮查证的宿主侧 4 按钮上限缺口（宿主 actionsOf 硬截断前 4，契约 snapshot:6228 `if(out.length>=4)break` + skill contract.md「最多前 4 个」双源），按用户 2026-12-11 定夺收口：

@@ -1286,7 +1286,10 @@ async function planOf(creds, signal) {
     const { doc, ok } = await parseMb(res)
     if (!ok) return "MusicBuddy"
     const d = doc?.data ?? {}
-    return String(d.vipName ?? d.currentPlanName ?? (d.isVip ? "会员" : "免费版"))
+    // 空串/空白/非字符串的 vipName 视为「读不到」，回退 currentPlanName → isVip → 中性。
+    // ?? 不跳过空串：vipName="" 会挡住 currentPlanName 并让卡片 plan 显示为空（第十六轮）。
+    const pick = (v) => (typeof v === "string" && v.trim() !== "" ? v : null)
+    return pick(d.vipName) ?? pick(d.currentPlanName) ?? (d.isVip ? "会员" : "免费版")
   } catch {
     return "MusicBuddy"
   }

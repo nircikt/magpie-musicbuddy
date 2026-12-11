@@ -41,7 +41,14 @@ const withFetch = (ctx, fetchImpl) => ({ ...ctx, fetchImpl: fetchImpl ?? ctx?.fe
 
 // null/undefined/空串 = 上游没给值 ⇒ null（隐藏窗口/不报数），不得经 Number(null)=0
 // 编造「邀请 0 / 热点 0」（第十三轮）；真 0 仍原样返回。
-const num = (v) => (v == null || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null)
+// 第十六轮补同类残余：布尔/数组/对象/空白串也不是数值——Number(false)=0、Number([])=0、
+// Number(" ")=0 会把「上游没给值」编造成「邀请 0 / 热点 0 个 / 未读 true」。只认数字与
+// 非空白数字串，其余一律 null。
+const num = (v) => {
+  if (typeof v === "number") return Number.isFinite(v) ? v : null
+  if (typeof v === "string" && v.trim() !== "") { const n = Number(v); return Number.isFinite(n) ? n : null }
+  return null
+}
 const clip = (s, n = 600) => String(s ?? "").slice(0, n)
 
 /** 邀请进度（只读）。形状实测自对方插件：data.{invitedCount, campaign.inviteLimit, inviteCode, canClaimMilestone} */
@@ -108,7 +115,10 @@ export async function messagesDigest(ctx, fetchImpl) {
   const u = await get(P_MESSAGES_UNREAD, withFetch(ctx, fetchImpl))
   const lines = []
   if (u.ok) {
-    const d = u.doc?.data ?? {}
+    // data 必须是普通对象（未读类目→数量映射）。字符串/数组会被 Object.entries 拆成
+    // 索引键，把 "123" 编造成「未读：0 1，1 2，2 3」、[5] 编造成「未读：0 5」（第十六轮）。
+    const raw = u.doc?.data
+    const d = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}
     const parts = Object.entries(d)
       .filter(([, v]) => num(v) !== null && num(v) > 0)
       .map(([k, v]) => `${k} ${v}`)
