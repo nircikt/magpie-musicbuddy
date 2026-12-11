@@ -1,16 +1,16 @@
 // AG-UI 协议 ↔ OpenAI chat/completions 翻译层
 // 依据 evidence/agui-protocol.md（前端源码字面量逆向）
-import { randomUUID, createHash } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import {
-  PROVIDER, API_BASE, AGUI_BASE, CLIENT_VERSION,
-  P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
+  API_BASE,
+  P_MODELS, P_SESSION_CREATE, P_CHAT,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
-  MAX_UPSTREAM_TOOLS, MAX_SYSTEM_PROMPT_CHARS,
+  MAX_SYSTEM_PROMPT_CHARS,
   MAX_FORWARDED_USER_CHARS, CONTEXT_REPLAY_MAX_CHARS, MAX_TOOL_RESULT_CHARS, capForUpstream,
   familyOf, categoryTag, num,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
-import { CODES, errorFrame, codeOfRunError, STATUS_OF, codeOfStatus, redact } from "./errors.mjs"
+import { CODES, errorFrame, codeOfRunError, STATUS_OF, codeOfStatus, redact, fromNetworkError } from "./errors.mjs"
 import { guardReadOnlyWaf, wafMessage } from "./waf.mjs"
 
 
@@ -175,7 +175,10 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
     if (e?.name === "TimeoutError") {
       throw Object.assign(new Error(`会话创建超时：${e?.message ?? e}`), { status: 504, code: CODES.upstreamTimeout })
     }
-    throw e
+    // 0.2.40（R5-chat P2-3）：其余网络错误（TypeError/AbortError 等）统一走 fromNetworkError
+    // 归 503 upstream_unavailable（与 chat POST 同口径），不再裸抛被上层吞成 502。
+    const f = fromNetworkError(e)
+    throw Object.assign(new Error(f.message), { status: f.status, code: f.code, signIn: f.signIn })
   }
   const { doc, ok, expired, missingAccount, code } = await parseMb(res)
   if (expired) {
@@ -207,8 +210,17 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
       e.status = st
       e.code = codeOfStatus(st)
       if (st === 429) {
-        const ra = Number(res.headers?.get?.("retry-after"))
-        e.retryAfterMs = Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, 60_000) : 60_000
+        // 0.2.40（R5-chat P3-9）：HTTP-date 形态的 Retry-After 也要解析（与 chat POST 429
+        // 分支同口径）。旧版只 Number() ⇒ date 串变 NaN 恒回退 60s，忽略上游真实退避。
+        const ra = res.headers?.get?.("retry-after")
+        const secs = Number(ra)
+        let ms = 60_000
+        if (Number.isFinite(secs)) { if (secs > 0) ms = Math.min(secs * 1000, 60_000) }
+        else {
+          const when = Date.parse(ra ?? "")
+          if (Number.isFinite(when)) ms = Math.max(1000, Math.min(when - Date.now(), 60_000))
+        }
+        e.retryAfterMs = ms
       }
     }
     throw e
@@ -760,8 +772,8 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             //   才结算下发，所以终态后仍继续吸收计费/上下文帧，不能见 RUN_FINISHED 就 break。
             const name = String(ev?.name ?? "")
             if (name === "context_usage_updated") {
-              const n = Number(ev?.value?.usedInputTokens)
-              if (Number.isFinite(n) && n > 0) usedInput = n
+              const n = num(ev?.value?.usedInputTokens)
+              if (n !== null && n > 0) usedInput = n
             }
             const cp = chargedPointsOf(ev)
             if (cp) {
@@ -996,15 +1008,17 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
     }
   }
   try {
-  for await (const ev of parseAguiSSE(upstream.body, { signal })) {
+  // 0.2.40（R5-chat P3-10）：与流式同口径加 terminalDrain 上限 —— RUN_FINISHED 后若上游
+  // 以 <idle 间隔持续滴 CUSTOM 帧，idle 不断续期会让 JSON 聚合无限挂死（流式有 45s 上限）。
+  for await (const ev of parseAguiSSE(upstream.body, { signal, terminalDrainMs: SSE_BODY_IDLE_MS })) {
     const t = ev?.type
     // CUSTOM（计费/上下文）不绑终态：settled 常在 RUN_FINISHED 之后才结算下发，
     // 终态后仍要吸收（与 translateAguiStream / audio 同口径，F31）。
     if (t === "CUSTOM") {
       const name = String(ev?.name ?? "")
       if (name === "context_usage_updated") {
-        const n = Number(ev?.value?.usedInputTokens)
-        if (Number.isFinite(n) && n > 0) usedInput = n
+        const n = num(ev?.value?.usedInputTokens)
+        if (n !== null && n > 0) usedInput = n
       }
       const cp = chargedPointsOf(ev)
       if (cp) billing = preferBilling(billing, cp)
@@ -1084,4 +1098,4 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   }), { status: 200, headers: { "content-type": "application/json" } })
 }
 
-export { uuid, flattenContent }
+export { flattenContent }

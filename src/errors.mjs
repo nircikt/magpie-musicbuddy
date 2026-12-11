@@ -58,13 +58,21 @@ export function redact(text, secrets = []) {
   return out
 }
 
+/** HTTP status 夹取（0.2.40，R5-chat P2-1）：上游可控的 error.status 可能是 1000/-5/199/
+ *  600/true 等越界值，直接进 new Response({status}) 会抛 RangeError，让 loader.fetch reject
+ *  而非返回 Response（宿主拿不到任何错误体）。统一夹到 [200,599]，越界/非数回退 fallback。 */
+export const clampStatus = (st, fallback) => {
+  const n = Number(st)
+  return Number.isFinite(n) && n >= 200 && n <= 599 ? Math.trunc(n) : fallback
+}
+
 /**
  * @param {string} message 必须保留上游原文（可加中文前缀），不许只写「服务异常」
  * @param {string} code    CODES 里的值
  * @param {{status?: number, signIn?: "kept"|"expired"|"renewed", headers?: Record<string,string>}} [opts]
  */
 export function errorResponse(message, code = CODES.upstreamError, { status, signIn = "kept", headers } = {}) {
-  const st = Number(status) || STATUS_OF[code] || 502
+  const st = clampStatus(status, STATUS_OF[code] || 502)
   return new Response(JSON.stringify({
     error: { message: String(message ?? ""), type: "error", code, status: st },
   }), {
@@ -108,7 +116,7 @@ export function errorFrame(message, code = CODES.upstreamTimeout, { status } = {
       message: String(message ?? ""),
       type: "upstream_error",
       code,
-      status: Number(status) || STATUS_OF[code] || 504,
+      status: clampStatus(status, STATUS_OF[code] || 504),
     },
   }
 }

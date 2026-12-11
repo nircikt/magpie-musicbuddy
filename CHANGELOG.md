@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.2.40 — 第五次全面自检（16 bug：3×P2 回归/修复不完整 + 7×P3 + 6×audio/auth/桥；含代码臃肿量化审计）
+
+三路并行深审（chat/计费/流、auth/音频/桥、臃肿量化）+ 主线逐行复核，全 mock 探针实证。
+本轮暴露 **0.2.39 多处「修函数漏调用点 / 迁移漏一处」的漂移残留**（取消穿透只测函数没接调用点、
+num 迁移漏 checkin/usedInputTokens、capabilityDenial 第一人称锚没落地、createSession 状态只解 429/504）。
+新增永久回归 `test-r5.mjs`（34）+ `test-r4-stream.mjs` ⑤b（3），全量 **449 测试全绿**，`scripts/check.mjs` 全通过。
+
+### P2（0.2.39 回归 / 修复不完整）
+- **doc.error.status 越界崩溃（回归）**：0.2.39 新增的 doc.error 映射直接信任上游 `error.status`，
+  1000/-5/199/600/true 进 `new Response` 抛 RangeError，loader.fetch reject 而非返回 Response。
+  新增 `errors.clampStatus` 夹到 [200,599]，errorResponse/errorFrame/index 三处同源加固。
+- **非流式 chat 取消穿透缺失（修复不完整）**：0.2.39 给 translateAguiJson 加了 signal 但 index
+  两个生产调用点（非桥 JSON / 桥 aggregate）漏传 ⇒ 用户 abort 等 45s 看门狗翻 504（应 499），
+  上游继续跑/扣费。两处补 signal，与流式同口径。
+- **createSession 状态被吞成 502（修复不完整）**：0.2.39 让 createSession 对任何 ≥400 保留
+  status/code，但 threadFor catch 只解 429/504 ⇒ 503/403/网络错误全吞 502。catch 末尾兜底透传
+  `e.status>=400 && e.code`；createSession 非超时网络错误统一走 fromNetworkError（503）。
+
+### P3（数值编造 / 空回答 / 跨路径漂移）
+- **空 choices 当成功**：200+`{choices:[]}` 旧版只查 isArray 不查 length ⇒ 空回答静默 200。补 length 守卫。
+- **usedInputTokens 编造 prompt_tokens**：流式/JSON 两处仍 `Number()`，[500]→500、true→1。改 num。
+- **checkin queryToday 编造签到积分**：`Number(pointDelta)` 漏迁移，[1000]→1000>0 虚报 done credit 1000。改 num。
+- **action(points) ?? 不跳空串**：pointDelta:"" 时 `num("" ?? displayDelta)`=null 报「数额未报」，尽管
+  displayDelta="-300" 有效。改 `num(pointDelta) ?? num(displayDelta)`。
+- **桥工具回合省略标注未预留预算**：index 桥路径循环不含 marker，保留结果填满预算时前置 marker
+  溢出 ⇒ 保头截断切掉最新结果尾部。与 openaiToAgui 同口径预留 markerBudget。
+- **createSession 429 HTTP-date Retry-After 不解析**：`Number(date)`=NaN 恒回退 60s。与 chat POST 同口径 Date.parse。
+- **JSON 聚合 post-FIN 无 terminalDrain 上限**：流式有 45s 上限，JSON 没有 ⇒ 病态上游 FIN 后持续滴帧无限挂死。补 terminalDrainMs。
+
+### audio / auth / 桥 / 本地（R5）
+- **audio taskId+RUN_ERROR 翻 502（P1 双扣缺口）**：RUN_ERROR 是 AG-UI 正常终态，task_id 已收（已扣费）
+  时 failure 无条件先抛 ⇒ 宿主重试整条作歌链双扣。0.2.39 守卫只盖 !finished 断流分支。改有 taskId 不先抛，交轮询定真伪。
+- **audio 提交轮 task_id 前断流 502（双扣窗口）**：确认已提交（冻结扣费）但无产品标记，落 502 诱导重试。
+  提交轮（role:tool）断流归不可重试 409，明确勿自动重试；报价轮（未提交）仍 502 可重试。
+- **capabilityDenial 误判+漏判（0.2.39 没落地）**：模式 3 无第一人称锚 ⇒ 「ffmpeg 无法读取文件头」
+  「该进程无法访问文件」误判（白烧一轮 ~26K 输入丢正确答案）；「我没办法打开你的文件」漏判。
+  改第一人称锚 OR 无主语「你的/本机/本地」资源 + 补「没办法」变体；模式 2 去裸「工具」。
+- **browser profileBrowserPids 漏整参数引号（0.2.39 新代码缺陷）**：路径含空格时 Node spawn 把整参数
+  包引号 `"--user-data-dir=…"`，flag 前是 `"` 旧正则永不匹配 ⇒ 漏杀持锁主进程、Temp profile 删不掉。正则双形态。
+- **insights inviteCode 无界进卡片**：claim 路径漏 clip/判型，50K 长串/[object Object] 原样内插。clip+判型。
+- **localactions 多段引号命令剥壳损坏**：`"Get-Date" "extra"` 首尾同引号被剥成 `Get-Date" "extra`。内部含同种引号 ⇒ null 走上游。
+
+### 代码臃肿审计（量化结论：不算臃肿，是护栏密集型健康代码）
+- 真实代码仅 3583 行（表面 5887 的 68%），注释 1384 行（26%）全是 KNOWN_ISSUES 实证事故护栏；
+  死代码 <1%（大半是有意逆向存档）；scripts/测试密度合理（测试:真实代码≈2.2:1，每条回归锁对应实证 bug）。
+- 本轮安全瘦身（行为不变 + 回归锁）：A2 agui 6 个死导入清除；A3 uuid 死导出移除；
+  A4 fetchWithRetry 不可达重试/退避分支删除（~18 行，全部调用点 retries 恒 0，把 POST 绝不重试铁律钉死）。
+- 评估后**暂缓**（需单独版 + 跨路径同口径回归，避免本轮引入回归）：事件收集器三处收敛（B2，防复发价值最高）、
+  withTimeout/lastRealUserIndex 共享、handleChat 四段拆分、三份不一致 icon 统一、20 个逆向存档常量外置。
+
 ## 0.2.39 — 第四次全面自检（4×P1 / 11×P2 / 14×P3：错误吞 200 / 成功翻 429 / 双扣 / 纠偏失忆 / 取消穿透 / 编造数值 / 只读 WAF / 跨平台检查）
 
 三路并行审计（chat/bridge、auth/data、audio/scripts/docs）+ 主线复核，全 mock 探针实证。

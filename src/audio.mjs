@@ -215,7 +215,12 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
     if (collected.failure) break
   }
   } catch (e) { streamError = e }
-  if (collected.failure) throw collected.failure
+  // 0.2.40（R5-1）：taskId 已收＝任务已建已扣费，RUN_ERROR 是 AG-UI 正常终态之一
+  // （run 以 RUN_FINISHED 或 RUN_ERROR 收口）。旧版 failure 无条件先抛 ⇒ 「task_id →
+  // RUN_ERROR（无 FIN）」这条常见正序终态被翻成 502，宿主重试整条作歌链 ⇒ 同一首双扣。
+  // 0.2.39 的产品守卫只盖了 !finished 的断流分支，没盖 failure 优先级。有 taskId 一律
+  // 交 generation-status 轮询定真伪（任务真失败会在轮询里以 failed 态如实报错），不先抛。
+  if (collected.failure && !collected.taskId) throw collected.failure
   if (!collected.finished) {
     const hasProduct = Boolean(collected.taskId || collected.confirmation)
     // 只有调用方 signal 才证明用户取消；上游 reader 自发抛 AbortError 也可能是
@@ -223,6 +228,12 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
     const userAbort = Boolean(signal?.aborted)
     // 有产品且不是用户取消：断流不翻转（taskId 已扣费 / 确认卡已下发），继续后续链路
     if (hasProduct && !userAbort) return collected
+    // 0.2.40（R5-2）：提交轮（确认已提交＝上游已受理冻结扣费）在 task_id 前断流，
+    // 没有任何产品标记可轮询，但确认已发出 ⇒ 落 502 会诱导宿主重试整条链造成双扣窗口。
+    // 归不可重试的 409，明确告知勿自动重试、可到官网任务列表核对。报价轮（未提交）不在此列。
+    if (message?.role === "tool" && !userAbort) {
+      throw Object.assign(new Error("确认已提交，任务可能已创建但未拿到 task_id：请勿自动重试，可到 MusicBuddy 官网任务列表核对"), { status: 409, code: CODES.upstreamError })
+    }
     if (streamError) throw streamError
     throw Object.assign(new Error("作歌 SSE 流中断（未见 RUN_FINISHED）"), { status: 502 })
   }

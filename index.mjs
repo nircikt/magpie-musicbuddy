@@ -32,7 +32,7 @@ import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
-import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact, STATUS_OF } from "./src/errors.mjs"
+import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact, STATUS_OF, clampStatus } from "./src/errors.mjs"
 
 const snapshotModels = () => staticModels()
 
@@ -71,8 +71,8 @@ const MODEL_FAIL_TTL_MS = 30_000
  *
  * ⚠ POST 绝不重试（契约铁律）：chat/作歌确认都是**扣费动作**，上游 5xx 时
  *   那一轮可能已经跑了一半，重发 = 双倍计费。429  likewise 交给宿主退避。
- *   所以默认 retries=0；保留参数只为将来可能的只读 GET 复用。
- * 取消要立刻停，不能因为重试把用户已经放弃的请求又发一遍。
+ *   0.2.40：重试循环已删（全部调用点 retries 恒 0，退避分支永不可达＝死代码）。
+ * 取消要立刻停，不能把用户已经放弃的请求又发一遍。
  */
 // 宿主注入的 fetch 优先（绕开 Bun 启动固化的代理，M8）；没注入时动态读 globalThis.fetch，
 // 单测 mock globalThis.fetch 才生效（捕获快照会让 mock 失效）。
@@ -94,43 +94,24 @@ const stripTokenPrefixes = (raw) => {
   return v
 }
 async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
-  let last
-  for (let i = 0; i <= retries; i++) {
-    if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { aborted: true })
-    last = await upstreamFetch(url, init)
-    // ⚠ WAF 拦截（501 + HTML 风控页）**绝不能重试**：同一个请求必然再被挡，
-    //   重试只是加倍撞风控，把账号推向更严的封禁，最终让宿主把 provider 置 off。
-    //   这里靠页面特征判断，不靠状态码（风控页的状态码并不稳定）。
-    //   命中即记账冷却 —— 放在出口统一做，chat 与作歌两条路都受保护。
-    let waf = false
-    const ct = last.headers?.get?.("content-type") ?? ""
-    // 风控页状态码不稳定（501/403/200/5xx 都见过）：非流式响应一律过特征判定。
-    // SSE/音频流不能 clone().text()（会把整条流缓冲住），跳过。
-    const streamish = ct.includes("event-stream") || ct.includes("audio") || ct.includes("octet-stream")
-    if (!streamish && (last.status === 501 || last.status === 403 || last.status === 200 || last.status >= 500)) {
-      const peek = await last.clone().text().catch(() => "")
-      waf = looksLikeWaf(peek)
-      if (waf) noteWafHit()
-    }
-    const retriable = !waf && (last.status === 429 || last.status >= 500)
-    if (!retriable || i === retries) return last
-    try { await last.body?.cancel?.() } catch {}
-
-    // 429 常带 Retry-After：尊重它，但封顶 10 秒 —— 上游说「等 1 小时」时
-    // 不能把宿主的请求挂那么久。秒数或 HTTP 日期两种写法都认。
-    let wait = 400 * (i + 1)
-    const ra = last.headers?.get?.("retry-after")
-    if (ra) {
-      const secs = Number(ra)
-      if (Number.isFinite(secs) && secs > 0) wait = Math.min(secs * 1000, 10_000)
-      else {
-        const when = Date.parse(ra)
-        if (Number.isFinite(when)) wait = Math.max(0, Math.min(when - Date.now(), 10_000))
-      }
-    }
-    await new Promise((r) => setTimeout(r, wait))
+  // 0.2.40（臃肿清理 A4）：旧版带重试/退避循环，但全部调用点 retries 恒 0 ⇒ 循环恒单圈、
+  // retriable/body.cancel/Retry-After/sleep 分支永不可达（死代码，~18 行）。删掉循环把
+  // 「POST 绝不重试」铁律钉死。retries 参数保留只为调用点签名兼容（恒 0，无重试语义）。
+  if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { aborted: true })
+  const res = await upstreamFetch(url, init)
+  // ⚠ WAF 拦截（501 + HTML 风控页）**绝不能重试**：同一个请求必然再被挡，
+  //   重试只是加倍撞风控，把账号推向更严的封禁，最终让宿主把 provider 置 off。
+  //   这里靠页面特征判断，不靠状态码（风控页的状态码并不稳定）。
+  //   命中即记账冷却 —— 放在出口统一做，chat 与作歌两条路都受保护。
+  const ct = res.headers?.get?.("content-type") ?? ""
+  // 风控页状态码不稳定（501/403/200/5xx 都见过）：非流式响应一律过特征判定。
+  // SSE/音频流不能 clone().text()（会把整条流缓冲住），跳过。
+  const streamish = ct.includes("event-stream") || ct.includes("audio") || ct.includes("octet-stream")
+  if (!streamish && (res.status === 501 || res.status === 403 || res.status === 200 || res.status >= 500)) {
+    const peek = await res.clone().text().catch(() => "")
+    if (looksLikeWaf(peek)) noteWafHit()
   }
-  return last
+  return res
 }
 // ⚠ 陷阱 #90：宿主可能在同一进程里加载两份插件模块（网关对话 + GUI 模型测试）。
 // 模块级 Map 会各持一份 → 同 key 并发双打上游、同一会话建两个上游 thread（上下文
@@ -388,6 +369,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       if (e?.status === 504 || e?.name === "TimeoutError") {
         return errorResponse(e.message, CODES.upstreamTimeout, { status: 504 })
       }
+      // 0.2.40（R5-chat P2-3）：createSession 已对任何 ≥400 保留真实 status/code，但旧版
+      // catch 只解 429/504 ⇒ 503/403/网络错误全被吞成 502 upstream_error（503 该指数退避、
+      // 403 与 chat POST 同口径）。其余带 status+code 的一律透传，不再降级。
+      if (e?.status >= 400 && e?.code) {
+        return errorResponse(e.message, e.code, { status: e.status, signIn: e.signIn ?? "kept" })
+      }
       // ⚠ 不能退化去「不带 threadId 继续」：实测空 threadId 时上游回的是
       //   HTTP 200 + RUN_ERROR safety_revoke「当前内容生成异常，请调整后重新发起」——
       //   用户会以为是内容违规，改半天 prompt 也修不好。这里必须硬失败并说清原因。
@@ -467,11 +454,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const kept = []
         let used = 0
         let omitted = 0
+        // 0.2.40（R5-chat P3-8）：省略标注也占预算（与 openaiToAgui 同口径）。旧版循环
+        // 不含 marker，保留结果恰好填满预算时前置 marker 溢出 ⇒ 最终保头截断切掉最新结果尾部。
+        const markerBudget = `（更早的 ${blocks.length} 条工具结果因长度限制省略）\n\n`.length
         for (let i = blocks.length - 1; i >= 0; i--) {
           const b = blocks[i]
           const block = b.label + capForUpstream(b.text, MAX_TOOL_RESULT_CHARS)
           const sep = kept.length ? 2 : 0
-          if (used + block.length + sep > budget) { omitted = i + 1; break }
+          if (used + block.length + sep + markerBudget > budget) { omitted = i + 1; break }
           kept.unshift(block)
           used += block.length + sep
         }
@@ -610,7 +600,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 脱敏 message、429 补退避头。
         if (doc?.error && (doc.error.code || doc.error.message)) {
           const ecode = Object.values(CODES).includes(String(doc.error.code)) ? String(doc.error.code) : CODES.upstreamError
-          const estatus = Number(doc.error.status) || STATUS_OF[ecode] || 502
+          // 0.2.40（R5-chat P2-1）：error.status 上游可控，越界值（1000/-5/600/true）直接进
+          // new Response 会抛 RangeError 让 loader.fetch reject。clampStatus 夹到 [200,599]。
+          const estatus = clampStatus(doc.error.status, STATUS_OF[ecode] || 502)
           return errorResponse(redact(String(doc.error.message ?? doc.error.code), [creds.token]), ecode, {
             status: estatus,
             ...(estatus === 429 ? { headers: { "retry-after": "60" } } : {}),
@@ -631,7 +623,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         }
         // 0.2.39：放行必须是合法 OpenAI completion 形状（有 choices 数组）——
         // {} 空信封 / 未知形状没有回答，原样 200 透传会让宿主把空 JSON 当模型回答。
-        if (!Array.isArray(doc?.choices)) {
+        // 0.2.40（R5-chat P3-4）：choices:[] 空数组同样是「没有回答」，旧版只查 isArray
+        // 不查 length ⇒ 空 choices 当成功 200，宿主读 choices[0] 得 undefined 静默空答。
+        if (!Array.isArray(doc?.choices) || !doc.choices.length) {
           return errorResponse(`MusicBuddy 返回了非预期内容：${redact(text, [creds.token]).slice(0, 200)}`, CODES.upstreamError)
         }
         return new Response(text, { status: 200, headers: { "content-type": "application/json" } })
@@ -650,7 +644,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // 窗口满仍无动作 ⇒ replay 交 translateAguiStream 真流式透传（复用翻译层，
       // 错误帧/usage/取消语义不回退）。窗口后才出现的动作按正文走（已知取舍）。
       const aggregate = async (resp) => {
-        const agg = await translateAguiJson(resp, { model, sessionID: sid, token: creds.token })
+        // 0.2.40（R5-chat P2-2）：非流式聚合也要传 signal —— 0.2.39 给 translateAguiJson
+        // 加了取消穿透但生产调用点漏传，用户 abort 时只能等 45s 看门狗翻 504（应 499）。
+        const agg = await translateAguiJson(resp, { model, sessionID: sid, token: creds.token, signal })
         return agg.json().catch(() => null)
       }
       let source = upstream
@@ -751,7 +747,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     }
     return wantStream
       ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal })
-      : translateAguiJson(upstream, { model, sessionID: sid, token: creds.token })
+      : translateAguiJson(upstream, { model, sessionID: sid, token: creds.token, signal })
   }
 
 
@@ -1284,7 +1280,9 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           const total = num(doc?.data?.total)
           if (!Array.isArray(items) || !items.length) return { message: "还没有消费记录" }
           const last = items[0]
-          const delta = num(last?.pointDelta ?? last?.displayDelta)
+          // 0.2.40（R5-chat P3-7）：?? 不跳空串 —— pointDelta:"" 时旧版 num("")=null 报
+          // 「数额上游未报」，尽管 displayDelta="-300" 有效。先各自 num 再 ??（跳过 null）。
+          const delta = num(last?.pointDelta) ?? num(last?.displayDelta)
           const what = String(last.title ?? "对话")
           const after = num(last?.balanceAfter)
           const when = String(last.occurredTime ?? "")
@@ -1345,11 +1343,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           if (!Array.isArray(doc?.data?.items)) return { error: "queryFailed" }
           const items = doc.data.items
           const daily = items.find((x) => {
-            if (x?.entryType !== "GRANT" || !(Number(x?.pointDelta) > 0)) return false
+            if (x?.entryType !== "GRANT") return false
+            // 0.2.40（R5-chat P3-6）：num 迁移漏了 checkin —— Number([1000])=1000>0 会把
+            // 数组形 pointDelta 编造成「done credit 1000 已到账」。严格 num，null/非正跳过。
+            const pd = num(x?.pointDelta)
+            if (pd === null || pd <= 0) return false
             if (!/每日登录/.test(String(x?.title ?? ""))) return false
             return isToday(x?.occurredTime ?? x?.businessDate ?? "")
           })
-          return daily ? { credit: Number(daily.pointDelta) || 0 } : {}
+          return daily ? { credit: num(daily.pointDelta) ?? 0 } : {}
         }
 
         try {

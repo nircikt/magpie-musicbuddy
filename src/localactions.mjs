@@ -247,7 +247,14 @@ export function routeLocalAction(messages, tools) {
   if (xm && shell) {
     let cmd = xm[1].trim().replace(/[。，、；!?！？]+$/, "").trim()
     const pair = QUOTE_PAIRS.find(([a, b]) => cmd.length >= 2 && cmd.startsWith(a) && cmd.endsWith(b))
-    if (pair) cmd = cmd.slice(1, -1).trim()
+    if (pair) {
+      // 0.2.40（R5-6）：多段引号命令（`"Get-Date" "extra"`）首尾同引号但内部还有同种
+      // 引号，剥壳会合成损坏语法（`Get-Date" "extra`）。内部含同种引号 ⇒ 不是单段，
+      // 宁可漏判走上游（复合命令闸门仍生效，无注入面）。
+      const inner = cmd.slice(1, -1)
+      if (inner.includes(pair[0])) return null
+      cmd = inner.trim()
+    }
     else if (!CMD_FIRST_RE.test(cmd.split(/\s+/)[0])) return null
     // 0.2.18（第四轮真机实证）：白名单只保证**首词**无害，复合命令会把第二段任意命令
     // 带进本地合成（`Get-ChildItem 'D:\x'; Remove-Item D:\y` 曾零上游直接合成）。

@@ -170,7 +170,10 @@ export async function toolPrices(ctx, fetchImpl) {
 export async function claimReferralRewards(ctx, fetchImpl) {
   const lines = []
   const code = await post(P_REFERRAL_CLAIM_CODE, { campaignKey: CAMPAIGN_KEY }, withFetch(ctx, fetchImpl))
-  const myCode = code?.doc?.data?.inviteCode
+  // 0.2.40（R5-5）：inviteCode 上游可控，clip + 判型 —— 旧版原样内插可被 50K 长串 /
+  // 对象（[object Object]）无界进卡片。非字符串/数字一律当「已领过」分支。
+  const rawCode = code?.doc?.data?.inviteCode
+  const myCode = (typeof rawCode === "string" || typeof rawCode === "number") ? clip(String(rawCode), 60) : ""
   if (code.ok && myCode) lines.push(`你的邀请码：${myCode}`)
   else if (code.ok) lines.push("邀请码：已领过或活动未开放")
   else lines.push(`领码失败（code ${code.code ?? "?"}）`)

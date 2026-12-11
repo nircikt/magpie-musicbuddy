@@ -524,6 +524,43 @@ test("r4: audio FIN 后晚到 RUN_ERROR 不翻转已扣费轮（第十八轮守�
   assert.equal(calls.poll, 1)
 })
 
+// ─── ⑤b 第五轮（0.2.40）audio 产品守卫剩余缺口（R5-1 / R5-2，mock 零付费）─────
+
+test("r5: audio 提交轮 taskId 已收后 RUN_ERROR（无 FIN）—— 不翻 502，继续轮询（R5-1 双扣缺口）", async () => {
+  // RUN_ERROR 是 AG-UI 正常终态之一。task_id 已收＝已扣费，failure 不得先抛诱导重试。
+  const { calls, fetchImpl } = audioMock([
+    sseRes([CONFIRM_EV, FIN]),
+    sseRes([TASK_EV, { type: "RUN_ERROR", code: "internal_error", message: "upstream hiccup after task creation" }]),
+  ])
+  const r = await withRace(speech(fetchImpl), 4000, "作歌链路挂死")
+  assert.equal(r.status, 200, "taskId 已收的 RUN_ERROR 不得翻成 502（宿主重试 ⇒ 同一首双扣）")
+  assert.equal(calls.poll, 1, "有 taskId 一律交 generation-status 轮询定真伪")
+  assert.equal(calls.chat.length, 2)
+})
+
+test("r5: audio 提交轮 task_id 前断流（确认已提交）—— 409 不可重试，不 502 诱发双扣（R5-2）", async () => {
+  // 确认已提交＝上游已受理冻结扣费，task_id 前断流无产品可轮询，但不得落 502 诱导重试。
+  const { calls, fetchImpl } = audioMock([
+    sseRes([CONFIRM_EV, FIN]),
+    sseRes([], { error: new Error("connection reset (mock)") }),
+  ])
+  const r = await withRace(speech(fetchImpl), 4000, "作歌链路挂死")
+  assert.equal(r.status, 409, "提交轮无产品断流归不可重试 409，而非 502")
+  const doc = await r.json()
+  assert.match(doc.error.message, /请勿自动重试/)
+  assert.equal(calls.poll, 0)
+})
+
+test("r5: audio 报价轮 task_id 前断流（未提交）—— 仍 502 可重试（R5-2 不误伤报价轮）", async () => {
+  // 报价轮未提交确认，断流不扣费，应保留可重试 502（与提交轮 409 区分）。
+  const { calls, fetchImpl } = audioMock([
+    sseRes([CONTENT("聊聊")], { error: new Error("reset") }),
+  ])
+  const r = await withRace(speech(fetchImpl), 4000, "作歌链路挂死")
+  assert.equal(r.status, 502)
+  assert.equal(calls.poll, 0)
+})
+
 // ─── ⑥ 工具结果尾部优先 / system cap / createSession 边界 ────────────────────
 
 test("r4: 工具结果尾部优先 —— 超预算时丢最旧、保最新，标注省略条数", () => {

@@ -195,8 +195,12 @@ export function profileBrowserPids(processes, profile) {
     const cl = String(p?.commandLine ?? "")
     const name = String(p?.name ?? exeFromCommand(cl).split(/[\\/]/).pop() ?? "").toLowerCase()
     if (!cl || !CHROMIUM.has(name)) continue
-    for (const m of cl.matchAll(/(?:^|\s)--user-data-dir=(?:"([^"]*)"|([^\s"]+))(?=\s|$)/g)) {
-      if (norm(m[1] ?? m[2] ?? "") === want) { out.push(p.pid); break }
+    // 0.2.40（R5-4）：Node spawn 在 profile 路径含空格时把**整个参数**包进引号
+    // （`"--user-data-dir=<含空格的 profile 路径>"`），flag 前是 `"` 而非空白 ⇒ 旧正则
+    // `(?:^|\s)--user-data-dir=` 永不匹配，漏掉持有 profile 锁的主进程（清扫失效、
+    // Temp profile 删不掉 + 孤儿调试端口）。先认整参数引号形态，再认值引号/裸形态。
+    for (const m of cl.matchAll(/"--user-data-dir=([^"]*)"|(?:^|\s)--user-data-dir=(?:"([^"]*)"|([^\s"]+))(?=\s|$)/g)) {
+      if (norm(m[1] ?? m[2] ?? m[3] ?? "") === want) { out.push(p.pid); break }
     }
   }
   return out
