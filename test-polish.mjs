@@ -17,10 +17,10 @@ import { mbFetch, parseMb, verifyToken } from "./src/credential.mjs"
 import { todayConsumption } from "./src/daily-usage.mjs"
 import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
-import { handleAudioSpeech, peekAudioStream } from "./src/audio.mjs"
+import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
-import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels } from "./src/agui.mjs"
+import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels, flattenContent } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { browserTokenLogin, cdpToken, _internal as blInternal } from "./src/browser-login.mjs"
@@ -2016,4 +2016,99 @@ test("code17: parseActions 重扫修复后海量未配平 span 仍有界（workC
   const a1 = '{"tool":"read","args":{"file_path":"x","limit":5}}'
   const a2 = '{"tool":"read","args":{"limit":5,"file_path":"x"}}'
   assert.equal(parseActions("{ 游离 " + a1 + "\n" + a2, known).length, 1)
+})
+
+// ─── 第十八轮代码猎查（code18）：协议层畸形输入全矩阵 ──────────────────────────
+// 真 bug ①（扣费安全）：audio runChatTurn 旧版无 post-FIN 守卫，晚到 RUN_ERROR 会把
+//   已成功的 submit 轮（task_id 已收＝已扣费）翻转成失败 ⇒ 宿主按失败重试作歌 ⇒ 双扣。
+//   与 translateAguiStream（第十/十一轮 F31）同口径修复：FIN 后只吸收 CUSTOM，其余忽略。
+// 真 bug ②（扣费门类型混淆）：confirmationFromRender 旧版 typeof pending==="object"
+//   放行数组，合成空 values 确认卡并提交扣费。与 generationOutcome 剔除数组歌曲同口径拒。
+const C18_MP3 = new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+const c18Ready = () => json({ code: "0", data: { generation_task: { task_status: "SUCCESS", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/a.mp3" }] } } })
+const c18Audio = () => new Response(C18_MP3, { status: 200, headers: { "content-type": "audio/mpeg" } })
+const c18Sse = (text) => new Response(text, { status: 200, headers: { "content-type": "text/event-stream" } })
+
+test("code18: 作歌 submit 轮晚到 RUN_ERROR 不翻转已成功终态（扣费安全，与 chat 同口径）", async () => {
+  const lateErr = c8Evs({ type: "CUSTOM", name: "card", value: { task_id: "task-1" } }, { type: "RUN_FINISHED" }, JSON.parse('{"type":"RUN_ERROR","code":"rate_limited","message":"late"}'))
+  let polls = 0
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) { const msg = JSON.parse(init.body).messages[0]; return c18Sse(msg.role === "tool" ? lateErr : C8_QUOTE) }
+    if (u.endsWith("/api/agui/generation-status")) { polls++; return c18Ready() }
+    if (u.includes("cdn.example")) return c18Audio()
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 200, "task_id 已收＝已扣费，晚到 RUN_ERROR 不得翻成失败致宿主重试双扣")
+  assert.ok(polls >= 1, "应继续轮询出音频")
+  // 无回归：RUN_ERROR 在 FIN 之前仍正常失败（守卫只挡晚到错误）
+  const earlyErr = c8Evs(JSON.parse('{"type":"RUN_ERROR","code":"safety_revoke","message":"blocked"}'), { type: "RUN_FINISHED" })
+  const mock2 = async (url) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    return c18Sse(earlyErr)
+  }
+  const r2 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock2 })
+  assert.equal(r2.status, 400)
+  assert.equal((await r2.json()).error.code, E.CODES.auditBlocked)
+})
+
+test("code18: 作歌 offer 轮晚到 RUN_ERROR 不翻转已收卡；晚到 CUSTOM task_id 仍吸收", async () => {
+  const lateErrQuote = c8Evs({ type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } }, { type: "RUN_FINISHED" }, JSON.parse('{"type":"RUN_ERROR","code":"internal","message":"late"}'))
+  const lateTask = c8Evs({ type: "RUN_FINISHED" }, { type: "CUSTOM", name: "card", value: { task_id: "task-late" } })
+  let sawTask = null
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) { const msg = JSON.parse(init.body).messages[0]; return c18Sse(msg.role === "tool" ? lateTask : lateErrQuote) }
+    if (u.endsWith("/api/agui/generation-status")) { sawTask = JSON.parse(init.body).task_id; return c18Ready() }
+    if (u.includes("cdn.example")) return c18Audio()
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 200, "已收确认卡的 offer 不得被晚到 RUN_ERROR 翻转")
+  assert.equal(sawTask, "task-late", "RUN_FINISHED 之后晚到的 CUSTOM task_id 仍须吸收")
+})
+
+test("code18: confirmationFromRender 拒绝数组形 pending_confirmation；generationOutcome 非字符串态归 pending", () => {
+  assert.equal(confirmationFromRender({ render_id: "r", props: { pending_confirmation: [] } }, "fb"), null, "空数组不是合法确认卡")
+  assert.equal(confirmationFromRender({ render_id: "r", props: { pending_confirmation: [{ action: "generate_song" }] } }, "fb"), null, "非空数组也拒（放行会合成空 values 提交扣费）")
+  assert.deepEqual(confirmationFromRender({ render_id: "r", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "x", extra: 1 } } } }, ""), { renderId: "r", values: { style: "x" } }, "正常对象仍放行并裁键")
+  const song = { song_id: "s1", song_status: "COMPLETED", song_url: "https://x/a.mp3" }
+  for (const st of [123, null, {}, [], true, "WEIRD"]) assert.equal(generationOutcome({ task_status: st, songs: [song] }).kind, "pending", "非字符串/未知态保守归 pending")
+})
+
+test("code18: parseAguiSSE 多行 data 帧拼接 + 坏帧/心跳/空帧跳过不中断后续", async () => {
+  const sse = "event: ping\n\n: keepalive\n\n\n\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\"delta\":\"A\"}\n\ndata: not-json\n\ndata: {\"type\":\"TEXT_MESSAGE_CONTENT\",\ndata: \"delta\":\"B\"}\n\ndata:[DONE]\n\ndata: {\"type\":\"RUN_FINISHED\"}\n\n"
+  const events = []
+  for await (const e of parseAguiSSE(new Response(sse).body)) events.push(e)
+  const texts = events.filter((e) => e?.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("")
+  assert.equal(texts, "AB", "多行 data 按 SSE 规范拼接成合法 JSON；坏帧跳过不中断")
+  assert.ok(events.some((e) => e?.type === "RUN_FINISHED"))
+})
+
+test("code18: 作歌终态先于 deadline 判定（maxWait=0 首轮 ready 仍出音频，不误报 504）", async () => {
+  const res = await handleAudioSpeech({ ...C8_ARGS, maxWaitMs: 0, fetchImpl: c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return c18Ready()
+    if (u.includes("cdn.example")) return c18Audio()
+    throw new Error(`意外请求 ${u}`)
+  }) })
+  assert.equal(res.status, 200, "终态优先于 deadline：ready 不该被 504")
+  const r2 = await handleAudioSpeech({ ...C8_ARGS, maxWaitMs: 0, fetchImpl: c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: { generation_task: { task_status: "GENERATING", songs: [] } } })
+    throw new Error(`意外请求 ${u}`)
+  }) })
+  assert.equal(r2.status, 504, "pending + deadline 已到 ⇒ 504")
+})
+
+test("code18: flattenContent audio 段丢弃不泄 base64；混合多模态降级占位（input.audio=false 门）", () => {
+  const b64 = "UklGRgAAAABXQVZFZm10".repeat(40)
+  assert.equal(flattenContent([{ type: "text", text: "描述" }, { type: "input_audio", input_audio: { data: b64, format: "wav" } }, { type: "audio", audio: { data: b64 } }]), "描述", "audio 段全丢弃")
+  const mixed = flattenContent([{ type: "text", text: "T1" }, { type: "image_url", image_url: { url: `data:image/png;base64,${b64}` } }, { type: "file", file: { data: b64 } }, { type: "input_audio", input_audio: { data: b64 } }, { type: "text", text: "T2" }])
+  assert.ok(mixed.includes("T1") && mixed.includes("T2") && !mixed.includes(b64), "base64 绝不泄漏")
+  assert.equal(mixed.split("\n").length, 4, "text+图片占位+文件占位+text（audio 丢弃）")
+  const agui = openaiToAgui({ model: "m", messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data: "xxxx" } }] }] }, "th", "m")
+  assert.ok(typeof agui.messages[0].content === "string" && agui.messages[0].content.length > 0, "audio-only content 给非空占位（线 8）")
 })

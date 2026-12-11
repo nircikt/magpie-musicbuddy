@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.33 — 第十八轮全面自检（作歌扣费门：晚到 RUN_ERROR 翻转已扣费轮 / 数组形确认卡误提交）
+
+第十八轮把剩余协议层做畸形输入全矩阵（audio 完整生命周期全 mock、errors 词表、parseAguiSSE 事件、waf 检测冷却、flattenContent 多模态降级），修 2 处真 bug（均在作歌扣费门），其余 40 项查证排除：
+
+- **P1 audio runChatTurn 缺 post-FIN 守卫**：晚到 `RUN_ERROR`（在 `RUN_FINISHED` 之后）把**已成功的 submit 轮**（task_id 已收＝已扣费）翻转成失败——实测 submit→429 rate_limited、pollHits=0（钱已扣却报失败，宿主按失败重试→同一首双扣）；offer 轮已收确认卡→502。chat 翻译层第十/十一轮（F31）已有此守卫，audio 漏了。修复：CUSTOM 先处理+continue（晚到 task_id/卡仍吸收），再加 `if (collected.finished) continue`，与 translateAguiStream 同口径。真失败在 FIN 之前仍正常抛，后 FIN 的错帧忽略只消除误报失败重试，不会漏判真失败。
+- **P2 confirmationFromRender 放行数组**：`typeof pending !== "object"` 不挡数组（`typeof []==="object"`），畸形数组形 pending_confirmation 被合成一张空 values 确认卡并提交扣费——实测返回 `{renderId:'fb',values:{}}`。兄弟函数 generationOutcome 明确剔数组，此处漏。修复：加 `|| Array.isArray(pending)`。
+
+穷举排除：audio（submittableValues 畸形/原型键边界 JSON.stringify 丢函数 wire 不含/报价透传非数字不解析上游权威/确认门零重试 tool POST 恰 1 次/追问 3 轮+120 截断/5 完成态+6 失败态+歌曲级失败优先+占位剔除/固定 5s 无退避/终态先于 deadline/轮询 429 -5→1 0/abc/缺失→60 99999→封顶/chat-turn 429 12→12 120→60 缺失→5 均合法带头/下载空 body 502 直连失败兜底 wav 透传未知字节 audio CT 默认 mpeg JSON 错误页 502+取消上游/词表门数字 code 与 UND_ERR_* 不进信封/peekAudioStream 多 chunk 头拼装短流 cancel 传播）；errors（STATUS_OF 11 码精确映射、CODES 完整、errorFrame 形状 status 优先未知→504、redact 多秘钥≥8 遮蔽<8 跳过、codeOfStatus/codeOfRunError/fromNetworkError 全矩阵；401+失效码+账号文案合成组合 missingAccount 优先真实协议互斥不可达）；SSE（RUN_ERROR rate_limited/timeout/safety_revoke/internal 各型、drain vs idle 竞速 CUSTOM 续 idle 不续 drain、post-FIN drain 超时按成功收口、畸形 SSE 多行 data 拼接坏 JSON/心跳/注释/空帧跳过 [DONE] 无空格 EOF 半帧冲掉 data:null/42 不崩、TOOL_CALL/STATE/ACTIVITY 忽略正文照流、重复 FIN 单 finish 单[DONE]）；waf（特征串大小写不敏感空/null/数字→false 普通 JSON→false、冷却 30/60/120/240/300 封顶边界 until→0 until-1→1 clearWaf 重置）；flattenContent（audio 段全丢弃不泄 base64、混合多模态降级占位、null/空/非数组/嵌套/超长正确、audio-only→非空占位线 8）。
+
+测试 285 → 291（+6 永久回归锁）。check.mjs 全绿。真机（0.2.32 装机，付费 1 次流式）：smoke exit 0、routeLocalAction 7+2 例（复合管道闸门、browser_exec 无 url 按 schema 跳过回落 pwsh）、流式 sanity finish=stop [DONE] charged_points=2 settled usage 26508、quota 自洽（110+10776=10886）+ actions 恰为 4 按钮。口径说明：2 处修复是对畸形序列的防御性对齐（post-FIN RUN_ERROR 与数组 pending 现网未直接实测作歌端点因扣费禁打），但与 chat 路径 F31 已证 post-FIN 计费帧真实存在的防御同口径，且无论如何扣费安全。十八轮后 chat 翻译层已高度收敛，残余风险集中在 audio 与 chat 的口径对齐缝隙。
+
 ## 0.2.32 — 第十七轮全面自检（parseActions 未配平跨度 break 丢动作）
 
 第十七轮重审第一轮覆盖、后续未再穷举的复杂面（normalizeClientTools 全矩阵、bridgeUserNote 预算+parseActions 失败跨度重扫、localPersonaAnswer 问候变体、chat.headers sessionID 注入边界、auth.options/methods 声明矩阵 + 数值溢出 sweep），修 1 处真 bug，176 项穷举排除：

@@ -83,7 +83,9 @@ export function submittableValues(pending) {
 export function confirmationFromRender(value, fallbackToolCallId) {
   const props = value && typeof value === "object" ? value.props : undefined
   const pending = props && typeof props === "object" ? props.pending_confirmation : undefined
-  if (!pending || typeof pending !== "object") return null
+  // 数组也是 typeof "object"，但不是合法确认卡（第十八轮）：与 generationOutcome 剔除
+  // 数组歌曲同口径。放行数组会合成一张空 values 的确认卡并提交扣费，必须拒。
+  if (!pending || typeof pending !== "object" || Array.isArray(pending)) return null
   const action = textOf(pending.action)
   if (action && action !== GENERATE_TOOL) return null
   const renderId = textOf(value?.render_id) || textOf(props?.render_id) || textOf(fallbackToolCallId)
@@ -162,6 +164,24 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
   const textChannels = new Map()
   for await (const ev of parseAguiSSE(res.body)) {
     const type = String(ev?.type ?? "")
+    // CUSTOM 先处理且终态后仍吸收（第十八轮）：task_id/确认卡常在 RUN_FINISHED 之后
+    // 才下发（与 translateAguiStream 计费帧同口径，F31）。continue 保证晚到 CUSTOM
+    // 不被下面的 finished 守卫丢弃。
+    if (type === "CUSTOM") {
+      const name = String(ev?.name ?? "")
+      if (name === GENERATE_RENDER) {
+        const confirmation = confirmationFromRender(ev?.value, collected.generateToolCallId)
+        if (confirmation) collected.confirmation = confirmation
+      }
+      const taskId = findTaskId(ev?.value)
+      if (taskId) collected.taskId = taskId
+      continue
+    }
+    // RUN_FINISHED 之后只吸收 CUSTOM；正文/工具/错误/重复终态一律忽略（run 已成功收口）。
+    // ⚠ 第十八轮：与 translateAguiStream 同口径。旧版无此守卫，晚到 RUN_ERROR 会把
+    //   已成功的 submit 轮（task_id 已收＝已扣费）翻转成失败 ⇒ 宿主按失败重试作歌
+    //   ⇒ 同一首双扣。报价轮同理：已收确认卡却被晚到错误翻转成 502。
+    if (collected.finished) continue
     if (type === "TEXT_MESSAGE_CONTENT" || type === "TEXT_MESSAGE_CHUNK") {
       const messageId = String(ev?.messageId ?? "")
       const channel = type === "TEXT_MESSAGE_CHUNK" ? "chunk" : "content"
@@ -173,14 +193,6 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
       if (String(ev?.toolCallName ?? "") === GENERATE_TOOL && !collected.generateToolCallId) {
         collected.generateToolCallId = textOf(ev?.toolCallId)
       }
-    } else if (type === "CUSTOM") {
-      const name = String(ev?.name ?? "")
-      if (name === GENERATE_RENDER) {
-        const confirmation = confirmationFromRender(ev?.value, collected.generateToolCallId)
-        if (confirmation) collected.confirmation = confirmation
-      }
-      const taskId = findTaskId(ev?.value)
-      if (taskId) collected.taskId = taskId
     } else if (type === "RUN_ERROR") {
       // 第八轮：与 chat 路径同口径归类（codeOfRunError）。safety_revoke 是内容被风控拦
       // （400 audit_blocked），不是上游故障——裸 Error 落 502 会让宿主对同一内容反复
