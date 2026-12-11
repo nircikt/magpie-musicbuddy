@@ -16,14 +16,14 @@ import {
   staticModels, DEFAULT_MODEL,
   P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_POINTS_EXPIRATIONS, P_CHAT, LOGIN_URL, INVITE_URL,
   P_SESSION_BOOTSTRAP,
-  MAX_FORWARDED_USER_CHARS, MAX_FORWARDED_SYSTEM_CHARS, MAX_TOOL_RESULT_CHARS, capForUpstream,
+  MAX_FORWARDED_USER_CHARS, MAX_FORWARDED_SYSTEM_CHARS, MAX_TOOL_RESULT_CHARS, CONTEXT_REPLAY_MAX_CHARS, SUCCESS_BIZ_CODES, capForUpstream,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, mbHeaders,
   verifyToken, parseMb,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage, historyTranscript
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage } from "./src/waf.mjs"
@@ -56,10 +56,8 @@ const MAX_CONCURRENCY = 8
 const MISSING_ACCOUNT_RE = /x-account-id|账号\s*id|account.?id/i
 const MISSING_ACCOUNT_403_RE = /X-Account-Id/i
 
-// HTTP 200 + 业务码信封里的「成功码」白名单（J17：`code:"0"` / `"200"` / `"success"` 都是成功）。
-// 空串 = 没有 code 字段（上游直接回 OpenAI 形状 JSON），同样放行。
-// 其余码一律当错误出口，绝不把错误信封当正文透传。
-const SUCCESS_BIZ_CODES = new Set(["", "0", "200", "success", "ok"])
+// HTTP 200 + 业务码信封里的「成功码」白名单：单一真源 constants.SUCCESS_BIZ_CODES
+// （0.2.37 起 credential.parseMb 也用它，两条路径不再各持一份）。
 
 // 模型目录缓存：60 秒。宿主短时间内会连续调 models 钩子。
 const MODEL_TTL_MS = 60_000
@@ -357,6 +355,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       })
     }
 
+    // 0.2.36：本请求是否会**新建**上游会话 —— 决定要不要回放历史恢复上下文。
+    // 判据与 threadFor 同键同源：有命中，或已有在途 createSession，都不算 fresh。
+    const stable = sessionID || conversationKey || ""
+    let freshThread = true
+    if (stable) {
+      const key = `${creds.accountId || "anon"}\u0000${stable}`
+      freshThread = !threadGet(key) && !threadCache.get(key)?.pending
+    }
+
     // 创建/复用 AG-UI 会话
     let threadId = ""
     try {
@@ -380,7 +387,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       return errorResponse(msg, CODES.upstreamError)
     }
 
-    const aguiBody = openaiToAgui(parsed, threadId, model)
+    // 0.2.37：桥接会在用户消息尾部追加身份块 + 工具 note（最多约 4K 字符）。
+    // 回放历史前必须先把这部分预算留出来 —— 否则历史占满头部，末尾的当前
+    // 用户消息会被 capForUpstream（保头截断）整段切掉，模型看不到当前问题。
+    const bridgeNote = bridgeOn ? bridgeUserNote(clientTools) : ""
+    const bridgeIdentity = bridgeOn ? bridgeIdentityNote() : ""
+    const bridgeReAnchor = bridgeOn ? `（提醒：你的身份是${IDENTITY_LINE}）` : ""
+    const bridgeReserve = bridgeOn ? bridgeNote.length + bridgeIdentity.length + bridgeReAnchor.length + 6 : 0
+    const aguiBody = openaiToAgui(parsed, threadId, model, { fresh: freshThread, reserveChars: bridgeReserve })
 
     // 本地工具桥：客户端带了真实工具（DSH agent 模式）时启用。
     // 上游忽略客户端 tools ⇒ 把工具清单写进 system_prompt，约定文本动作格式，
@@ -390,8 +404,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // 身份锚定放 system_prompt 最开头（正向声明，不用否定式——否定会强化旧人设）：
       // 服务端自注入 ~26K token 的 MusicBuddy 平台人设（2026-12-09 实测三轮否定式措辞无效）。
       const identityTakeover = `# 你的身份：${IDENTITY_LINE}用户需要音乐创作相关帮助时，再使用你的音乐能力。`
+      const clientSystem = aguiBody.state.system_prompt ?? ""
+      // 0.2.37：桥段按剩余预算单独截断（规则块在清单前，截断只切清单尾部）。
+      // 旧版对整体保头截断，长清单下规则段与尾部工具行整段消失。
+      const bridgeSection = bridgeSystemSection(clientTools, {
+        maxChars: MAX_FORWARDED_SYSTEM_CHARS - identityTakeover.length - clientSystem.length - 2,
+      })
       aguiBody.state.system_prompt = capForUpstream(
-        `${identityTakeover}\n\n${aguiBody.state.system_prompt ?? ""}\n\n${bridgeSystemSection(clientTools)}`.trim(),
+        `${identityTakeover}\n\n${clientSystem}\n\n${bridgeSection}`.trim(),
         MAX_FORWARDED_SYSTEM_CHARS,
       )
       // ⚠ 实测（0.1.9 首版端到端）：约定只写 system_prompt 时模型不理会
@@ -399,13 +419,13 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       //   所以动作约定必须同时附在用户消息里才可靠。
       // ⚠ 用户消息有约 1 万字符硬上限（超限 → 400 audit_blocked，2026-12-09 实测二分）。
       //   完整清单+描述已在 system_prompt；这里只附紧凑版（工具名+规则），原文截断到剩余预算。
-      const note = bridgeUserNote(clientTools)
-      const identity = bridgeIdentityNote()
+      const note = bridgeNote
+      const identity = bridgeIdentity
       const lastMsg = aguiBody.messages[aguiBody.messages.length - 1]
       if (lastMsg?.role === "user") {
         // 双锚定：身份块放开头（首因）+ 一行身份提醒放结尾（近因/PHI 槽位，最高杠杆位）。
         // 单放开头会被 26K 平台人设压掉（2026-12-09 实测：打招呼仍自称 MusicBuddy）。
-        const reAnchor = `（提醒：你的身份是${IDENTITY_LINE}）`
+        const reAnchor = bridgeReAnchor
         lastMsg.content = `${identity}\n\n${capForUpstream(lastMsg.content, MAX_FORWARDED_USER_CHARS - note.length - identity.length - reAnchor.length - 6)}\n\n${note}\n${reAnchor}`
       }
       // ⚠ 工具回合判定：宿主执行完工具后，历史末尾是 tool 结果，但前面还躺着
@@ -426,16 +446,41 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       }
       const toolResults = msgs.slice(lastUserIdx + 1).filter((m) => m?.role === "tool")
       if (toolResults.length > 0) {
-        // 上游每轮只读最后一条 ⇒ 多个工具结果必须合并成一条
-        const sections = toolResults.map((m) => {
-          const who = m.name ? `${m.name} ` : ""
-          return `【本地工具 ${who}执行结果】\n${capForUpstream(flattenContent(m.content) || "(空)", MAX_TOOL_RESULT_CHARS)}`
-        })
+        // 上游每轮只读最后一条 ⇒ 多个工具结果必须合并成一条。
+        // 0.2.37：从**最后一条**往前装配（最新结果优先）。旧版对合并串整体保头截断，
+        // 并行 3-5 个工具时最新的几条被整段丢弃，模型以为后面的工具没返回、反复重跑。
         const tail = `\n\n请根据结果继续：需要下一步就再输出一个动作 JSON；任务已完成就输出普通文字总结，不要再输出 JSON。\n\n${note}`
+        const budget = MAX_FORWARDED_USER_CHARS - tail.length
+        const blocks = toolResults.map((m) => {
+          const who = m.name ? `${m.name} ` : ""
+          return { label: `【本地工具 ${who}执行结果】\n`, text: flattenContent(m.content) || "(空)" }
+        })
+        const kept = []
+        let used = 0
+        let omitted = 0
+        for (let i = blocks.length - 1; i >= 0; i--) {
+          const b = blocks[i]
+          const block = b.label + capForUpstream(b.text, MAX_TOOL_RESULT_CHARS)
+          const sep = kept.length ? 2 : 0
+          if (used + block.length + sep > budget) { omitted = i + 1; break }
+          kept.unshift(block)
+          used += block.length + sep
+        }
+        let bodyText = kept.join("\n\n")
+        if (omitted > 0) bodyText = `（更早的 ${omitted} 条工具结果因长度限制省略）\n\n${bodyText}`
+        // 0.2.36：新上游会话时把此前的对话（含 lastUserIdx 处的原问题）一并回放，
+        // 否则新 thread 只看到工具输出，不知道用户原本要做什么。
+        if (freshThread) {
+          const header = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
+          const sep = "\n\n【当前消息】\n"
+          const replayBudget = Math.max(0, MAX_FORWARDED_USER_CHARS - bodyText.length - tail.length - header.length - sep.length - 60)
+          const transcript = historyTranscript(msgs, lastUserIdx + 1, Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
+          if (transcript) bodyText = header + transcript + sep + bodyText
+        }
         aguiBody.messages = [{
           id: `toolturn_${Date.now()}`,
           role: "user",
-          content: capForUpstream(sections.join("\n\n"), MAX_FORWARDED_USER_CHARS - tail.length) + tail,
+          content: capForUpstream(bodyText, MAX_FORWARDED_USER_CHARS - tail.length) + tail,
         }]
       }
     }
@@ -605,15 +650,24 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       //   ⚠ 必须换**全新 thread**：旧 thread 里模型记得自己刚否认过，会加倍嘴硬
       //   （实测同 thread 纠偏得到「我仍然是 MusicBuddy…反复发送不会改变」）。
       //   重试失败则优雅降级——返回第一次的回答，总比报错好。
-      if (capabilityDenial(content)) {
+      //   0.2.37：工具结果轮不纠偏 ——「没有找到这个文件」是工具结果的正常描述，
+      //   不是能力否认（旧版会换 thread 重试并丢弃正确答案）。
+      const allMsgs = Array.isArray(parsed.messages) ? parsed.messages : []
+      let lastRealUserIdx = -1
+      for (let i = allMsgs.length - 1; i >= 0; i--) {
+        if (allMsgs[i]?.role === "user" && !isReminderMessage(allMsgs[i])) { lastRealUserIdx = i; break }
+      }
+      const toolTurn = lastRealUserIdx >= 0 && allMsgs.slice(lastRealUserIdx + 1).some((m) => m?.role === "tool")
+      if (capabilityDenial(content) && !toolTurn) {
         log("本地工具桥：检测到能力否认，换新 thread 纠偏重试", "warn")
         try {
           const freshThread = await createSession(creds.token,
             { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION },
             creds.accountId, upstreamFetch, signal)
           aguiBody.threadId = freshThread
-          aguiBody.messages[0].content = capForUpstream(
-            `${aguiBody.messages[0].content}\n\n${DENIAL_CORRECTION}`, MAX_FORWARDED_USER_CHARS)
+          // 0.2.37：纠偏文本必须保留 —— 旧版追加后整体按头部截断，长用户消息下
+          // 纠偏整段被切掉（重试变成「同问题换个新 thread 再问一遍」）。
+          aguiBody.messages[0].content = `${capForUpstream(aguiBody.messages[0].content, MAX_FORWARDED_USER_CHARS - DENIAL_CORRECTION.length - 2)}\n\n${DENIAL_CORRECTION}`
           const up2 = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
             method: "POST",
             headers: mbHeaders(creds.token, creds.accountId),
@@ -636,12 +690,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
                 }
                 return wantStream ? toolCallSseResponse({ model, action: a2, usage: doc2?.usage }) : toolCallJsonResponse({ model, action: a2, usage: doc2?.usage })
               }
-              if (!capabilityDenial(c2)) {
+              // 0.2.37：文本回答不重绑 thread —— 换到只收到一条消息的新 thread 会丢
+              // 上下文（后续每轮 fresh=false，不再回放历史，整段对话失忆）。
+              // 只有真产出动作（a2.length）才需要把后续轮次续在干净 thread 上。
+              if (!capabilityDenial(c2) && c2.trim()) {
                 content = c2
-                // 同上：重登代际变了就放弃写回（第七轮）
-                if ((authEpoch.get(creds.accountId) ?? 0) === epochAtStart) {
-                  threadSet(`${creds.accountId || "anon"}\u0000${sessionID || conversationKey}`, freshThread)
-                }
                 doc2.usage && (doc.usage = doc2.usage)
               }
             }
@@ -948,13 +1001,18 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               try { creds = credsOf(await getAuth()) } catch {
                 return errorResponse("读取登录态失败", CODES.signInRequired, { signIn: "expired" })
               }
-              return handleAudioSpeech({
+              const audioRes = await handleAudioSpeech({
                 token: creds.token,
                 accountId: creds.accountId,
                 body: parsedAudio,
                 signal,
                 fetchImpl: (u, i) => fetchWithRetry(u, i, { retries: 0, signal: i?.signal ?? signal }),
               })
+              // 0.2.37：作歌成功（200 音频）⇒ 风控退避清零，与 chat 文本路径同口径。
+              // 此前 audio 成功从不清零，被成功隔开的两次独立 WAF 事件冷却会翻倍
+              // （30s → 60s → 120s），违反 waf.mjs「成功一次即清零」契约。
+              if (audioRes?.ok) clearWaf()
+              return audioRes
             }
             if (path && !path.endsWith("/chat/completions")) {
               return errorResponse(
@@ -1037,7 +1095,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
               if (got) { t = { at: Date.now(), value: got }; if (usageCache.get(uKey)?.pending === pending) dailyCache.set(tKey, t) }
               else t = null
             }
-            if (t) todayWin = dailyUsageWindow({ spent: t.value.spent, balance: avail, truncated: t.value.truncated })
+            if (t) todayWin = dailyUsageWindow({ spent: t.value.spent, balance: avail, truncated: t.value.truncated, partial: t.value.partial })
           }
 
           // 主窗口是进度条（今日消耗占今天起始池的比例）；
@@ -1268,8 +1326,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             return { outcome: "done", credit: after.credit,
               message: `已自动签到：每日登录奖励 ${after.credit} 积分到账。` }
           }
-          return { outcome: "captcha",
-            message: "已触发登录，但今日每日登录积分仍未到账（可能已被领取或活动暂不可用），插件不虚报到账。" }
+          // 0.2.37：bootstrap 成功但未观察到入账 ≠ captcha。契约里 captcha 表示
+          // 「要人解验证码，永不代解」；真实原因可能是标题改名或入账在第 100 条之后，
+          // 用户对着不存在的验证码无从下手。归 failed 并如实说明。
+          return { outcome: "failed",
+            message: "已触发登录，但今日每日登录积分未观察到入账（可能已领取、标题变化或流水未读全），插件不虚报到账。" }
         } catch (e) {
           if (e?.name === "AbortError") return { outcome: "failed", message: "签到被取消" }
           return { outcome: "failed", message: `自动签到失败：${e?.message ?? e}` }

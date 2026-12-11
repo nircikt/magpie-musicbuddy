@@ -7,7 +7,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import {
   ORIGIN, API_BASE, LOGIN_URL, CLIENT_VERSION,
-  HEADER_TOKEN, P_USER_INFO, P_POINTS_CURRENT,
+  HEADER_TOKEN, P_USER_INFO, P_POINTS_CURRENT, SUCCESS_BIZ_CODES,
 } from "./constants.mjs"
 import { EXPIRED_CODES } from "./errors.mjs"
 
@@ -96,7 +96,11 @@ export async function parseMb(res) {
   try { doc = await res.json() } catch { doc = null }
   const code = String(doc?.code ?? "")
   const message = String(doc?.message ?? doc?.msg ?? "")
-  const ok = doc?.ok === true || doc?.success === true || code === "0"
+  // 0.2.37：与 chat 路径共用成功码白名单（单一真源 constants.SUCCESS_BIZ_CODES）。
+  // 旧版只认 code:"0"，上游回 "200"/"success" 时整条只读面集体误报失败。
+  // 空 code 不算成功：只读端点的 {} 空信封没有数据，不能当成功（chat 路径另行放行
+  // 无 code 的 OpenAI 形状 JSON，那是另一类响应）。
+  const ok = doc?.ok === true || doc?.success === true || (code !== "" && SUCCESS_BIZ_CODES.has(code))
   // ⚠ 401 有两种含义，混成一种的后果很严重：
   //   · token 过期      → expired（标账号、要人重登）
   //   · 缺/错 X-Account-Id → missingAccount（请求头问题，重登也修不好，

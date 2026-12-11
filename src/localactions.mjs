@@ -204,7 +204,13 @@ export function routeLocalAction(messages, tools) {
   const um = URL_VERB_RE.exec(s)
   if (um) {
     const { value, quoted } = cleanToken(um[1])
-    const url = asUrl(single(value, quoted) ?? "")
+    // 0.2.37：URL 多目标闸门（0.2.16 修过路径同类问题，URL 分支漏了）：
+    // 「打开 https://a.com,https://b.com」旧版拼成一个假 URL 发给浏览器。
+    // 只拦「逗号后是另一个 URL/域名」与 、/; 分隔；查询串里的裸逗号（?a=1,2）不误伤。
+    const multiUrl = (value.match(/https?:\/\//gi) ?? []).length > 1
+      || /[、;]/.test(value)
+      || /,\s*(?:https?:\/\/|[a-z0-9-]+\.)/i.test(value)
+    const url = multiUrl ? null : asUrl(single(value, quoted) ?? "")
     if (url) {
       const bt = choose("browser", BROWSER_TOOLS)
       if (bt) return { tool: bt.tool, args: { [bt.key]: url } }

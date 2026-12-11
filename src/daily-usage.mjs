@@ -107,7 +107,13 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
     if (items.length < PAGE_MOST) { hitOlder = true; break }
   }
 
-  return { spent, count, pages, truncated: !hitOlder }
+  // 0.2.37：区分两种「读不全」——
+  //   truncated：翻满 maxPages 仍未到日界，可能还有更多（真·超过 500 条）
+  //   partial：翻页中途失败/畸形页中断，已读到的数字偏小（不是 500 条，是没读完）
+  // 旧版一律 truncated=true，文案宣称「今日超过 500 条」——数字与原因双错。
+  const truncated = pages === maxPages && !hitOlder
+  const partial = !hitOlder && pages < maxPages
+  return { spent, count, pages, truncated, partial }
 }
 
 // dailyGrant 已删（0.2.13）：全仓库零引用的死代码。每日发放事实见文件头注释；
@@ -125,7 +131,7 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
  *
  * @returns 窗口对象；算不出（没余额或没消耗数据）时返回 null，调用方改用钱包型
  */
-export function dailyUsageWindow({ spent, balance, truncated }) {
+export function dailyUsageWindow({ spent, balance, truncated, partial }) {
   const used = Math.max(0, Number(spent) || 0)
   const left = Number(balance)
   if (!Number.isFinite(left) || left < 0) return null
@@ -136,12 +142,14 @@ export function dailyUsageWindow({ spent, balance, truncated }) {
 
   const pct = Math.round((used / limit) * 10000) / 100
   const leftPct = Math.round((left / limit) * 1000) / 10
+  // 0.2.37：两种「读不全」用不同文案 —— 翻页失败不是「超过 500 条」
+  const note = truncated ? "（今日超过 500 条，按前 500 条计）" : partial ? "（今日流水未读全，数字偏小）" : ""
   return {
     name: "今日消耗",
     used: pct,
     amount: used,
     limit,
     unit: "积分",
-    display: `${used} / ${limit} · 剩余 ${leftPct}%${truncated ? "（今日超过 500 条，按前 500 条计）" : ""}`,
+    display: `${used} / ${limit} · 剩余 ${leftPct}%${note}`,
   }
 }

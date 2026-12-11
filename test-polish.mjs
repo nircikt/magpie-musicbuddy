@@ -19,7 +19,7 @@ import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
 import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
-import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools } from "./src/toolbridge.mjs"
+import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools, capabilityDenial, DENIAL_CORRECTION } from "./src/toolbridge.mjs"
 import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels, flattenContent, createSession } from "./src/agui.mjs"
 import { resetWafForTest, noteWafHit } from "./src/waf.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
@@ -91,7 +91,7 @@ test("polish1: todayConsumption 显式 fetchImpl 优先于 globalThis 注入（�
   const explicit = async (url) => { explicitCalls.push(String(url)); return json({ code: "0", data: { items: [] } }) }
   await withInjectedFetch(async () => { throw new Error("不应走注入 fetch") }, async () => {
     const r = await todayConsumption("tok", "42", { fetchImpl: explicit })
-    assert.deepEqual(r, { spent: 0, count: 0, pages: 0, truncated: false })
+    assert.deepEqual(r, { spent: 0, count: 0, pages: 0, truncated: false, partial: false })
   })
   assert.equal(explicitCalls.length, 1)
 })
@@ -1355,6 +1355,8 @@ test("code11: 真实本地 WS cdpOpen→cdpSend→cdpToken 多账号 key 忠实�
     [{ musicBuddyHeaderToken: "tok-A", "tme-header-token": "tok-B", "musicBuddyHeaderToken:account": '{"accountId":43,"token":"tok-B"}' }, "tok-A", ""],
     [{ musicBuddyHeaderToken: "tok-A", "musicBuddyHeaderToken:account": "not-json" }, "tok-A", ""],
     [{ musicBuddyHeaderToken: "tok-A", "musicBuddyHeaderToken:account": '{"accountId":-1}' }, "tok-A", ""],
+    // 0.2.37：字符串形态 accountId（现网 localStorage 可能存字符串）也要认
+    [{ musicBuddyHeaderToken: "tok-S", "musicBuddyHeaderToken:account": '{"accountId":"5491001","token":"tok-S"}' }, "tok-S", "5491001"],
     [{}, "", ""],
   ]
   for (const [storage, token, accountId] of matrices) {
@@ -1550,21 +1552,24 @@ test("code13: daily 畸形页（items 非数组）首页读不到返 null，后�
   assert.equal((await dRun13([bad])).r, null, "首页畸形信封=读不到，不编造今日 0")
   const { r } = await dRun13([dPage13(Array.from({ length: 100 }, () => dItem13(-1))), bad])
   assert.equal(r.spent, 100)
-  assert.equal(r.truncated, true, "畸形末页不得谎报完整")
+  // 0.2.37：翻页中断是 partial（读不全、数字偏小），不是 truncated（超过 500 条）
+  assert.equal(r.truncated, false, "畸形末页不是「超过 500 条」")
+  assert.equal(r.partial, true, "畸形末页不得谎报完整")
 })
 
 test("code13: daily 分页边界回归（空/单页/多页末页不满/5页封顶/跨日即停）", async () => {
-  assert.deepEqual((await dRun13([dPage13([])])).r, { spent: 0, count: 0, pages: 0, truncated: false })
-  assert.deepEqual((await dRun13([dPage13([dItem13(-2), dItem13(-3)])])).r, { spent: 5, count: 2, pages: 1, truncated: false })
+  assert.deepEqual((await dRun13([dPage13([])])).r, { spent: 0, count: 0, pages: 0, truncated: false, partial: false })
+  assert.deepEqual((await dRun13([dPage13([dItem13(-2), dItem13(-3)])])).r, { spent: 5, count: 2, pages: 1, truncated: false, partial: false })
   const full = Array.from({ length: 100 }, () => dItem13(-1))
   const multi = await dRun13([dPage13(full), dPage13(full), dPage13([dItem13(-7)])])
-  assert.deepEqual(multi.r, { spent: 207, count: 201, pages: 3, truncated: false })
+  assert.deepEqual(multi.r, { spent: 207, count: 201, pages: 3, truncated: false, partial: false })
   assert.equal(multi.calls, 3, "末页不满即停，不再翻")
   const cap = await dRun13([dPage13(full), dPage13(full), dPage13(full), dPage13(full), dPage13(full), dPage13(full)])
   assert.equal(cap.calls, 5, "翻页死循环防护：maxPages 封顶")
   assert.equal(cap.r.truncated, true)
+  assert.equal(cap.r.partial, false, "翻满页数是真·可能超 500 条，不是中断")
   const cross = await dRun13([dPage13([dItem13(-2), dItem13(-9, bjDay13(-86400_000))])])
-  assert.deepEqual(cross.r, { spent: 2, count: 1, pages: 1, truncated: false })
+  assert.deepEqual(cross.r, { spent: 2, count: 1, pages: 1, truncated: false, partial: false })
 })
 
 const chat429ra = (ra) => withWaf(() => withInjectedFetch(async (u) => {
@@ -2261,5 +2266,247 @@ test("code20: daily 坏/缺 occurredTime 的 object 项当空洞跳过（不漏�
   assert.equal(r2.spent, 6, "缺 occurredTime 同理跳过不当日界")
   assert.equal(r2.truncated, false)
   const { r: r3 } = await dRun13([dPage13([dItem13(-2), dItem13(-9, bjDay13(-86400_000))])])
-  assert.deepEqual(r3, { spent: 2, count: 1, pages: 1, truncated: false }, "有效旧日期仍是日界（无回归）")
+  assert.deepEqual(r3, { spent: 2, count: 1, pages: 1, truncated: false, partial: false }, "有效旧日期仍是日界（无回归）")
+})
+// ─── 0.2.37：作歌成功清零 WAF 退避 / 错误出口脱敏 ───────────────────────────
+
+test("0.2.37: 作歌成功清零 WAF 退避（被成功隔开的两次独立命中不翻倍）", async () => {
+  await withWaf(async (w) => {
+    noteWafHit(Date.now() - 120_000)
+    assert.equal(w.hits, 1)
+    const evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
+    const quote = evs(
+      { type: "RUN_STARTED" },
+      { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+      { type: "RUN_FINISHED" },
+    )
+    const confirm = evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "task-9" } }, { type: "RUN_FINISHED" })
+    const mp3 = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3])
+    const mock = async (url, init = {}) => {
+      const u = String(url)
+      if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th-waf" } })
+      if (u.endsWith("/api/agui/chat")) {
+        const msg = JSON.parse(init.body).messages[0]
+        return new Response(msg.role === "tool" ? confirm : quote, { status: 200, headers: { "content-type": "text/event-stream" } })
+      }
+      if (u.endsWith("/api/agui/generation-status")) return json({ ok: true, generation_task: { task_status: "SUCCESS", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/a.mp3" }] } })
+      if (u.startsWith("https://cdn.example/")) return new Response(mp3, { status: 200, headers: { "content-type": "audio/mpeg" } })
+      throw new Error(`意外请求 ${u}`)
+    }
+    await withGlobalFetch(mock, async () => {
+      const p = await MusicBuddyPlugin({})
+      const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+      const r = await loader.fetch("http://x/v1/audio/speech", { method: "POST", body: JSON.stringify({ model: "mureka_9.5", input: "x" }) })
+      assert.equal(r.status, 200)
+      await r.arrayBuffer()
+      assert.equal(w.hits, 0, "成功作歌必须清零风控命中")
+      assert.equal(noteWafHit(), 30_000, "下一次独立命中从 30s 档重新起算")
+    })
+  })
+})
+
+test("0.2.37: 作歌轮询 200 业务信封回显 token ⇒ 错误出口脱敏", async () => {
+  const TOK = "tok-test-secret-123456"
+  const evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
+  const quote = evs(
+    { type: "RUN_STARTED" },
+    { type: "CUSTOM", name: "render.generate_song", value: { render_id: "r1", props: { pending_confirmation: { action: "generate_song", fields: [{ key: "style" }], values: { style: "轻快" } } } } },
+    { type: "RUN_FINISHED" },
+  )
+  const confirm = evs({ type: "RUN_STARTED" }, { type: "CUSTOM", name: "musicbuddy_card_state", value: { task_id: "task-9" } }, { type: "RUN_FINISHED" })
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th-redact" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      return new Response(msg.role === "tool" ? confirm : quote, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    if (u.endsWith("/api/agui/generation-status")) return json({ code: "050001", success: false, message: `请求头 tme-header-token=${TOK} 无效` })
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ token: TOK, accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 500 })
+  assert.equal(res.status, 502)
+  const text = await res.text()
+  assert.ok(!text.includes(TOK), "完整 token 不得出现在错误体")
+  assert.ok(text.includes("tok-…56"), "保留可诊断前缀/后缀")
+})
+
+// ─── 0.2.37 第二批：全面自检修复回归（P1×3 / P2×4 / P3×5）─────────────────────
+
+test("0.2.37: httpJson 截断响应（body 中途 RST）立即 settle，不永久挂起", async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.write('[{"type":"page"')
+    res.socket.destroy()
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  try {
+    const t0 = Date.now()
+    await assert.rejects(blInternal.httpJson(`http://127.0.0.1:${srv.address().port}/json/list`, 4000), /截断|reset|hang up/i)
+    assert.ok(Date.now() - t0 < 3000, "截断必须快速失败，不得挂到超时甚至永不 settle")
+  } finally { srv.close() }
+})
+
+test("0.2.37: httpJson 半截 body 后正常 FIN 也 settle（JSON 解析失败出口）", async () => {
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" })
+    res.end('[{"type":"page"')
+  })
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r))
+  try {
+    await assert.rejects(blInternal.httpJson(`http://127.0.0.1:${srv.address().port}/json/list`, 4000), /不是 JSON/)
+  } finally { srv.close() }
+})
+
+test("0.2.37: capabilityDenial 只认自身能力否认，正常结果描述不误判", () => {
+  for (const s of [
+    "你的歌还没有上传到系统，先在作品里点发布。",
+    "这首歌没有进入推荐系统。",
+    "我在 D 盘里没有找到这个文件。",
+    "没有找到这个文件，请确认路径。",
+    "系统里没有找到这个命令。",
+  ]) assert.equal(capabilityDenial(s), false, s)
+  for (const s of [
+    "我是 MusicBuddy，没有本机文件操作能力。",
+    "我没有操作你电脑文件的能力。",
+    "无法访问你的电脑。",
+    "我没有执行本地命令的权限。",
+  ]) assert.equal(capabilityDenial(s), true, s)
+})
+
+const t37Tools = (n) => Array.from({ length: n }, (_, i) => ({
+  type: "function",
+  function: { name: `mcp__srv__tool_${i}`, description: "d".repeat(80), parameters: { type: "object", properties: { a: { type: "string" }, b: { type: "string" } } } },
+}))
+const t37Read = [{ type: "function", function: { name: "read", description: "读文件", parameters: { type: "object", properties: { file_path: { type: "string" } } } } }]
+const t37Sse = (text) => c18Sse(c8Evs({ type: "TEXT_MESSAGE_CONTENT", delta: text, messageId: "m1" }, { type: "RUN_FINISHED" }))
+
+test("0.2.37: 工具结果轮不触发纠偏重试（否认句也原样保留，不换 thread）", async () => {
+  _internal.threadCache.clear()
+  let chatCalls = 0
+  await withWaf(() => withGlobalFetch(async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ ok: true, session: { id: "th-tt37" } })
+    if (u.includes("/api/agui/chat")) { chatCalls++; return t37Sse("我没有操作文件的能力。") }
+    throw new Error(`意外请求 ${u}`)
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", stream: false, tools: t37Read, messages: [
+        { role: "user", content: "读 D:\\a.md" },
+        { role: "tool", tool_call_id: "t1", content: "文件不存在" },
+      ] }),
+    })
+    const doc = await r.json()
+    assert.equal(chatCalls, 1, "工具结果轮不得换新 thread 重试")
+    assert.match(doc.choices[0].message.content, /没有操作文件的能力/, "第一次回答必须原样保留")
+  }))
+  _internal.threadCache.clear()
+})
+
+test("0.2.37: 长用户消息下纠偏文本不被保头截断吃掉", async () => {
+  _internal.threadCache.clear()
+  const bodies = []
+  await withWaf(() => withGlobalFetch(async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ ok: true, session: { id: `th-dc37-${bodies.length}` } })
+    if (u.includes("/api/agui/chat")) {
+      bodies.push(JSON.parse(init.body))
+      return bodies.length === 1 ? t37Sse("我是 MusicBuddy，没有本机文件能力。") : t37Sse("好的，我来处理。")
+    }
+    throw new Error(`意外请求 ${u}`)
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", stream: false, tools: t37Tools(60), messages: U("x".repeat(3900)) }),
+    })
+    const doc = await r.json()
+    assert.equal(bodies.length, 2, "真能力否认仍要纠偏重试一次")
+    assert.ok(bodies[1].messages[0].content.endsWith(DENIAL_CORRECTION), "纠偏文本必须完整保留在消息尾部")
+    assert.equal(doc.choices[0].message.content, "好的，我来处理。")
+  }))
+  _internal.threadCache.clear()
+})
+
+test("0.2.37: bridgeSystemSection 预算钉住规则块，超预算只切清单尾部", () => {
+  const tools = t37Tools(60)
+  const sec = bridgeSystemSection(tools, { maxChars: 3000 })
+  assert.ok(sec.length <= 3000, `整段不得超预算：${sec.length}`)
+  assert.ok(sec.includes("5. 最终答复必须是普通文字，不要 JSON。"), "规则块必须完整保留")
+  assert.ok(sec.includes("未列出"), "超预算清单要有截断标注")
+  const full = bridgeSystemSection(tools)
+  assert.ok(full.includes("mcp__srv__tool_59"), "无预算 ⇒ 完整清单（向后兼容）")
+})
+
+test("0.2.37: 工具结果轮尾部优先装配（最新结果不被整段丢弃）", async () => {
+  _internal.threadCache.clear()
+  let sent = null
+  await withWaf(() => withGlobalFetch(async (url, init) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ ok: true, session: { id: "th-tr37" } })
+    if (u.includes("/api/agui/chat")) { sent = JSON.parse(init.body); return t37Sse("完成。") }
+    throw new Error(`意外请求 ${u}`)
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const ld = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    await ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", stream: false, tools: t37Tools(60), messages: [
+        { role: "user", content: "批量处理" },
+        ...[1, 2, 3, 4].map((i) => ({ role: "tool", tool_call_id: `t${i}`, name: `tool_${i}`, content: `RES${i}_` + "x".repeat(2000) })),
+      ] }),
+    })
+    const c = sent.messages[0].content
+    assert.ok(c.includes("RES4_"), "最新一条工具结果必须保留")
+    assert.ok(c.includes("RES3_"), "次新一条工具结果必须保留")
+    assert.ok(!c.includes("RES1_"), "超预算的早期结果应被省略而非挤掉最新")
+    assert.ok(c.includes("条工具结果因长度限制省略"), "省略要有标注")
+  }))
+  _internal.threadCache.clear()
+})
+
+test("0.2.37: daily 窗口区分两种读不全文案（超 500 条 vs 翻页中断）", () => {
+  const a = DU.dailyUsageWindow({ spent: 100, balance: 900, truncated: true })
+  assert.match(a.display, /超过 500 条/)
+  const b = DU.dailyUsageWindow({ spent: 100, balance: 900, partial: true })
+  assert.match(b.display, /未读全/)
+  assert.ok(!b.display.includes("500"), "翻页中断不得宣称超过 500 条")
+  const c = DU.dailyUsageWindow({ spent: 100, balance: 900 })
+  assert.ok(!c.display.includes("（"), "读全时不加注")
+})
+
+test("0.2.37: parseMb 与 chat 共用成功码白名单（200/success 放行，空信封仍失败）", async () => {
+  for (const code of ["0", "200", "success", "ok"]) {
+    const p = await parseMb(json({ code, data: { x: 1 } }))
+    assert.equal(p.ok, true, code)
+    assert.equal(p.expired, false, code)
+  }
+  assert.equal((await parseMb(json({}))).ok, false, "空信封没有成功证据")
+  assert.equal((await parseMb(json({ code: "050001", message: "x" }))).ok, false)
+})
+
+test("0.2.37: remapActionArgs 目标键已存在时丢弃别名键（不透传非法键）", () => {
+  const idx = new Map([["read", ["file_path", "offset", "limit"]]])
+  const a = remapActionArgs({ tool: "read", args: { file_path: "D:\\a.md", path: "D:\\b.md" } }, idx)
+  assert.deepEqual(a.args, { file_path: "D:\\a.md" })
+  const b = remapActionArgs({ tool: "read", args: { path: "D:\\b.md" } }, idx)
+  assert.deepEqual(b.args, { file_path: "D:\\b.md" })
+})
+
+test("0.2.37: parseActions 顶层 name 单独出现不当工具调用（须带 args）", () => {
+  assert.deepEqual(parseActions('{"name":"read","version":1}', ["read"]), [])
+  assert.deepEqual(parseActions('{"name":"read","args":{"file_path":"D:/a.md"}}', ["read"]), [{ tool: "read", args: { file_path: "D:/a.md" } }])
+  assert.deepEqual(parseActions('{"tool":"read","args":{}}', ["read"]), [{ tool: "read", args: {} }])
+})
+
+test("0.2.37: 打开 URL 多目标闸门（逗号/顿号两 URL 不拼假 URL；查询串逗号不误伤）", () => {
+  const tools = [{ name: "browser", props: ["url"] }]
+  assert.equal(routeLocalAction(U("打开 https://a.com,https://b.com"), tools), null)
+  assert.equal(routeLocalAction(U("打开 https://a.com、https://b.com"), tools), null)
+  assert.equal(routeLocalAction(U("打开 example.com,example.org"), tools), null)
+  assert.deepEqual(routeLocalAction(U("打开 https://a.com/?q=1,2"), tools), { tool: "browser", args: { url: "https://a.com/?q=1,2" } })
 })

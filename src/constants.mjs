@@ -91,8 +91,23 @@ export const MAX_SYSTEM_PROMPT_CHARS = 4000
 export const MAX_FORWARDED_USER_CHARS = 8000
 /** 组合后的 system_prompt（客户端 4000 + 工具桥）总上限，防上游日后收紧。 */
 export const MAX_FORWARDED_SYSTEM_CHARS = 12000
+/**
+ * 新上游会话恢复上下文时，并入当前用户消息的**历史记录**上限（0.2.36）。
+ * 上游每轮只读最后一条消息、靠 threadId 记忆；缓存未命中（进程重启 / 空闲
+ * 超 30 分钟 / 重登 / LRU 淘汰）时新 thread 没有任何记忆，必须把历史并进
+ * 这一条。与当前消息共享 MAX_FORWARDED_USER_CHARS 的 8000 预算，实际取
+ * min(本值, 8000 − 当前消息 − 头尾标注)。
+ */
+export const CONTEXT_REPLAY_MAX_CHARS = 6000
 /** 工具结果回合里单条结果截断长度（多条合并后仍受 MAX_FORWARDED_USER_CHARS 约束）。 */
 export const MAX_TOOL_RESULT_CHARS = 1500
+
+/**
+ * HTTP 200 + 业务码信封的成功码白名单（J17 实测 "0"/"200"/"success"/"ok" 都见过）。
+ * 空串 = 信封没有 code 字段（上游直接回 OpenAI 形状 JSON）。单一真源：chat 路径与
+ * credential.parseMb（所有只读端点）共用，避免只读面把 code:"200" 误判失败（0.2.37）。
+ */
+export const SUCCESS_BIZ_CODES = new Set(["", "0", "200", "success", "ok"])
 
 /** 截断到 max 字符并标注原长；不超则原样返回。保留头部（指令/结果开头信息密度最高）。 */
 export const capForUpstream = (text, max) => {

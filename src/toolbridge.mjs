@@ -127,15 +127,17 @@ const toolLine = (t, propsLabelCap = Infinity) => {
   return `- ${t.name}${props}${t.description ? `：${t.description}` : ""}`
 }
 
-/** 拼进 state.system_prompt 的桥接段。放在客户端 system 之后，不参与截断。 */
-export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP } = {}) {
+/** 拼进 state.system_prompt 的桥接段。放在客户端 system 之后。
+ *  0.2.37：规则块移到清单**之前**，并给整段加 maxChars 预算 —— 旧版由调用方
+ *  对「客户端 system + 桥段」整体保头截断，长清单下规则段和尾部工具行整段消失，
+ *  而 note 还写着「其余 N 个见 system_prompt 完整清单」，两处都看不到。 */
+export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS, descCap = DEFAULT_DESC_CAP, maxChars = Infinity } = {}) {
   const list = normalizeClientTools(clientTools, { maxTools, descCap })
-  const names = list.map((t) => toolLine(t)).join("\n")
-  return [
+  const head = [
     "# 本地工具桥（必须遵守）",
     "你可以操作客户端的真实本地工具（文件读写、命令等，由客户端执行并回传结果）。可用工具：",
-    names || "（本次没有可用工具）",
-    "",
+  ].join("\n")
+  const rules = [
     "规则：",
     "1. 需要工具时，**只输出一个 JSON 对象**，不要任何其他文字：{\"tool\":\"<上面列表里的工具名>\",\"args\":{参数按工具定义}}",
     "2. 工具名必须与上面列表完全一致；不确定的工具不要编造。",
@@ -143,6 +145,20 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
     "4. 客户端执行后会把结果发回来；看到结果后继续下一步，或在任务完成时输出普通文字总结。",
     "5. 最终答复必须是普通文字，不要 JSON。",
   ].join("\n")
+  const budget = maxChars - head.length - rules.length - 80
+  const lines = []
+  let used = 0
+  for (const t of list) {
+    const line = toolLine(t)
+    if (used + line.length + 1 > budget) break
+    lines.push(line)
+    used += line.length + 1
+  }
+  const dropped = list.length - lines.length
+  const names = lines.length
+    ? lines.join("\n") + (dropped > 0 ? `\n（工具清单过长，其余 ${dropped} 个工具未列出）` : "")
+    : "（本次没有可用工具）"
+  return `${head}\n${names}\n\n${rules}`
 }
 
 /**
@@ -184,7 +200,7 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
   //   变负、被 capForUpstream 压成一行截断标记，模型根本看不到用户请求（静默失效，比
   //   400 更糟）。这里给 note 钉死总预算：清单逐行累加，超预算截尾（优先工具已置顶保留），
   //   完整清单与描述仍在 system_prompt。保证用户原文始终有约 3800 字符空间。
-  const marker = (n) => `（工具清单过长，其余 ${n} 个工具见 system_prompt 完整清单）`
+  const marker = (n) => `（工具清单过长，其余 ${n} 个工具见 system_prompt（该清单也可能被截断））`
   const budget = maxChars - head.length - rules.length - 60
   const lines = []
   let used = 0
@@ -210,7 +226,10 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
  */
 const DENIAL_PATTERNS = [
   /我是\s*MusicBuddy/i,
-  /(没有|不具备|无法)[^。！？\n]{0,10}(本机|本地|文件|命令|浏览器|系统|电脑)/,
+  // 0.2.37：旧版 /(没有|不具备|无法)[^。\n]{0,10}(本机|文件|命令|系统|电脑)/ 把
+  // 「没有找到这个文件」「还没上传到系统」这类**正常结果描述**判成能力否认，
+  // 触发换 thread 重试并丢弃正确答案。改为要求第一人称 + 能力/权限语义。
+  /(我|本人)[^。！？\n]{0,10}(没有|不具备|无法)[^。！？\n]{0,20}(能力|权限|工具)/,
   /(没法|无法)(访问|操作|读取|打开)(你|本机|本地|电脑|文件)/,
   /(没有|不具备)[^。！？\n]{0,8}(操作|访问|执行)(本机|本地|文件|系统|电脑|命令)?(的)?(能力|权限)/,
 ]
@@ -245,8 +264,12 @@ export function remapActionArgs(action, toolIndex) {
       target = keys.find((p) => props.includes(p)) ?? null
       if (target) break
     }
-    if (target && !(target in out)) { out[target] = v; changed = true }
-    else out[k] = v
+    // 0.2.37：目标键已存在时**丢弃别名键**（旧版 else out[k]=v 把非法键透传给宿主：
+    // {file_path,path} 同时出现 ⇒ schema 校验失败或读到模型没指的文件）。
+    if (target) {
+      if (!(target in out)) { out[target] = v; changed = true }
+      else changed = true
+    } else out[k] = v
   }
   return changed ? { ...action, args: out } : action
 }
@@ -266,7 +289,11 @@ export function parseActions(text, knownNames, toolIndex) {
     try {
       const o = JSON.parse(raw)
       if (!o || typeof o !== "object" || Array.isArray(o)) return null
-      const name = String(o.tool ?? o.name ?? "")
+      // 0.2.37：`name` 只有伴随 args/arguments 才当工具名 —— 普通 JSON 回答里的
+      // {"name":"read","version":1}（说明性结构/配置片段）旧版被当成空参数工具调用。
+      const name = o.tool != null ? String(o.tool)
+        : ((o.args && typeof o.args === "object") || (o.arguments && typeof o.arguments === "object")) && o.name ? String(o.name)
+        : ""
       if (!name || !known.has(name)) return null
       const args = (o.args && typeof o.args === "object" && !Array.isArray(o.args)) ? o.args
         : (o.arguments && typeof o.arguments === "object" && !Array.isArray(o.arguments)) ? o.arguments

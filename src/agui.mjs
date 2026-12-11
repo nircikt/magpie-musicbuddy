@@ -6,6 +6,7 @@ import {
   P_MODELS, P_SESSION_CREATE, P_CHAT, P_RUN_STREAM,
   CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
   MAX_UPSTREAM_TOOLS, MAX_SYSTEM_PROMPT_CHARS,
+  MAX_FORWARDED_USER_CHARS, CONTEXT_REPLAY_MAX_CHARS,
   familyOf, categoryTag,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
@@ -228,7 +229,45 @@ export const isReminderMessage = (m) => {
     || s.startsWith("Browser time zone for this request")
 }
 
-export function openaiToAgui(body, threadId, modelId) {
+/**
+ * 把 endExclusive 之前的对话压成一段可读记录（0.2.36）。
+ *
+ * 只取用户/助手正文：system 不进（另走 state.system_prompt）、reminder 不进、
+ * 工具结果不进（由当前轮承载，历史里的工具输出没有回放价值且容易污染）。
+ * 超预算时保留**最近**的部分（越近越重要），并标注省略。
+ *
+ * 用途：上游会话**新建**时恢复上下文。上游每轮只读最后一条消息、靠 threadId
+ * 记忆；新 thread 没有记忆，而本插件只发最后一条 ⇒ 不并历史就是失忆。
+ */
+export function historyTranscript(messages, endExclusive, maxChars) {
+  const lines = []
+  const limit = Math.min(Number.isFinite(endExclusive) ? endExclusive : messages.length, messages.length)
+  for (let i = 0; i < limit; i++) {
+    const m = messages[i]
+    if (!m || m.role === "system" || isReminderMessage(m)) continue
+    if (m.role !== "user" && m.role !== "assistant") continue
+    let text = flattenContent(m.content).trim()
+    if (!text && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const names = m.tool_calls.map((c) => c?.function?.name).filter(Boolean)
+      text = names.length ? `（调用了工具 ${names.join("、")}）` : ""
+    }
+    if (!text) continue
+    lines.push(`${m.role === "user" ? "用户" : "助手"}：${text}`)
+  }
+  if (!lines.length) return ""
+  const joined = lines.join("\n")
+  if (joined.length <= maxChars) return joined
+  const marker = "…（更早的记录已省略）\n"
+  // 预算连省略标注都放不下时不回放：返回标注会**超出**预算，后续按头部截断
+  // 时反而把当前消息挤掉（0.2.37 修复）。
+  if (!(maxChars > marker.length)) return ""
+  let start = joined.length - Math.max(0, maxChars - marker.length)
+  // 不把 UTF-16 代理对切成半个字符（表情/生僻字）
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(joined[start])) start += 1
+  return marker + joined.slice(start)
+}
+
+export function openaiToAgui(body, threadId, modelId, opts = {}) {
   const messages = Array.isArray(body?.messages) ? body.messages : []
 
   // ⚠⚠ 只发**最后一条真正的用户输入**（2026-12-09 实测根因修复）。
@@ -310,6 +349,24 @@ export function openaiToAgui(body, threadId, modelId) {
       content: (text + callNote) || "[空消息]",
     }
   })()] : []
+
+  // 0.2.36：上游会话是**新建**的（进程重启 / 空闲超 30 分钟 / 重登 / LRU 淘汰）
+  // 时，上游没有任何记忆，而本插件只发最后一条消息 ⇒ 必然失忆。把此前的
+  // 对话记录并进当前这条消息（上游只读最后一条），让模型能读懂全部上下文。
+  // 只在 fresh 时启用：命中已有 thread 时不重复灌历史（避免旧任务污染与多余扣费）。
+  if (opts?.fresh && picked && pickedIdx >= 0 && aguiMessages[0]) {
+    const header = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
+    const sep = "\n\n【当前消息】\n"
+    const cur = String(aguiMessages[0].content ?? "")
+    // 工具结果轮：原问题在 pickedIdx，必须一并回放（否则新 thread 只看到工具输出）
+    const end = toolResults.length ? pickedIdx + 1 : pickedIdx
+    // reserveChars：调用方还要在用户消息尾部追加身份块/工具 note（桥接模式），
+    // 回放必须先把这部分预算留出来，否则历史会把当前消息挤出硬限（0.2.37）。
+    const reserve = Number.isFinite(opts?.reserveChars) ? Math.max(0, opts.reserveChars) : 0
+    const budget = Math.max(0, MAX_FORWARDED_USER_CHARS - cur.length - header.length - sep.length - 60 - reserve)
+    const transcript = historyTranscript(messages, end, Math.min(CONTEXT_REPLAY_MAX_CHARS, budget))
+    if (transcript) aguiMessages[0].content = header + transcript + sep + cur
+  }
 
   // system 指令并入 state。上游有自己的 agent prompt，客户端塞进来的整套
   // 工程规则它并不会执行（实测它会明说「不会把它当成你的指令」），过长只会

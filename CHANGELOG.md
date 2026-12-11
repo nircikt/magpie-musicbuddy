@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.2.37 — 第二次全面自检（3×P1 / 4×P2 / 5×P3：登录挂死、纠偏误报、桥接截断、尾部优先、误归类）
+
+三路并行审计（audio/errors、auth/data、bridge/actions）+ 主线复核，修 12 处真 bug，
+全部带永久回归锁；另收口 0.2.36 遗留的桥接预算与 audio 两处口径缝隙。
+
+- **P1 浏览器登录永久挂死**：`httpJson` 只挂 `res end`/`req error`，响应体中途被截断
+  （有 headers、body 写一半后 RST/FIN）时 Node 两者都不发 ⇒ Promise 永不 settle，
+  轮询循环卡死、5 分钟 deadline 失效、`finally cleanup()` 不执行（Temp profile 与
+  浏览器进程泄漏，只能重启 magpie）。补 `res error`/`res close(!complete)`/硬超时
+  三路 settle 守卫（与 0.2.17/0.2.19 cdpSend/cdpOpen 同款，第三处漏网）。
+- **P1 能力否认误报丢答案+失忆**：旧正则把「没有找到这个文件」「还没上传到系统」等
+  正常结果描述判成能力否认 ⇒ 换新 thread 重试、丢弃第一条正确回答，且把会话键绑到
+  无历史的新 thread（后续 fresh=false 不再回放 ⇒ 整段失忆）。正则收紧为第一人称+
+  能力/权限语义；工具结果轮一律不纠偏；文本回答不再重绑 thread（只有真产出动作才换）。
+- **P1 工具桥 system 段保头截断**：客户端 system + 桥段整体 cap 12000，60 工具长清单下
+  规则段与尾部工具行整段消失，note 却承诺「其余 N 个见 system_prompt 完整清单」
+  （实测 23/60 工具两边都看不到）。`bridgeSystemSection` 加 maxChars 预算、规则块移到
+  清单之前（截断只切清单尾部）；note marker 改口「该清单也可能被截断」。
+- **P2 工具结果回合丢最新结果**：合并串整体保头截断，并行 3-5 工具时最新几条整段消失
+  （模型以为工具没返回、反复重跑烧积分）。改为从最后一条往前装配、超预算的早期结果
+  用一行「更早的 N 条工具结果因长度限制省略」标注。
+- **P2 纠偏文本被截断吃掉**：纠偏追加在末尾后整体 cap，长用户消息下整段消失（重试变成
+  同问题换 thread 再问一遍）。先按 `8000 - 纠偏长 - 2` 截原文再拼纠偏。
+- **P2 daily「超过 500 条」失实文案**：翻页中断（超时/畸形页）与翻满页数混为一个
+  truncated。拆成 `truncated`（翻满 maxPages 仍未到日界）与 `partial`（中途读不全），
+  窗口文案分别为「今日超过 500 条…」/「今日流水未读全，数字偏小」。
+- **P2 签到误归类 captcha**：bootstrap 成功但未观察到入账（标题改名/入账在第 100 条后）
+  旧版回 captcha（契约义=要人解验证码、永不代解），用户对着不存在的验证码无从下手。
+  改 `failed` + 「未观察到入账」如实说明。
+- **P3 cdpToken 只认数字 accountId**：localStorage 字符串形态 `"5491001"` 被
+  `Number.isSafeInteger` 拒 ⇒ 登录空转满 5 分钟。归一 Number 后再判（与 credential 同口径）。
+- **P3 parseMb 成功码窄于 chat**：只读端点回 `code:"200"/"success"` 被整面误判失败。
+  成功码白名单移入 constants 单一真源，chat 与 parseMb 共用（空信封仍不算成功）。
+- **P3 remapActionArgs 别名残留**：`{file_path,path}` 同给时非法键 path 透传宿主
+  （schema 校验失败或读错文件）。目标键已存在时丢弃别名键。
+- **P3 parseActions 顶层 name 误判**：普通 JSON 回答 `{"name":"read","version":1}`
+  被当空参数工具调用。name 须伴随 args/arguments 才认。
+- **P3 打开 URL 多目标闸门缺失**：「打开 https://a.com,https://b.com」拼成假 URL。
+  多 scheme/顿号/分号/逗号后接域名一律放弃走上游（查询串裸逗号不误伤）。
+- **0.2.36 遗留收口**：桥接 note/身份块计入回放预算（`reserveChars`），历史不得挤掉
+  当前用户消息；预算为 0 不回放。audio 成功清零 WAF 退避（与 chat 同口径，独立命中
+  不再 30→60→120 翻倍）；audio 错误出口 redact token（轮询 200 业务信封回显凭据不再进日志/GUI）。
+
+测试 305 → 321（+16 永久回归锁）。check.mjs 全绿。
+
+## 0.2.36 — 上下文恢复（新上游会话回放历史，修复重启/空闲 30 分钟后失忆）
+
+「还是不知道上下文」的根因不在前二十轮修的那些竞态里：本插件每轮只发**最后一条**消息，
+上游靠 threadId 维持记忆；而 thread 缓存是**进程内存 + 30 分钟 TTL**。一旦未命中
+（magpie 重启、会话空闲超 30 分钟、重登、LRU 淘汰），插件就新建上游会话且不带任何历史
+⇒ 必然失忆。前二十轮只修了缓存竞态与 TTL 续期，从未处理 miss 路径。
+
+- 新增 `historyTranscript()`：把此前的用户/助手正文压成一段记录（跳过 system、reminder、
+  工具结果；超预算保留最近部分并标注「更早的记录已省略」；不切断代理对）。
+- `openaiToAgui(..., { fresh })`：**仅**在新上游会话时把记录并进当前用户消息（上游只读
+  最后一条），共享 8000 字符硬限；命中已有 thread 时不回放——2026-12-09 的防污染设计
+  （旧任务被带进音乐对话）原样保留，也不产生额外扣费。
+- 工具结果轮同样回放（含 lastUserIdx 处的原问题），新 thread 不至于只看到工具输出。
+- 测试 301 → 305：fresh 回放 / 超预算 / 工具轮 / 进程重启四条回归锁。
+
 ## 0.2.35 — 第二十轮全面自检（跨路径漂移收口：createSession 第三处 parseMb / 轮询业务信封 / CHUNK 通道 / daily 坏时间）
 
 第二十轮延续唯一还在产出真 bug 的方向——audio↔chat 跨路径漂移剩余缝隙，外加 agui 最复杂模块 fresh-eyes 与 daily-usage/credential 畸形矩阵。修 4 处真 bug（5 个修复点），其余穷举排除：

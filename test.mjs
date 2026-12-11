@@ -2,7 +2,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
-import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent, peekAguiStream } from "./src/agui.mjs"
+import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent, peekAguiStream, historyTranscript } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { chargedPointsOf, recordBilling, billingSnapshot } from "./src/agui.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
@@ -200,6 +200,148 @@ test("openaiToAgui: 彻底不发客户端 tools（上游忽略，转发只有代
 
   // 请求体必须显著变小（这是重构的直接收益）
   assert.ok(JSON.stringify(a).length < JSON.stringify({ ...a, tools: many }).length / 2, "剥离 tools 后请求体应显著缩小")
+})
+
+// ─── 上下文回放（0.2.36）：新上游会话（重启/空闲超 30 分钟/重登）必须带历史 ───
+test("上下文回放: fresh 时把此前对话并进当前消息，reminder 不进记录", () => {
+  const body = {
+    model: "m",
+    messages: [
+      { role: "system", content: "系统" },
+      { role: "user", content: "第一句：暗号 ZT-3344" },
+      { role: "assistant", content: "记住了" },
+      { role: "user", content: "<system-reminder> reminder </system-reminder>" },
+      { role: "user", content: "暗号是什么" },
+    ],
+  }
+  const fresh = openaiToAgui(body, "t", "m", { fresh: true })
+  const c = fresh.messages[0].content
+  assert.ok(c.includes("【本对话此前的记录"), `应带历史头，实际: ${c.slice(0, 80)}`)
+  assert.ok(c.includes("用户：第一句：暗号 ZT-3344"))
+  assert.ok(c.includes("助手：记住了"))
+  assert.ok(!c.includes("reminder"), "reminder 不应进历史记录")
+  assert.ok(c.includes("【当前消息】\n暗号是什么"), "当前消息必须原样在末尾")
+  // 命中已有 thread（默认 fresh=false）不灌历史：保持防污染设计
+  const hit = openaiToAgui(body, "t", "m")
+  assert.equal(hit.messages[0].content, "暗号是什么")
+})
+
+test("上下文回放: 历史超预算保留最近部分，总长不超上游硬限", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "旧内容".repeat(3000) },
+      { role: "assistant", content: "收到" },
+      { role: "user", content: "现在问" },
+    ],
+  }
+  const out = openaiToAgui(body, "t", "m", { fresh: true })
+  const c = out.messages[0].content
+  assert.ok(c.length <= C.MAX_FORWARDED_USER_CHARS, `总长 ${c.length} 应 ≤ ${C.MAX_FORWARDED_USER_CHARS}`)
+  assert.ok(c.includes("更早的记录已省略"), "超预算要有省略标注")
+  assert.ok(c.includes("【当前消息】\n现在问"), "当前消息不能被截掉")
+})
+
+test("上下文回放: 工具结果轮也带上原问题（新 thread 不只看到工具输出）", () => {
+  const body = {
+    messages: [
+      { role: "user", content: "读一下 D:\\a.txt" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", function: { name: "read", arguments: "{}" } }] },
+      { role: "tool", name: "read", content: "ABC" },
+    ],
+  }
+  const out = openaiToAgui(body, "t", "m", { fresh: true })
+  const c = out.messages[0].content
+  assert.ok(c.includes("用户：读一下 D:\\a.txt"), "原问题必须回放")
+  assert.ok(c.includes("【工具 read返回】ABC"))
+})
+
+test("上下文回放: 进程重启（thread 缓存清空）后同一会话仍带历史", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  const captured = []
+  let sessions = 0
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      sessions += 1
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: `t${sessions}` } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    captured.push(JSON.parse(init.body))
+    return new Response(sseOf("好的"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const send = (msgs) => loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s-restart" },
+      body: JSON.stringify({ model: "m", messages: msgs, stream: false }),
+    })
+    const m1 = [{ role: "user", content: "暗号是 QK-9911" }]
+    await send(m1)
+    const m2 = [...m1, { role: "assistant", content: "记住了" }, { role: "user", content: "暗号是什么" }]
+    await send(m2)
+    assert.ok(!captured[1].messages[0].content.includes("【本对话此前的记录"), "命中 thread 时不重复灌历史")
+    // 模拟进程重启：内存缓存全丢
+    threadCache.clear()
+    await send(m2)
+    assert.equal(sessions, 2, "重启后必须新建上游会话")
+    const c = captured[2].messages[0].content
+    assert.ok(c.includes("【本对话此前的记录"), "新 thread 必须回放历史")
+    assert.ok(c.includes("暗号是 QK-9911"), "重启后模型仍能读到第一句")
+    assert.ok(c.includes("【当前消息】\n暗号是什么"))
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("上下文回放: 桥接模式预留 note 预算，历史不得挤掉当前用户消息（0.2.37）", async () => {
+  const { threadCache } = _internal
+  threadCache.clear()
+  let captured = null
+  const sseOf = (text) => `data: {"type":"RUN_STARTED"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(text)}}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("/sessions/create")) {
+      return new Response(JSON.stringify({ code: "0", ok: true, session: { id: "t1" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    captured = JSON.parse(init.body)
+    return new Response(sseOf("好的"), { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const tools = Array.from({ length: 60 }, (_, i) => ({
+      type: "function",
+      function: { name: `long_tool_name_${i}_very_long`, description: "工具描述".repeat(20), parameters: { type: "object", properties: { a: { type: "string" } } } },
+    }))
+    const hist = []
+    for (let i = 0; i < 10; i++) {
+      hist.push({ role: "user", content: `历史用户${i}：` + "甲".repeat(300) })
+      hist.push({ role: "assistant", content: `历史助手${i}：` + "乙".repeat(300) })
+    }
+    const current = "当前问题标记-QX77 " + "丙".repeat(1800)
+    await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-musicbuddy-session-id": "s-bridge-reserve" },
+      body: JSON.stringify({ model: "m", stream: false, tools, messages: [...hist, { role: "user", content: current }] }),
+    })
+    assert.ok(captured, "应捕获上游载荷")
+    const userMsg = captured.messages[captured.messages.length - 1].content
+    assert.ok(userMsg.length <= C.MAX_FORWARDED_USER_CHARS, `总长 ${userMsg.length} 应 ≤ ${C.MAX_FORWARDED_USER_CHARS}`)
+    assert.ok(userMsg.includes("当前问题标记-QX77"), "当前用户消息不能被历史挤掉")
+    assert.ok(userMsg.includes("【本对话此前的记录"), "新会话仍应回放历史")
+  } finally {
+    globalThis.fetch = realFetch
+    threadCache.clear()
+  }
+})
+
+test("上下文回放: 预算为 0 时不回放（不返回超预算的省略标注）", () => {
+  assert.equal(historyTranscript([{ role: "user", content: "x".repeat(100) }], 1, 0), "")
+  assert.equal(historyTranscript([{ role: "user", content: "x".repeat(100) }], 1, 5), "")
 })
 
 // WAF 识别与退避（2026-12-09 实测：上游被腾讯 WAF 拦截时回 501 + 整页 HTML，
@@ -597,7 +739,8 @@ test("契约: checkin 核实真实入账，不谎报 claimed", async () => {
     globalThis.fetch = origFetch
   }
 
-  // ② 今天没有入账 + bootstrap 后仍无入账 ⇒ captcha，绝不谎报 claimed
+  // ② 今天没有入账 + bootstrap 后仍无入账 ⇒ failed（0.2.37：不是 captcha——
+  //    captcha 契约义为「要人解验证码」，此处真实原因是无法证实入账），绝不谎报 claimed
   //    并断言：确实调用了 bootstrap（URL 含 /api/session/bootstrap，POST）
   const calls = []
   globalThis.fetch = async (url, init) => {
@@ -607,8 +750,8 @@ test("契约: checkin 核实真实入账，不谎报 claimed", async () => {
   }
   try {
     const r = await p.auth.checkin(auth)
-    assert.equal(r.outcome, "captcha")
-    assert.match(r.message, /未到账|仍未到账/)
+    assert.equal(r.outcome, "failed")
+    assert.match(r.message, /未观察到入账/)
     assert.ok(calls.some((c) => /\/api\/session\/bootstrap$/.test(c.url) && c.method === "POST"),
       "今天没入账时必须 POST /api/session/bootstrap 触发登录奖励")
   } finally {

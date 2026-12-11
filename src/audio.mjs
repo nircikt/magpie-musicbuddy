@@ -10,7 +10,7 @@ import {
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
 import { createSession, parseAguiSSE } from "./agui.mjs"
-import { CODES, errorResponse, codeOfRunError, STATUS_OF } from "./errors.mjs"
+import { CODES, errorResponse, codeOfRunError, STATUS_OF, redact } from "./errors.mjs"
 import { looksLikeWaf, noteWafHit, wafCooldownRemaining, wafMessage } from "./waf.mjs"
 
 const GENERATE_TOOL = "generate_song"
@@ -447,6 +447,8 @@ export async function handleAudioSpeech({
       ?? (status === 504 ? CODES.upstreamTimeout : status === 429 ? CODES.rateLimited : CODES.upstreamError)
     // 429 必带 Retry-After（契约 A3/N5）：宿主据此退避，而不是指数重试把风控放大
     const headers = status === 429 ? { "retry-after": String(Math.max(1, Math.min(60, Number(e?.retryAfter) || 5))) } : undefined
-    return errorResponse(e?.message ?? String(e), code, { status, headers })
+    // 0.2.37：上游可控文本（业务信封 message / fail_reason / 回显）可能带请求头
+    // token（KNOWN_ISSUES BUG #166 已记录该行为），与 chat 路径同口径脱敏后再出口。
+    return errorResponse(redact(e?.message ?? String(e), [token]), code, { status, headers })
   }
 }

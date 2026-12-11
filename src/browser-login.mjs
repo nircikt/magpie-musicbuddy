@@ -11,16 +11,34 @@ import http from "node:http"
 // 宿主 --preload 会 patch 全局 fetch 强制走代理；本地 CDP 探测必须用原生 http，绕开 patch。
 function httpJson(url, timeoutMs = 1500) {
   return new Promise((resolve, reject) => {
+    // 0.2.37：响应体被截断（有 headers、body 只写一半后 RST/FIN）时，Node 既不发
+    // res "end" 也不在 req 上发 "error" —— 旧实现 Promise 永不 settle，登录轮询
+    // 永久挂起、finally cleanup 永不执行（Temp profile + 浏览器进程泄漏）。
+    // 与 0.2.17/0.2.19 给 cdpSend/cdpOpen 补的 settle 守卫同款，这是第三处。
+    let settled = false
+    let hard = null
+    const finish = (fn, v) => {
+      if (settled) return
+      settled = true
+      if (hard) clearTimeout(hard)
+      fn(v)
+    }
     const req = http.get(url, (res) => {
       let data = ""
       res.setEncoding("utf8")
       res.on("data", (c) => { data += c })
       res.on("end", () => {
-        try { resolve(JSON.parse(data)) } catch { reject(new Error("CDP 响应不是 JSON")) }
+        try { finish(resolve, JSON.parse(data)) } catch { finish(reject, new Error("CDP 响应不是 JSON")) }
       })
+      res.on("error", (e) => finish(reject, e))
+      // close 且未 complete ⇒ 截断（FIN/RST 都算），立即失败让轮询继续走 deadline 出口
+      res.on("close", () => { if (!res.complete) finish(reject, new Error("CDP 响应被截断")) })
     })
-    req.setTimeout(timeoutMs, () => req.destroy(new Error("CDP 探测超时")))
-    req.on("error", reject)
+    hard = setTimeout(() => {
+      try { req.destroy() } catch {}
+      finish(reject, new Error("CDP 探测超时"))
+    }, timeoutMs)
+    req.on("error", (e) => finish(reject, e))
   })
 }
 
@@ -178,7 +196,11 @@ export async function cdpToken(pageWsUrl) {
           const raw = localStorage.getItem('musicBuddyHeaderToken:account');
           if (raw) {
             const o = JSON.parse(raw);
-            if (o && Number.isSafeInteger(o.accountId) && o.accountId > 0 && (!o.token || o.token === t)) accountId = String(o.accountId);
+            // 0.2.37：localStorage 里的 accountId 可能是字符串形态（"5491001"），
+            // 旧版 Number.isSafeInteger("5491001") 为 false ⇒ 账号 ID 永远读不到、
+            // 登录空转到 5 分钟超时。与 credential.mjs 的数字归一口径一致。
+            const n = o ? Number(o.accountId) : NaN;
+            if (Number.isSafeInteger(n) && n > 0 && (!o.token || o.token === t)) accountId = String(n);
           }
         } catch (e) {}
         return { token: String(t || ''), accountId, href: location.href };
@@ -317,4 +339,4 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
   }
 }
 
-export const _internal = { findBrowser, freePort, cdpOpen, cdpToken, cdpBanner }
+export const _internal = { findBrowser, freePort, cdpOpen, cdpToken, cdpBanner, httpJson }
