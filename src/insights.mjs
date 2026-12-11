@@ -166,7 +166,11 @@ export async function claimReferralRewards(ctx, fetchImpl) {
   const ms = await post(P_REFERRAL_CLAIM_MILESTONE, { campaignKey: CAMPAIGN_KEY }, withFetch(ctx, fetchImpl))
   const d = ms?.doc?.data ?? {}
   if (ms.ok && d.rewardStage === "MILESTONE") {
-    lines.push(`里程碑兑换成功：+${d.pointsAmount ?? 0} 积分${d.promotionAmount ? `，激励金 ${d.promotionAmount}` : ""}`)
+    // 0.2.38：上游没报数额时不许 `?? 0` 拼成「+0 积分」（编造数字，V3 同族）。
+    // 兑换成功是事实，数额未知就如实说未知。
+    const amt = num(d.pointsAmount)
+    const promo = num(d.promotionAmount)
+    lines.push(`里程碑兑换成功：${amt !== null ? `+${amt} 积分` : "积分已到账（上游未报数额）"}${promo ? `，激励金 ${promo}` : ""}`)
   } else if (ms.ok) lines.push("里程碑：暂不可兑换")
   else lines.push(`里程碑兑换失败（code ${ms.code ?? "?"}）`)
   return lines.join("\n")

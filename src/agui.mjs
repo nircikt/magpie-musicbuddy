@@ -10,7 +10,7 @@ import {
   familyOf, categoryTag,
 } from "./constants.mjs"
 import { mbHeaders, parseMb } from "./credential.mjs"
-import { CODES, errorFrame, codeOfRunError, STATUS_OF } from "./errors.mjs"
+import { CODES, errorFrame, codeOfRunError, STATUS_OF, redact } from "./errors.mjs"
 
 
 // ─── 计费账本 ────────────────────────────────────────────────────────────────
@@ -86,7 +86,9 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
     throw e
   }
   if (!ok || !Array.isArray(doc?.models)) {
-    const why = code ? `code ${code}` : JSON.stringify(doc ?? {}).slice(0, 200)
+    // 0.2.38：code 缺席时的响应体兜底要脱敏 —— 上游实测会回显请求头 token（BUG #166），
+    // 这段进 models 钩子的 fellBackWhy / 日志。
+    const why = code ? `code ${code}` : redact(JSON.stringify(doc ?? {}), [token]).slice(0, 200)
     throw new Error(`模型目录异常：${why}`)
   }
 
@@ -174,10 +176,11 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
   }
   const id = doc?.session?.id ?? doc?.data?.session?.id
   if (!ok || !id) {
-    // code 缺席时把响应体带上，否则日志里只有一个空的「code 」没法查
+    // code 缺席时把响应体带上，否则日志里只有一个空的「code 」没法查。
+    // 0.2.38：兜底体脱敏（上游会回显 token，这段进 handleChat catch 的 log）。
     const why = code
       ? `code ${code}`
-      : JSON.stringify(doc ?? {}).slice(0, 200)
+      : redact(JSON.stringify(doc ?? {}), [token]).slice(0, 200)
     throw new Error(`创建会话失败：${why}`)
   }
   return String(id)
@@ -581,7 +584,7 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
  *   · usage.completion_tokens 是 ceil(chars/1.5) 估算，加 estimated:true 标注；
  *     prompt_tokens 仍是上游 context_usage_updated 的真值。
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false, token = "" }) {
   const enc = new TextEncoder()
   const stream = new ReadableStream({
     async start(controller) {
@@ -640,10 +643,13 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       }
       // 错误出口：finish_reason:"error" 的 chunk（只读 choices 的客户端可见）
       // + 顶层 error 事件（标准 OpenAI 客户端从 error 字段读）。调用方不发 [DONE]。
+      // 0.2.38：上游可控文本（RUN_ERROR message / 解析异常原文）可能回显 token，
+      // 与 audio 最终 catch 同口径脱敏后再进客户端可见的错误帧。
       const errorOut = (message, code, usage = null, status) => {
         errored = true
+        const safe = redact(message, [token])
         controller.enqueue(enc.encode(sseFrame(chunk(id, model, {}, "error", usage))))
-        controller.enqueue(enc.encode(sseFrame(errorFrame(message, code, { status }))))
+        controller.enqueue(enc.encode(sseFrame(errorFrame(safe, code, { status }))))
       }
       try {
         for await (const ev of parseAguiSSE(upstream.body, { terminalDrainMs: SSE_BODY_IDLE_MS })) {
@@ -833,7 +839,7 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
 }
 
 /** 非流式：聚合 AG-UI SSE → chat.completion JSON */
-export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "" }) {
+export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", token = "" }) {
   let content = ""
   let reasoning = ""
   const textChannels = new Map()   // 正文通道去重（第二十轮，与流式/audio 同口径）
@@ -859,7 +865,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
       if (used === undefined || used === channel) { textChannels.set(messageId, channel); content += ev.delta }
     }
     else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
-    else if (t === "RUN_ERROR") error = { message: ev.message || ev.code || "上游运行错误", code: codeOfRunError(ev.code, ev.message) }
+    else if (t === "RUN_ERROR") error = { message: redact(ev.message || ev.code || "上游运行错误", [token]), code: codeOfRunError(ev.code, ev.message) }
     else if (t === "RUN_FINISHED") finished = true
     else if (t === "CUSTOM") {
       const name = String(ev?.name ?? "")
@@ -880,7 +886,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
     const aborted = e?.name === "AbortError"
     return new Response(JSON.stringify({
       error: {
-        message: aborted ? "请求已取消" : `读取上游流失败：${e?.message ?? e}`,
+        message: aborted ? "请求已取消" : redact(`读取上游流失败：${e?.message ?? e}`, [token]),
         type: "error",
         code: aborted ? CODES.invalidRequest : CODES.upstreamTimeout,
         status: aborted ? 499 : 504,

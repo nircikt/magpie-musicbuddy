@@ -320,6 +320,20 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
       const r = await cdpToken(pageWs).catch((e) => ({ token: "", accountId: "", href: "", err: e }))
       // 进程已退出 + CDP 也失败 ⇒ 窗口被关/浏览器崩溃，立即失败而不是空转到超时
       if (r.err && exitCode !== null) throw new Error("登录窗口已关闭（浏览器进程已退出），登录未完成")
+      // 0.2.38：页面 WS 死了但浏览器进程还活着（页面崩溃 / target 被替换）时，旧版
+      // 每轮重连同一个死 WS，空转满 5 分钟超时。重新拉 /json/list 换活 target。
+      if (r.err && exitCode === null) {
+        try {
+          const pages = await httpJson(`http://127.0.0.1:${port}/json/list`)
+          const next = Array.isArray(pages)
+            ? pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
+            : ""
+          if (next && next !== pageWs) {
+            pageWs = next
+            await cdpBanner(pageWs, "正在等待你在 MusicBuddy 登录…登录成功会自动导入并关闭本窗口。", "info")
+          }
+        } catch {}
+      }
       const { token, accountId, href } = r
       if (token) {
         await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")

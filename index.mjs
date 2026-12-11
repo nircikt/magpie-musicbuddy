@@ -20,7 +20,7 @@ import {
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, mbHeaders,
-  verifyToken, parseMb,
+  verifyToken, parseMb, MISSING_ACCOUNT_RE,
 } from "./src/credential.mjs"
 import {
   loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage, historyTranscript
@@ -49,11 +49,11 @@ const BRIDGE_PEEK_CHARS = 400
 // 站点账号行显示「并发 8」，这是上游给这个账号的事实额度
 const MAX_CONCURRENCY = 8
 
-// 缺/错 X-Account-Id 的判定必须与 credential.parseMb 同口径：上游报错有中英文两种
-// 写法（「账号 ID」/ "X-Account-Id"）。只认英文会把中文写法的 401 误判成登录失效，
-// 用户反复重登永远修不好（AGENTS.md 线 4）。401 用宽正则；403 仍只认字面 X-Account-Id
-// （403 多为权限/内容/风控，宽正则易误伤）。
-const MISSING_ACCOUNT_RE = /x-account-id|账号\s*id|account.?id/i
+// 缺/错 X-Account-Id 的判定：**单一真源 credential.MISSING_ACCOUNT_RE**（0.2.38）。
+// 旧版本文件自持 0.2.16 的宽正则 `account.?id`，0.2.25（BUG #178）只修了 credential
+// 那份，chat 路径漏改 ⇒ "account identity invalid" 被误判 missingAccount（400 重新导入）
+// 而真身是登录失效（401 重登）。403 仍只认字面 X-Account-Id（403 多为权限/内容/风控，
+// 宽正则易误伤）。
 const MISSING_ACCOUNT_403_RE = /X-Account-Id/i
 
 // HTTP 200 + 业务码信封里的「成功码」白名单：单一真源 constants.SUCCESS_BIZ_CODES
@@ -624,14 +624,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // 窗口满仍无动作 ⇒ replay 交 translateAguiStream 真流式透传（复用翻译层，
       // 错误帧/usage/取消语义不回退）。窗口后才出现的动作按正文走（已知取舍）。
       const aggregate = async (resp) => {
-        const agg = await translateAguiJson(resp, { model, sessionID: sid })
+        const agg = await translateAguiJson(resp, { model, sessionID: sid, token: creds.token })
         return agg.json().catch(() => null)
       }
       let source = upstream
       if (wantStream) {
         const probe = await peekAguiStream(upstream, { peekChars: BRIDGE_PEEK_CHARS })
         if (!probe.signalled && !probe.ended && !probe.failed) {
-          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage })
+          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token })
         }
         source = probe.replay()
       }
@@ -709,8 +709,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       return wantStream ? contentSseResponse({ model, content, usage: doc?.usage }) : contentJsonResponse({ model, content, usage: doc?.usage })
     }
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage })
-      : translateAguiJson(upstream, { model, sessionID: sid })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token })
+      : translateAguiJson(upstream, { model, sessionID: sid, token: creds.token })
   }
 
 

@@ -135,13 +135,15 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
   const list = normalizeClientTools(clientTools, { maxTools, descCap })
   const head = [
     "# 本地工具桥（必须遵守）",
-    "你可以操作客户端的真实本地工具（文件读写、命令等，由客户端执行并回传结果）。可用工具：",
+    "你可以操作客户端的真实本地工具（文件读写、命令等，由客户端执行并回传结果）。",
   ].join("\n")
+  // 0.2.38：规则块真正放到清单**之前**（0.2.37 注释声称如此但实现仍是清单在前）。
+  // 清单是唯一可被预算截断的部分，规则在前保证任何截断下规则都完整。
   const rules = [
     "规则：",
-    "1. 需要工具时，**只输出一个 JSON 对象**，不要任何其他文字：{\"tool\":\"<上面列表里的工具名>\",\"args\":{参数按工具定义}}",
-    "2. 工具名必须与上面列表完全一致；不确定的工具不要编造。",
-    "3. args 的键**必须用上面括号里列出的参数名**（如 read 用 file_path，不是 path）；括号没列的键不要自造。",
+    "1. 需要工具时，**只输出一个 JSON 对象**，不要任何其他文字：{\"tool\":\"<下面列表里的工具名>\",\"args\":{参数按工具定义}}",
+    "2. 工具名必须与下面列表完全一致；不确定的工具不要编造。",
+    "3. args 的键**必须用下面括号里列出的参数名**（如 read 用 file_path，不是 path）；括号没列的键不要自造。",
     "4. 客户端执行后会把结果发回来；看到结果后继续下一步，或在任务完成时输出普通文字总结。",
     "5. 最终答复必须是普通文字，不要 JSON。",
   ].join("\n")
@@ -158,7 +160,7 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
   const names = lines.length
     ? lines.join("\n") + (dropped > 0 ? `\n（工具清单过长，其余 ${dropped} 个工具未列出）` : "")
     : "（本次没有可用工具）"
-  return `${head}\n${names}\n\n${rules}`
+  return `${head}\n\n${rules}\n\n可用工具：\n${names}`
 }
 
 /**

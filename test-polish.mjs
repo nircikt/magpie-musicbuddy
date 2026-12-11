@@ -13,7 +13,7 @@ import { syncBuiltinESMExports } from "node:module"
 import { runInNewContext } from "node:vm"
 import * as C from "./src/constants.mjs"
 import * as E from "./src/errors.mjs"
-import { mbFetch, parseMb, verifyToken } from "./src/credential.mjs"
+import { mbFetch, parseMb, verifyToken, MISSING_ACCOUNT_RE } from "./src/credential.mjs"
 import { todayConsumption } from "./src/daily-usage.mjs"
 import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
@@ -2509,4 +2509,168 @@ test("0.2.37: 打开 URL 多目标闸门（逗号/顿号两 URL 不拼假 URL；
   assert.equal(routeLocalAction(U("打开 https://a.com、https://b.com"), tools), null)
   assert.equal(routeLocalAction(U("打开 example.com,example.org"), tools), null)
   assert.deepEqual(routeLocalAction(U("打开 https://a.com/?q=1,2"), tools), { tool: "browser", args: { url: "https://a.com/?q=1,2" } })
+})
+
+// --- 0.2.38 third full self-check regression locks ---
+
+test("0.2.38: todayConsumption 成功码与 parseMb 同口径（200/success/ok/ok:true 放行，空信封仍失败）", async () => {
+  const day = todayStr()
+  const items = [{ occurredTime: `${day} 10:00:00`, entryType: "DEDUCTION", pointDelta: -7 }]
+  for (const envelope of [{ code: "0" }, { code: "200" }, { code: "success" }, { code: "ok" }, { success: true }, { ok: true }]) {
+    const got = await todayConsumption("t", "1", { fetchImpl: async () => json({ ...envelope, data: { items } }) })
+    assert.ok(got, `成功信封必须放行：${JSON.stringify(envelope)}`)
+    assert.equal(got.spent, 7)
+  }
+  assert.equal(await todayConsumption("t", "1", { fetchImpl: async () => json({}) }), null, "空信封没有成功证据")
+  assert.equal(await todayConsumption("t", "1", { fetchImpl: async () => json({ code: "050001", data: { items } }) }), null, "业务错误码仍失败")
+})
+
+test("0.2.38: verifyToken 上游原话脱敏（token 回显不进登录错误/GUI）", async () => {
+  const token = "tok-ABCDEFGH12345678"
+  const cases = [
+    { status: 401, body: { code: "050001", message: `X-Account-Id 必须为正整数 ${token}` } },
+    { status: 200, body: { code: "050001", message: `校验失败 ${token}` } },
+  ]
+  for (const c of cases) {
+    const mock = async (url) => {
+      const u = String(url)
+      if (u.includes("/user/info")) return json({ code: "0", data: { accountId: 42, singerInfo: { id: 42, name: "n" } } })
+      if (u.includes("/points/current")) return json(c.body, c.status)
+      throw new Error(`意外请求 ${u}`)
+    }
+    const v = await verifyToken(token, "42", mock)
+    assert.equal(v.ok, false)
+    assert.ok(!v.reason.includes(token), `完整 token 不得出现在 reason：${v.reason}`)
+    assert.match(v.reason, /tok-…78/, "脱敏保留首尾便于诊断")
+  }
+})
+
+test("0.2.38: chat 与 parseMb 共用 MISSING_ACCOUNT_RE（identity/subaccount 不误判配置问题）", async () => {
+  for (const m of ["account identity invalid", "subaccount id expired", "account zid expired"]) {
+    assert.equal(MISSING_ACCOUNT_RE.test(m), false, m)
+  }
+  for (const m of ["X-Account-Id 必须为正整数", "账号 ID 缺失", "account id missing"]) {
+    assert.equal(MISSING_ACCOUNT_RE.test(m), true, m)
+  }
+  const src = readFileSync(new URL("./index.mjs", import.meta.url), "utf8")
+  assert.ok(!/const\s+MISSING_ACCOUNT_RE\s*=/.test(src), "index 不得自持第二份判定正则（注释里提及旧正则不算）")
+  assert.ok(/MISSING_ACCOUNT_RE/.test(src), "index 必须引用 credential 的单一真源")
+  const { threadCache } = _internal
+  threadCache.clear()
+  await withWaf(() => withInjectedFetch(undefined, () => withGlobalFetch(async (url) => {
+    const u = String(url)
+    if (u.includes("/sessions/create")) return json({ code: "0", ok: true, session: { id: "t1" } })
+    return json({ message: "account identity invalid" }, 401)
+  }, async () => {
+    const p = await MusicBuddyPlugin({})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const r = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST", body: JSON.stringify({ model: "m", messages: [{ role: "user", content: "今天天气如何" }] }),
+    })
+    assert.equal(r.status, 401, "identity 文案是登录失效，不是 400 配置问题")
+    const doc = await r.json()
+    assert.equal(doc.error.code, E.CODES.sessionExpired)
+    assert.equal(r.headers.get("x-magpie-sign-in"), "expired")
+  })))
+})
+
+test("0.2.38: loadModels/createSession code 缺席兜底体脱敏", async () => {
+  const token = "tok-ABCDEFGH12345678"
+  const body = { data: { echo: token } }
+  const masked = (e) => !e.message.includes(token) && /tok-…78/.test(e.message)
+  await assert.rejects(() => loadModels(token, "1", async () => json(body)), masked)
+  await assert.rejects(() => createSession(token, {}, "1", async () => json(body)), masked)
+})
+
+test("0.2.38: chat 翻译层 RUN_ERROR 脱敏（流式与非流式同口径）", async () => {
+  const token = "tok-ABCDEFGH12345678"
+  const sse = `data: ${JSON.stringify({ type: "RUN_ERROR", code: "safety_revoke", message: `内容异常 ${token}` })}\n\n`
+  const mk = () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })
+  const out = await translateAguiStream(mk(), { model: "m", token }).text()
+  assert.ok(!out.includes(token), "流式错误帧不得带完整 token")
+  assert.match(out, /tok-…78/)
+  const doc = await (await translateAguiJson(mk(), { model: "m", token })).json()
+  assert.ok(!doc.error.message.includes(token), "非流式错误体不得带完整 token")
+  assert.match(doc.error.message, /tok-…78/)
+})
+
+test("0.2.38: bridgeSystemSection 规则块在清单之前（任何截断下规则完整）", () => {
+  const tools = Array.from({ length: 60 }, (_, i) => ({
+    name: `tool_${i}`, description: "d".repeat(40), parameters: { properties: { a: {} } },
+  }))
+  const s = bridgeSystemSection(tools, { maxChars: 4000 })
+  const rulesAt = s.indexOf("规则：")
+  const listAt = s.indexOf("可用工具：")
+  assert.ok(rulesAt >= 0 && listAt > rulesAt, "规则必须在清单之前")
+  assert.match(s, /最终答复必须是普通文字/, "末条规则不得被截断")
+  const tiny = bridgeSystemSection(tools, { maxChars: 60 })
+  assert.match(tiny, /规则：/, "极小预算下规则仍在")
+  assert.match(tiny, /最终答复必须是普通文字/)
+  assert.ok(!tiny.includes("- tool_0"), "极小预算下清单被截掉而不是规则")
+})
+
+test("0.2.38: 里程碑兑换成功但上游未报数额 → 不编造 +0 积分", async () => {
+  const mk = (data) => async (url) => {
+    const u = String(url)
+    if (u.includes("/referral/code/claim")) return json({ code: "0", data: { inviteCode: "ABC" } })
+    if (u.includes("/referral/milestone/claim")) return json({ code: "0", data })
+    throw new Error(`意外请求 ${u}`)
+  }
+  const ctx = { token: "t", accountId: "1" }
+  const unknown = await INS.claimReferralRewards(ctx, mk({ rewardStage: "MILESTONE" }))
+  assert.match(unknown, /里程碑兑换成功/)
+  assert.ok(!unknown.includes("+0"), "不得编造 +0 积分")
+  assert.match(unknown, /未报数额/)
+  const known = await INS.claimReferralRewards(ctx, mk({ rewardStage: "MILESTONE", pointsAmount: 500 }))
+  assert.match(known, /\+500 积分/)
+})
+
+test("0.2.38: package.json 带 repository/homepage（GUI 源码按钮元数据）", () => {
+  const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"))
+  assert.match(pkg?.repository?.url ?? "", /github\.com\/nircikt\/magpie-musicbuddy\.git$/)
+  assert.match(pkg?.homepage ?? "", /github\.com\/nircikt\/magpie-musicbuddy/)
+})
+
+test("0.2.38: 页面 WS 死掉但浏览器活着 → 重拉 /json/list 换活 target，不空转到超时", async () => {
+  const live = c11WsServer({ musicBuddyHeaderToken: "tok-R", "musicBuddyHeaderToken:account": '{"accountId":77,"token":"tok-R"}' })
+  await new Promise((r) => live.server.listen(0, "127.0.0.1", r))
+  const livePort = live.server.address().port
+  let listCalls = 0
+  const front = http.createServer((req, res) => {
+    listCalls++
+    res.setHeader("content-type", "application/json")
+    const ws = listCalls === 1
+      ? "ws://127.0.0.1:1/devtools/page/dead"
+      : `ws://127.0.0.1:${livePort}/devtools/page/mock`
+    res.end(JSON.stringify([{ type: "page", webSocketDebuggerUrl: ws }]))
+  })
+  const oldSpawn = childProcess.spawn, oldExec = childProcess.execFileSync
+  let killed = false, profile
+  childProcess.spawn = (_p, args) => {
+    profile = args.find((x) => x.startsWith("--user-data-dir=")).split("=").slice(1).join("=")
+    const port = Number(args.find((x) => x.startsWith("--remote-debugging-port=")).split("=")[1])
+    front.listen(port, "127.0.0.1")
+    const child = new EventEmitter(); child.pid = 987654321; child.kill = () => { killed = true }; return child
+  }
+  childProcess.execFileSync = () => { killed = true }
+  syncBuiltinESMExports()
+  try {
+    const out = await browserTokenLogin({
+      url: C.ORIGIN, timeoutMs: 8000, browser: { path: "mock-browser" },
+      onCapture: async (r) => {
+        assert.equal(r.token, "tok-R")
+        assert.equal(r.accountId, "77")
+        return { done: true, result: "recovered" }
+      },
+    })
+    assert.deepEqual(out, { result: "recovered" })
+    assert.ok(listCalls >= 2, "必须重拉 /json/list 换活 target")
+    assert.equal(killed, true)
+    assert.equal(existsSync(profile), false)
+  } finally {
+    childProcess.spawn = oldSpawn; childProcess.execFileSync = oldExec; syncBuiltinESMExports()
+    await live.close()
+    front.closeAllConnections?.()
+    await new Promise((r) => front.close(r))
+  }
 })

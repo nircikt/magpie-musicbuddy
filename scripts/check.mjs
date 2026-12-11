@@ -84,10 +84,12 @@ run("单测", process.execPath, ["--test", "test.mjs", "test-polish.mjs"])
   // 兜底：源码里手写的 snake_case code 字面量也要在词表内（绕过 CODES 的出最容易漏）
   const hard = []
   for (const f of walk(root)) {
-    if (f.endsWith("errors.mjs") || f.endsWith("test.mjs")) continue
+    const base = f.replace(root + "\\", "")
+    // 测试夹具里的上游业务码/事件码（success、safety_revoke 等）不是本插件自造错误码
+    if (f.endsWith("errors.mjs") || /^test[^\\]*\.mjs$/.test(base)) continue
     const s = readFileSync(f, "utf8")
     for (const m of s.matchAll(/\bcode:\s*"([a-z][a-z0-9_]{2,})"/g)) {
-      if (!vocab.has(m[1])) hard.push(`${f.replace(root + "\\", "")}:${m[1]}`)
+      if (!vocab.has(m[1])) hard.push(`${base}:${m[1]}`)
     }
   }
   hard.length ? bad("源码无自造错误码", hard.join(", ")) : ok("源码无自造错误码")
@@ -113,6 +115,10 @@ run("单测", process.execPath, ["--test", "test.mjs", "test-polish.mjs"])
   if (pkg?.magpie?.name !== reg?.name) want.push(`显示名不一致：package=${pkg?.magpie?.name} registry=${reg?.name}`)
   const p = pkg?.magpie?.providers?.musicbuddy
   if (p?.id !== "musicbuddy" || !p?.name || !/^https?:\/\//.test(p?.website ?? "")) want.push("magpie.providers.musicbuddy 缺字段")
+  // 0.2.38：源码链接元数据 —— 缺 repository/homepage 时 GUI 插件页不显示「源码」按钮
+  // （用户实测报过）。与本机其他插件（howtofix/marvis/freepi）同口径。
+  if (!/^git\+https:\/\/github\.com\/nircikt\/magpie-musicbuddy\.git$/.test(pkg?.repository?.url ?? "")) want.push("repository.url 缺失或不是本仓库")
+  if (!/^https:\/\/github\.com\/nircikt\/magpie-musicbuddy/.test(pkg?.homepage ?? "")) want.push("homepage 缺失或不是本仓库")
   want.length ? bad("manifest 合法", want.join("；")) : ok("manifest 合法")
 }
 

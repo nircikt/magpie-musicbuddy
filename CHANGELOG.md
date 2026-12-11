@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.2.38 — 第三次全面自检（3×P2 / 6×P3：成功码第三处漏改 / 登录错误泄 token / 401 判定漂移 / 死 WS 空转 / 编造 +0 / 源码按钮）
+
+三路并行审计（auth/data、bridge/actions、audio/waf/insights/scripts）+ 主线复核。
+本轮抓到的多是**历轮修复只落一处、同源副本漏改**的漂移残留，以及脱敏覆盖面缺口。
+
+- **P2 今日消耗成功码第三处漏改**：`daily-usage.todayConsumption` 硬编码 `code!=="0"`，
+  0.2.37 把成功码白名单收敛到 `SUCCESS_BIZ_CODES` 时只改了 `parseMb` 与 chat，漏了这个
+  独立 `res.json()` 的只读调用点。上游回 `code:"200"/"success"/"ok"` 或 `{success:true}`
+  无 code 时首页被判失败 ⇒ null ⇒ 今日消耗进度条整条消失、退回钱包型。改为共用白名单
+  + `ok/success` 布尔（空信封 `{}` 仍不算成功，不编造「今日 0」）。
+- **P2 登录错误泄 token**：`verifyToken` 把上游 `p.message` 原样拼进 reason
+  （missingAccount / 校验失败两处），经登录 callback → browser-login `lastError` /
+  粘贴登录错误直接进 GUI。上游 200 业务信封实测会回显 `tme-header-token`（BUG #166），
+  0.2.37 的脱敏清扫覆盖了 audio 与 chat 非 SSE，漏了登录校验链。两处 + 网络异常出口
+  全部 `redact(..., [token])`。
+- **P2 chat 401 判定正则漂移（BUG #178 修复漏改 chat）**：`index.mjs` 自持 0.2.16 的宽正则
+  `/x-account-id|账号\s*id|account.?id/i`，0.2.25 加英文单词边界时只改了 `credential.parseMb`。
+  `"account identity invalid"` / `"subaccount id expired"` 在 chat 被判 missingAccount
+  （400「请用浏览器登录重新导入」），真身是登录失效（应 401 重登）。正则提升为
+  `credential.MISSING_ACCOUNT_RE` 单一真源导出，chat 与只读面共用，index 不再自持副本。
+- **P3 目录/会话兜底体未脱敏**：`loadModels` / `createSession` 在 code 缺席时把
+  `JSON.stringify(doc)` 截 200 字进错误（fellBackWhy / handleChat catch 日志），未脱敏。
+- **P3 chat 翻译层错误帧未脱敏**：`translateAguiStream` / `translateAguiJson` 的 RUN_ERROR
+  message 与读流异常原文直进客户端可见错误帧/错误体（audio 最终 catch 已脱敏，chat 没有）。
+  两个翻译函数加 `token` 选项，index 四处调用点传入，错误出口统一 redact。
+- **P3 浏览器登录死 WS 空转**：页面 WS 死了但浏览器进程还活着（页面崩溃 / target 被替换）时，
+  旧版每轮重连同一个死 WS，`exitCode!==null` 快速失败守卫不触发 ⇒ 空转满 5 分钟超时。
+  改为 CDP 失败且进程仍在时重拉 `/json/list` 换活 target 并补横幅。
+- **P3 桥接规则块位置与声称不符**：0.2.37 注释/changelog 称「规则块移到清单之前」，
+  实现仍是 `head+清单+规则`。功能上因 per-section 预算未丢规则，但描述与实现不符。
+  真正前置（规则文案同步改「下面列表」），清单成为唯一可被预算截断的部分。
+- **P3 里程碑兑换编造「+0 积分」**：`claimReferralRewards` 用 `d.pointsAmount ?? 0` 拼文案，
+  上游 ok+MILESTONE 但未报数额时显示「+0 积分」（V3 同族：禁止 `?? 0` 拼数字）。
+  改为数额未知时如实写「积分已到账（上游未报数额）」，有数额原样。
+- **P3 GUI 无「源码」按钮**：`package.json` 缺 `repository`/`homepage`（本机 howtofix/marvis/
+  freepi 都有），插件页不显示源码入口。补齐三件元数据（repository/homepage/bugs），
+  `check.mjs` 加元数据门防再丢。
+- **自检工具两处修正**：`check.mjs` 的「源码无自造错误码」扫描只排除 `test.mjs`，
+  把 `test-polish.mjs` 里的上游业务码/事件码夹具（success、safety_revoke）误判为自造错误码
+  ⇒ 改为排除全部 `test*.mjs`；新增 `scripts/verify-release.mjs`（七项发布门：工作树干净 /
+  HEAD==tag / 版本一致 / Release 非 draft / 远端 tag==HEAD / magpie 注册且 on / 装机版本==发布版本）。
+  `.gitignore` 忽略本地备份与临时探针（`*.bak-*`、`_tmp*`）。
+
+保留的取舍（审计查证后不改）：`parseActions` 对 `{"tool":"已知名"}` 无 args 仍判动作
+（宁可错判为动作，宿主执行报错可恢复；加门槛会漏真动作）；URL 多目标闸门不拦 `&`/`|`
+（`&` 是合法 query 字符，无法安全区分）；`cdpToken` 的 `o.token===t` 守卫保留
+（每次登录都是全新隔离 profile，localStorage 不会陈旧；放宽反而可能绑错账号）。
+
+穷举排除：audio 全链（WAF 双记账/成功清零/TimeoutError→504/用户取消→499/CDN 早退与错误页
+取消流/头探测超时取消 reader/数组 task 与确认卡/post-FIN 守卫/CHUNK 通道去重）；
+agui 计费状态机（preferBilling 单向/settled-only 入账/晚到 settled 吸收/updatedAt 归一）、
+历史回放预算与代理对裁剪、工具结果尾部优先装配、reserveChars 不挤当前消息；
+toolbridge remap 别名丢弃/parseActions name 门槛/capabilityDenial 收紧/工具轮不纠偏/
+文本回答不重绑 thread；localactions 多目标闸门与查询串逗号；429 Retry-After 三路径；
+checkin captcha→failed；insights num/clip 与畸形 data 形状；缓存重登全清与代际守卫。
+
+测试 321 → 330（+9 永久回归锁）。check.mjs 全绿。
+
 ## 0.2.37 — 第二次全面自检（3×P1 / 4×P2 / 5×P3：登录挂死、纠偏误报、桥接截断、尾部优先、误归类）
 
 三路并行审计（audio/errors、auth/data、bridge/actions）+ 主线复核，修 12 处真 bug，

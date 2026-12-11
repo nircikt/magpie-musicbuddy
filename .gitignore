@@ -2,3 +2,6 @@
 node_modules/
 *.tgz
 scripts/magpie-plugin-contract-full.txt
+# 本地备份/临时探针（KNOWN_ISSUES 要求保留，但不进版本库）
+*.bak-*
+_tmp*

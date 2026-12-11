@@ -12,7 +12,7 @@
 // 所以这个模块只做一件事：取第一页、按今天过滤、求和。今天超过 100 条时标 truncated，
 // 不假装知道完整数字。
 
-import { API_BASE, P_POINTS_CONSUMPTIONS } from "./constants.mjs"
+import { API_BASE, P_POINTS_CONSUMPTIONS, SUCCESS_BIZ_CODES } from "./constants.mjs"
 import { mbFetch, mbHeaders } from "./credential.mjs"
 
 const PAGE_MOST = 100
@@ -67,7 +67,13 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
       if (page === 1) return null
       break
     }
-    if (String(doc?.code ?? "") !== "0") { if (page === 1) return null; break }
+    // 0.2.38：与 parseMb / chat 同口径的成功码白名单（单一真源）。旧版硬编码 code!=="0"，
+    // 上游回 "200"/"success"/"ok" 或 {success:true} 无 code 时首页被判失败 ⇒ null ⇒
+    // 今日消耗进度条整条消失、退回钱包型（0.2.37 只修了 parseMb，漏了这个第三处只读调用点）。
+    // 空信封 {} 仍不算成功（没有数据，不编造「今日 0」）。
+    const code = String(doc?.code ?? "")
+    const ok = doc?.ok === true || doc?.success === true || (code !== "" && SUCCESS_BIZ_CODES.has(code))
+    if (!ok) { if (page === 1) return null; break }
 
     const items = doc?.data?.items
     // 畸形页（items 非数组）：首页当读不到（与 code 非 0 同口径，不编造「今日 0」）；

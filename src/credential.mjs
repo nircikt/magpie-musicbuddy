@@ -9,7 +9,17 @@ import {
   ORIGIN, API_BASE, LOGIN_URL, CLIENT_VERSION,
   HEADER_TOKEN, P_USER_INFO, P_POINTS_CURRENT, SUCCESS_BIZ_CODES,
 } from "./constants.mjs"
-import { EXPIRED_CODES } from "./errors.mjs"
+import { EXPIRED_CODES, redact } from "./errors.mjs"
+
+/**
+ * 缺/错 X-Account-Id 的判定正则 —— **单一真源**（0.2.38）。
+ * 0.2.25（BUG #178）已加英文单词边界排除 identity/subaccount/zid，但当时只改了
+ * 本文件，index.mjs 的 chat 路径仍自持 0.2.16 的宽正则 `account.?id`，
+ * "account identity invalid" 会被误判 missingAccount（400 重新导入）而真身是
+ * 登录失效（401 重登）。现导出共用，chat 与只读面不再各持一份。
+ * 上游报错有中英文两种写法（「账号 ID」/ "X-Account-Id"）。
+ */
+export const MISSING_ACCOUNT_RE = /\bx-account-id\b|账号\s*id\b|\baccount[\s_-]?id\b/i
 
 /** 三级回退解析凭据：access 前缀 → metadata.token → 裸 token。 */
 export function credsOf(auth) {
@@ -106,7 +116,7 @@ export async function parseMb(res) {
   //   · 缺/错 X-Account-Id → missingAccount（请求头问题，重登也修不好，
   //     因为新登录拿到的 token 一样缺这个头）
   // 上游报错有中英文两种写法，正则两样都认（「账号 ID」/ "X-Account-Id"）
-  const missingAccount = res.status === 401 && /\bx-account-id\b|账号\s*id\b|\baccount[\s_-]?id\b/i.test(message)
+  const missingAccount = res.status === 401 && MISSING_ACCOUNT_RE.test(message)
   // 登录失效业务码（login-re 实测集合，真源 errors.mjs）：100007 / 040003 / 090001；HTTP401 同义
   const expired = !missingAccount &&
     (EXPIRED_CODES.includes(code) || res.status === 401)
@@ -133,7 +143,7 @@ export async function verifyToken(token, accountId = "", fetchImpl, signal) {
     })
     ;({ doc, ok, expired, code } = await parseMb(res))
   } catch (e) {
-    return { ok: false, reason: `网络失败：${e?.message ?? e}` }
+    return { ok: false, reason: redact(`网络失败：${e?.message ?? e}`, [token]) }
   }
   if (expired) return { ok: false, reason: `登录失效（code ${code}）` }
   if (!ok) return { ok: false, reason: `校验失败（code ${code}）` }
@@ -161,15 +171,17 @@ export async function verifyToken(token, accountId = "", fetchImpl, signal) {
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
     })
     const p = await parseMb(probe)
+    // 0.2.38：上游 message 可控且实测会回显请求头 token（BUG #166）。这两条 reason
+    // 经登录 callback → browser-login lastError / 粘贴登录错误直接进 GUI，必须脱敏。
     if (p.missingAccount) {
-      return { ok: false, reason: `账号 ID 不被上游接受：X-Account-Id 必须是这个 token 对应的正整数 accountId（上游原话：${p.message.slice(0, 80)}）` }
+      return { ok: false, reason: `账号 ID 不被上游接受：X-Account-Id 必须是这个 token 对应的正整数 accountId（上游原话：${redact(p.message, [token]).slice(0, 80)}）` }
     }
     if (p.expired) return { ok: false, reason: `登录失效（code ${p.code}）` }
     if (!p.ok) {
-      return { ok: false, reason: `账号 ID 校验失败（code ${p.code}）：${p.message.slice(0, 120)}` }
+      return { ok: false, reason: `账号 ID 校验失败（code ${p.code}）：${redact(p.message, [token]).slice(0, 120)}` }
     }
   } catch (e) {
-    return { ok: false, reason: `账号 ID 校验失败：${e?.message ?? e}` }
+    return { ok: false, reason: redact(`账号 ID 校验失败：${e?.message ?? e}`, [token]) }
   }
 
   return { ok: true, creds: { token, uid, accountId: acc, displayName, source: "paste" } }
