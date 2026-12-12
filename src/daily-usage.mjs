@@ -160,11 +160,15 @@ export function dailyUsageWindow({ spent, balance, truncated, partial }) {
 
   const pct = Math.round((used / limit) * 10000) / 100
   const leftPct = Math.round((left / limit) * 1000) / 10
+  // 0.2.43：对齐 Marvis 额度卡的可视进度条口径 —— `used` 必须是 0..1 的占比，
+  // 不是百分比数字。旧版传 8.29 给宿主，宿主按 8.29×100% 画条，实际只消耗 8.29%
+  // 却画成满格；契约里 amount/limit 仍保留真实积分，display 文案不变。
+  const usedRatio = Math.round((used / limit) * 100000) / 100000
   // 0.2.37：两种「读不全」用不同文案 —— 翻页失败不是「超过 500 条」
   const note = truncated ? "（今日超过 500 条，按前 500 条计）" : partial ? "（今日流水未读全，数字偏小）" : ""
   return {
     name: "今日消耗",
-    used: pct,
+    used: usedRatio,
     amount: used,
     limit,
     unit: "积分",
