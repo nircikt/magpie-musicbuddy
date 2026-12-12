@@ -1126,6 +1126,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           // 分母是「当前余额 + 今日已消耗」，不是「每日发放 1000」：实测每日发放只是
           // 每天送的分，用户实际从累计余额里扣，拿 1000 当分母会算出「已用 180%」。
           let todayWin = null
+          let outQuotaHint = ""
           if (has) {
             // 今日消耗要翻页（每次最多 5 页 × 100 条），比余额贵得多。
             // 单独缓存 60 秒：额度卡刷新时不该每次都翻页。
@@ -1183,10 +1184,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           } catch { /* 过期信息是锦上添花，读不到不报错 */ }
 
           // 邀请进度（只读 overview；失败跳过）。活动期外上游会关活动，读不到就不显示。
+          // 0.2.42：不再把邀请人数塞进额度 windows —— 宿主模型测试面板会把每个余额型窗口
+          // 的最后一段当「剩余额度」显示，于是邀请 0 人变成「剩余 0 人 · 几乎用尽」，
+          // 误导成积分耗尽。邀请数据仍在 referral-claim 按钮里按需读取，用户没丢能力。
           try {
             const prog = await referralProgress({ token: creds.token, accountId: creds.accountId, signal })
             if (prog) {
-              windows.push({ name: "邀请进度", balance: prog.invited, unit: "人", display: prog.display })
+              const inviteWindow = { name: "邀请进度", balance: prog.invited, unit: "人", display: prog.display }
+              outQuotaHint = inviteWindow.display
             }
           } catch { /* 同上 */ }
 
@@ -1195,6 +1200,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             user: creds.displayName || creds.uid,
             // 顶层 balance 只认字符串
             balance: has ? `${avail} 积分` : "",
+            quotaHint: outQuotaHint || undefined,
             windows,
             signIn: "kept",
             // 卡片按钮：id 必须出现在这次 reading 里，否则宿主拒绝执行。
