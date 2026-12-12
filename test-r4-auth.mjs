@@ -171,7 +171,7 @@ test('r4: daily window strict numeric inputs do not invent missing amounts', () 
     assert.equal(dailyUsageWindow({ spent: v, balance: 100 }), null)
   }
   assert.equal(dailyUsageWindow({ spent: '10', balance: '90' }).amount, 10)
-  assert.equal(dailyUsageWindow({ spent: '10', balance: '90' }).used, 0.1)
+  assert.equal(dailyUsageWindow({ spent: '10', balance: '90' }).used, 10)
 })
 
 test('r4: daily WAF is recorded, cooldown suppresses refresh requests', async () => {

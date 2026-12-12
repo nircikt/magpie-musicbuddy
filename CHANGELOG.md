@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.44 — 恢复 magpie 实际使用的 used 百分比口径（BUG #497）
+
+- 修复：撤销 0.2.43 对宿主契约的误判。magpie 0.1.5560 本机实测按「已用百分比数值」解释
+  `windows[].used`：Marvis 主窗口 `used=83.88` 对应 `8,388,403 / 10,000,000`，宿主 README
+  也写 “% is how much of a window is used”。0.2.43 传 `0.0829` 会被宿主当成 0.0829%，
+  进度条几乎不动；现在恢复 `used=8.29`，`amount/limit` 仍是真实积分，display 文案不变。
+- 回归：`test-r7-progress.mjs` / `test.mjs` / `test-polish.mjs` / `test-r4-auth.mjs` 同步为百分比口径。
+
 ## 0.2.43 — 今日消耗可视进度条口径修正（BUG #497）
 
 - 修复：对齐 Marvis 额度卡的可视进度条口径，`windows[].used` 改为 0..1 的占比。

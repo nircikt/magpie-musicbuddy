@@ -1543,7 +1543,7 @@ test("code13: daily 畸形分值（非数值/null/缺失）跳过，NaN 不得�
   assert.equal(r.spent, 5, "NaN 会把整页合计染成 NaN")
   assert.equal(r.count, 2, "畸形分值不计条数")
   const w = DU.dailyUsageWindow({ spent: r.spent, balance: 100, truncated: r.truncated })
-  assert.equal(w.used, 0.04762, "窗口不得静默显示 0 消耗；0.2.43 起 used 是 0..1 占比")
+  assert.equal(w.used, 4.76, "窗口不得静默显示 0 消耗；0.2.44 起恢复 magpie 的百分比口径")
 })
 
 test("code13: daily 畸形页（items 非数组）首页读不到返 null，后续页保留已数且标不完整", async () => {

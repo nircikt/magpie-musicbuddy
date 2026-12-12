@@ -676,7 +676,7 @@ test("契约: usage 顶层 balance 是字符串；有今日消耗时给数量型
     assert.equal(w.name, "今日消耗")
     assert.equal(w.amount, 10, "今日消耗 3+7")
     assert.equal(w.limit, 1000, "分母 = 余额 990 + 今日消耗 10")
-    assert.equal(w.used, 0.01, "0.2.43：used 是 0..1 占比")
+    assert.equal(w.used, 1, "0.2.44：used 是已用百分比数值")
     assert.equal(w.unit, "积分")
     assert.match(w.display, /10 \/ 1000 · 剩余 99%/)
     // 进度条看「今天烧了多少」，余额看「还有多少」，两条都要在
@@ -1164,7 +1164,7 @@ test("契约: 今日消耗窗口的分母是起始池，不是每日发放", () 
   assert.equal(w.name, "今日消耗")
   assert.equal(w.amount, 10)
   assert.equal(w.limit, 1000)
-  assert.equal(w.used, 0.01, "0.2.43 契约：used 是 0..1 占比，宿主据此画进度条")
+  assert.equal(w.used, 1, "0.2.44 契约：used 是已用百分比数值，宿主据此画进度条")
   assert.match(w.display, /10 \/ 1000 · 剩余 99%/)
 })
 
@@ -1172,7 +1172,7 @@ test("契约: 用超了也不出负剩余", () => {
   const { dailyUsageWindow } = dailyUsage
   const w = dailyUsageWindow({ spent: 500, balance: 0 })
   assert.equal(w.limit, 500)
-  assert.equal(w.used, 1, "耗尽时 used=1（100%），不是 100")
+  assert.equal(w.used, 100, "耗尽时 used=100（100%），magpie 口径是百分比")
   assert.match(w.display, /剩余 0%/)
   // 余额为 0 但今天用掉了 ⇒ 仍然是数量型窗口，不是 aside（否则路由跳过这个号）
   assert.equal(w.aside, undefined)
