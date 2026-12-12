@@ -274,6 +274,13 @@ export function tokenExpression() {
     })()`
 }
 
+/** 失败候选键（R8，导出供测试）：token + accountId 联合键，\u0000 分隔防拼接碰撞。
+ *  同一键的失败候选只试一次；accountId 后到（""→有值）或换新 token 都是新键，可再试。
+ *  键只存内存 Set，绝不进日志。 */
+export function captureCandidateKey(token, accountId) {
+  return `${String(token ?? "")}\u0000${String(accountId ?? "")}`
+}
+
 /** CDP Runtime.evaluate 读 localStorage token（必须在 musicbuddy.cn 域下执行） */
 export async function cdpToken(pageWsUrl) {
   const ws = await cdpOpen(pageWsUrl)
@@ -394,6 +401,10 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
 
     await cdpBanner(pageWs, "正在等待你在 MusicBuddy 登录…登录成功会自动导入并关闭本窗口。", "info")
     let lastError = ""
+    // R8：失败候选去重 —— 同一 token+accountId 只试一次。旧版每 1.5s 拿同一份
+    // localStorage 反复打验证/导入，死值无限重试（刷上游也刷横幅）；accountId
+    // 后到（""→有值）或换新 token 是新键，允许再试。
+    const failedCandidates = new Set()
     while (Date.now() < deadline) {
       if (spawnError) throw new Error(`浏览器启动失败：${spawnError.message ?? spawnError}`)
       if (exitCode !== null && exitCode !== 0) throw new Error(`浏览器进程已退出（code ${exitCode}），登录未完成`)
@@ -412,14 +423,18 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
       }
       const { token, accountId, href } = r
       if (token) {
-        await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")
-        const r = await onCapture?.({ token, accountId, href })
-        if (r?.done) {
-          await cdpBanner(pageWs, "导入成功，窗口即将自动关闭。", "ok")
-          return { result: r.result }
+        const candidate = captureCandidateKey(token, accountId)
+        if (!failedCandidates.has(candidate)) {
+          await cdpBanner(pageWs, "已捕获登录态，正在验证并导入…", "info")
+          const r = await onCapture?.({ token, accountId, href })
+          if (r?.done) {
+            await cdpBanner(pageWs, "导入成功，窗口即将自动关闭。", "ok")
+            return { result: r.result }
+          }
+          failedCandidates.add(candidate)
+          lastError = String(r?.error ?? "导入失败")
+          await cdpBanner(pageWs, `导入还没成功：${lastError}\n可以在本窗口换号或重新登录再试，窗口会保留。`, "error")
         }
-        lastError = String(r?.error ?? "导入失败")
-        await cdpBanner(pageWs, `导入还没成功：${lastError}\n可以在本窗口换号或重新登录再试，窗口会保留。`, "error")
       }
       await new Promise((r) => setTimeout(r, 1500))
     }
@@ -429,4 +444,4 @@ export async function browserTokenLogin({ url, timeoutMs, signal, browser, onCap
   }
 }
 
-export const _internal = { findBrowser, freePort, cdpOpen, cdpToken, cdpBanner, httpJson, tokenExpression, probeAfterCdpError, profileBrowserPids, sweepProfileBrowsers }
+export const _internal = { findBrowser, freePort, cdpOpen, cdpToken, cdpBanner, httpJson, tokenExpression, probeAfterCdpError, profileBrowserPids, sweepProfileBrowsers, captureCandidateKey }

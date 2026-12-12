@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.2.45 — 读体、流握手与并发缓存审查修复
+
+### Fixed
+
+- 上游错误体、WAF 探测、模型/积分/流水 JSON 统一使用有界读取：空闲超时释放 reader，错误体默认限制 64KiB，完整 JSON 限制 2MiB；clone 截断保留原响应；截断/超时的合法 JSON 前缀不再伪成功。
+- HTTP 200 event-stream 里的裸 JSON / data 错误信封在解析层 error-first 归一为 RUN_ERROR（空 choices/delta 不构成成功豁免）；090001 等失效码精确映射 401 session_expired，chat 流式/非流式/作歌三路径同口径；作歌 RUN_ERROR 失效带 signIn expired。
+- SSE 未终止事件设置 1MiB 字节 carry 护栏（任何 continue 之前），工具桥前探测增加 8MiB 累计字节预算（超限转真流式 replay，语义不变）；音频头探测 probeMs<=0 表示禁用而非立即超时。
+- usage 共享请求独立于调用方取消信号，取消只结束自身等待、不污染共享缓存；usage/daily 缓存按账号+token 代际隔离，重登按账号前缀清理并保留写回守卫；卡片按钮能力位按调用方宿主即时判定，不被首个实例固化进共享缓存。
+- 干净额度读取省略 signIn，使宿主可清除 lapsed 标记；签到取消（含非 AbortError 形态）保留可重试失败语义与未确认到账说明，不谎报 done。
+- 工具桥：最新用户消息之后的工具回合不再被本地人设应答截断；桥清单预算精确入账（含省略标注）；正文示例 JSON（后随解释文字或带示例标记）不再被当成真实工具调用；无引号命令快速路由收窄为明确只读 cmdlet，解释器/写操作放行走上游。
+- 浏览器登录失败候选按 token+accountId 去重，死值不再每 1.5s 重试；accountId 后到或换新 token 允许再试。
+
+### Added
+
+- 有界读体、SSE 错误归一、工具桥预算/示例闸门、并发取消隔离与 token 代际缓存的永久回归测试（test-r8-body/bridge/stream/usage/polish，共 92 例）。
+
+### Changed
+
+- usage 移除宿主不读取的 quotaHint 及对应邀请查询；邀请数据仍由领邀请奖励按钮按需读取。
+- 额度卡按钮仅在宿主声明 cardActions 支持时返回，积分窗口 used 继续使用百分比数值。
+- 模型条目不再编造绝对价格（省略 cost，保留倍率 rate）与输出上限（上游未报告时 limit.output=0 按未知处理，真实给值原样保留）；上下文窗口 1,048,576 不变。
+- README 同步：邀请人数不是额度、输出上限按未知处理。
+
 ## 0.2.44 — 恢复 magpie 实际使用的 used 百分比口径（BUG #497）
 
 - 修复：撤销 0.2.43 对宿主契约的误判。magpie 0.1.5560 本机实测按「已用百分比数值」解释

@@ -2,7 +2,7 @@
 // 全 mock、零真实上游请求、零扣费。globalThis 缓存/注入 fetch/WAF 用后必还原。
 // 覆盖：① 200 错误信封/空信封 ② createSession 超时/429 口径 ③ usage/action 严格数值
 //       ④ checkin 脱敏+items 守卫 ⑤ refresh 全清缓存 ⑥ 未登录 models fellBack
-//       ⑦ 单飞取消不缓存失败 ⑧ 只读面 WAF 记账 ⑨ 纠偏回放保上下文 ⑩ parseMb code 收口
+//       ⑦ 共享单飞取消不连带搭车方 ⑧ 只读面 WAF 记账 ⑨ 纠偏回放保上下文 ⑩ parseMb code 收口
 //       ⑪ credsOf 空 token: ⑫ verifyToken accountId 归一
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -220,29 +220,42 @@ test("r4-7: 未登录 models 交回 given.models 且带 fellBack 标记", async 
   assert.ok(out[Symbol.for("magpie.fellBackWhy")])
 })
 
-// ─── ⑧ 单飞取消不缓存失败（后续全新调用方不吃缓存失败）─────────────────────
-test("r4-8: usage 调用方取消 → 不写失败缓存，下次健康调用重新打上游", async () => {
-  let calls = 0
-  const mock = async (url, init = {}) => {
+// ─── ⑧ 共享单飞：首调用方取消不连带搭车方（0.2.45 AC8 语义）─────────────────
+// 旧版把首 caller.signal 带进上游，取消 ⇒ 上游 reject ⇒ 钉「不缓存失败」。
+// 0.2.45 起 pending 不带任何调用方 signal：首 caller 中途取消只结束自己的等待，
+// 共享请求继续，第二 caller 搭车拿成功，上游只打一次，缓存记成功。
+test("r4-8: usage 首调用方中途取消 → 搭车方共享成功（上游延迟健康，只打一次）", async () => {
+  let calls = 0, release
+  const gate = new Promise((r) => { release = r })
+  const mock = async (url) => {
     const u = String(url)
     if (u.includes("/points/current")) {
       calls++
-      if (init.signal?.aborted) { const e = new Error("aborted"); e.name = "AbortError"; throw e }
+      await gate   // 上游延迟但健康：不 reject，等放行后正常返回
       return json({ code: "0", data: { availablePoints: 100 } })
     }
     if (u.includes("/user/info")) return json({ code: "0", data: { vipName: "免费版" } })
     return json({ code: "0", data: { items: [] } })
   }
+  const key = `777001|${"tokcancel".slice(-8)}`
   await withWaf(() => withInjectedFetch(mock, async () => {
     const p = await MusicBuddyPlugin({})
-    const ac = new AbortController(); ac.abort()
-    const first = await p.auth.usage(AUTH("tokcancel", "777001"), "musicbuddy", { signal: ac.signal })
-    assert.ok(first.error, "取消调用返回失败")
-    const second = await p.auth.usage(AUTH("tokcancel", "777001"), "musicbuddy", {})
-    assert.equal(second.balance, "100 积分", "健康调用方不该吃缓存失败")
-    assert.ok(calls >= 2, "取消未缓存失败 ⇒ 第二次重新打上游")
+    const ac = new AbortController()
+    const first = p.auth.usage(AUTH("tokcancel", "777001"), "musicbuddy", { signal: ac.signal })
+    await new Promise((r) => setTimeout(r, 10))
+    const second = p.auth.usage(AUTH("tokcancel", "777001"), "musicbuddy", {})
+    ac.abort()
+    const f = await first
+    assert.ok(f.error, "取消的调用方拿到取消错误")
+    assert.match(String(f.error), /取消/)
+    release()
+    const s = await second
+    assert.equal(s.balance, "100 积分", "搭车方共享成功，不被首调用方取消连带")
+    assert.equal(calls, 1, "共享单飞：上游只打一次")
+    assert.equal(globalThis.__mbUsageCache.get(key)?.value?.balance, "100 积分", "缓存记的是共享成功，不是取消失败")
   }))
-  globalThis.__mbUsageCache.delete("777001")
+  globalThis.__mbUsageCache.delete(key)
+  globalThis.__mbDailyCache.delete(`daily|${key}`)
 })
 
 // ─── ⑨ 只读面 WAF 守卫：风控页命中余额端点记冷却 ────────────────────────────
@@ -256,7 +269,8 @@ test("r4-9: usage 余额端点回 WAF 页 → 记冷却 + 说人话（不报通�
     assert.ok(/风控|WAF/.test(out.error), "应说人话而非通用 code 错误")
     assert.ok(w.until > Date.now(), "必须记冷却（旧版只读面不记账）")
   }))
-  globalThis.__mbUsageCache.delete("777002")
+  globalThis.__mbUsageCache.delete(`777002|${"tokwaf".slice(-8)}`)
+  globalThis.__mbDailyCache.delete(`daily|777002|${"tokwaf".slice(-8)}`)
 })
 
 // ─── ⑩ 纠偏换 thread 回放历史，动作重绑不丢上下文 ───────────────────────────

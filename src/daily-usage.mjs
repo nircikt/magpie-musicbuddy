@@ -15,6 +15,7 @@
 import { API_BASE, P_POINTS_CONSUMPTIONS, SUCCESS_BIZ_CODES, num } from "./constants.mjs"
 import { mbFetch, mbHeaders } from "./credential.mjs"
 import { guardReadOnlyWaf, wafCooldownRemaining } from "./waf.mjs"
+import { readJsonBounded } from "./body.mjs"
 
 const PAGE_MOST = 100
 
@@ -69,7 +70,8 @@ export async function todayConsumption(token, accountId, { fetchImpl, signal, ma
       // 不再走 res.json() 失败那条「不记账」的 catch（旧版持续撞风控的根源之一）。
       const wafMs = await guardReadOnlyWaf(res)
       if (wafMs > 0) { if (page === 1) return null; break }
-      doc = await res.json()
+      // 0.2.45：有界读（X1）—— 翻页响应挂死时旧版 res.json() 会永久挂住整条 usage
+      doc = (await readJsonBounded(res, { idleMs: 10_000, maxBytes: 2 * 1024 * 1024 })).doc
     } catch {
       // 第一页就失败 ⇒ 整体读不到；后续页失败 ⇒ 用已经数到的
       if (page === 1) return null

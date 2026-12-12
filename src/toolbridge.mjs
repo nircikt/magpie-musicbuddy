@@ -56,6 +56,19 @@ export function localPersonaAnswer(messages) {
   if (!Array.isArray(messages)) return ""
   const users = messages.filter((m) => m?.role === "user" && !isLocalReminder(m))
   if (!users.length) return ""
+  // R8：工具回合守卫——最新真实 user 之后出现 assistant tool_calls / tool / function
+  // 结果 ⇒ 正处于 agent 工具循环中段，本地人设应答会以 stop 文本截断工具链
+  // （宿主拿到最终答复而不是继续执行）。与 routeLocalAction 的工具回合判定同源，放行走上游。
+  let lastIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role === "user" && !isLocalReminder(m)) { lastIdx = i; break }
+  }
+  for (let i = lastIdx + 1; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.role === "tool" || m?.role === "function") return ""
+    if (m?.role === "assistant" && ((Array.isArray(m.tool_calls) && m.tool_calls.length > 0) || m.function_call)) return ""
+  }
   const last = String(users[users.length - 1]?.content ?? "").trim()
   if (!last) return ""
   // 身份问句：无论对话多长都本地答，避免模型与上游人设互殴
@@ -147,20 +160,29 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
     "4. 客户端执行后会把结果发回来；看到结果后继续下一步，或在任务完成时输出普通文字总结。",
     "5. 最终答复必须是普通文字，不要 JSON。",
   ].join("\n")
-  const budget = maxChars - head.length - rules.length - 80
+  // R8：严格预算——输出总长（含 dropped marker）≤ maxChars。旧版给清单留固定
+  // 80 字符 slack 且 marker 不入账：预算被白白浪费（恰好能列下的行被丢），marker
+  // 长度只是碰巧被 slack 盖住。这里逐行精确核算：加入该行后的 join 长度 + 剩余
+  // 丢弃数的 marker 长度一起对预算判定。头/规则骨架永不截断（0.2.38 既有契约）；
+  // 预算小于骨架时保留骨架、清单落占位符。
+  const prefix = `${head}\n\n${rules}\n\n可用工具：\n`
+  const marker = (n) => `\n（工具清单过长，其余 ${n} 个工具未列出）`
   const lines = []
-  let used = 0
+  let used = 0   // lines.join("\n") 的精确长度
   for (const t of list) {
     const line = toolLine(t)
-    if (used + line.length + 1 > budget) break
+    const nextUsed = used + line.length + (lines.length ? 1 : 0)
+    const droppedAfter = list.length - lines.length - 1
+    const markerLen = droppedAfter > 0 ? marker(droppedAfter).length : 0
+    if (prefix.length + nextUsed + markerLen > maxChars) break
     lines.push(line)
-    used += line.length + 1
+    used = nextUsed
   }
   const dropped = list.length - lines.length
   const names = lines.length
-    ? lines.join("\n") + (dropped > 0 ? `\n（工具清单过长，其余 ${dropped} 个工具未列出）` : "")
+    ? lines.join("\n") + (dropped > 0 ? marker(dropped) : "")
     : "（本次没有可用工具）"
-  return `${head}\n\n${rules}\n\n可用工具：\n${names}`
+  return prefix + names
 }
 
 /**
@@ -285,7 +307,9 @@ export function remapActionArgs(action, toolIndex) {
 
 /**
  * 从上游文本里提取动作。只认**客户端真实存在**的工具名；
- * 兼容 ```json 围栏、前后夹带说明文字两种常见形态。
+ * 兼容 ```json 围栏、前缀说明文字 + 尾部动作 JSON 两种常见形态。
+ * R8：正文示例 JSON 不执行——动作 span 后随解释文字、或紧邻前文带示例标记
+ * （示例/例如/比如/example…）的候选被丢弃；完整裸 JSON 与完整 JSON 代码块不受影响。
  * parseActions 提取**全部**动作（模型一次输出多个 JSON 时并行调用）；
  * parseAction 兼容旧调用，返回第一个。
  * toolIndex（可选）：name → props 数组（Map 或普通对象），给了就做参数键重映射。
@@ -326,27 +350,15 @@ export function parseActions(text, knownNames, toolIndex) {
     seen.add(key)
     out.push(a)
   }
-  // 1) 整段就是 JSON
-  add(tryParse(s.trim()))
-  // 2) 围栏块（可能多个）
-  for (const m of s.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) add(tryParse(m[1].trim()))
-  // 3) 文本里嵌的 JSON 对象（花括号配对，跳过字符串内的括号）。
-  //    span 没产出动作（外层 wrapper 如 {"result":{…}} / 外层坏 JSON）时从 start+1
-  //    重扫，否则内层真动作会被外壳整段跳过（模型包装输出是常见偏差，第四轮实证）。
-  //    未配平的 span（外壳缺闭括号 / 正文游离 {）同样从 start+1 重扫而非 break：
-  //    旧版 break 会把其后所有完整动作一起丢掉（第十七轮实证）。
-  //    work 预算封顶总扫描成本：病态嵌套花括号不会 O(n²) 挂死；命中动作的 span
-  //    （含去重掉的重复）仍整段跳过，args 里的嵌套数据不会被误提取成动作。
-  let i = 0
+  // work 预算封顶总扫描成本（主扫描与示例闸门共用）：病态嵌套花括号不会 O(n²) 挂死。
   let work = 0
   const workCap = Math.max(20_000, s.length * 4)
-  while (i < s.length) {
-    const start = s.indexOf("{", i)
-    if (start < 0) break
-    let depth = 0, inStr = false, esc = false, end = -1
-    for (let j = start; j < s.length; j++) {
-      if (++work > workCap) break
-      const c = s[j]
+  // 字符串感知的花括号配对：text[start] 必须是 "{"，返回闭括号下标；未配平/预算耗尽 -1。
+  const spanEndIn = (text, start) => {
+    let depth = 0, inStr = false, esc = false
+    for (let j = start; j < text.length; j++) {
+      if (++work > workCap) return -1
+      const c = text[j]
       if (inStr) {
         if (esc) esc = false
         else if (c === "\\") esc = true
@@ -357,9 +369,86 @@ export function parseActions(text, knownNames, toolIndex) {
       else if (c === "{") depth++
       else if (c === "}") {
         depth--
-        if (depth === 0) { end = j; break }
+        if (depth === 0) return j
       }
     }
+    return -1
+  }
+  // 引号字符串的闭引号下标（s[start] 必须是 '"'）；未闭合/预算耗尽 -1。
+  const stringEnd = (start) => {
+    for (let j = start + 1; j < s.length; j++) {
+      if (++work > workCap) return -1
+      if (s[j] === "\\") { j++; work++; continue }
+      if (s[j] === '"') return j
+    }
+    return -1
+  }
+  // R8 示例闸门①：动作 span 之后紧跟的正文。完整裸 JSON / 尾部动作之后只允许
+  // 空白、JSON 结构字符（wrapper 闭括号/同级键）、后续完整 JSON span 或围栏；
+  // 出现任何其他字符 ⇒ 该 JSON 是正文里的示例，不是要执行的动作（宁可漏判不可错判）。
+  const fenceAt = /```[\s\S]*?```/y
+  const hasTrailingProse = (after) => {
+    let i = after
+    while (i < s.length) {
+      if (++work > workCap) return true
+      const c = s[i]
+      if (/\s/.test(c) || "{}[]:,".includes(c)) { i++; continue }
+      if (c === '"') { const e = stringEnd(i); if (e < 0) return true; i = e + 1; continue }
+      if (c === "{") { const e = spanEndIn(s, i); if (e < 0) return true; i = e + 1; continue }
+      if (c === "`") {
+        fenceAt.lastIndex = i
+        const m = fenceAt.exec(s)
+        if (m) { i += m[0].length; continue }
+        if (s.startsWith("```", i)) { i += 3; continue }   // 孤立围栏闭标记
+        return true
+      }
+      return true
+    }
+    return false
+  }
+  // R8 示例闸门②：动作紧邻前文里的示例标记（同行前缀；同行为空白时看上一非空行，
+  // 且仅当该行以冒号收尾才算示例引导——「{A}\n这是示例说明\n{B}」的中间行是对上一个
+  // 动作的解释，不是下一个动作的标签）。先剥掉上下文里的完整 JSON span，
+  // 避免 args 数据（如 example.com 路径）误触发。
+  const LABEL_RE = /示例|例如|比如|举例|样例|example|e\.g\./i
+  const stripSpans = (line) => {
+    let rest = "", i = 0
+    while (i < line.length) {
+      if (work > workCap) break
+      if (line[i] === "{") {
+        const e = spanEndIn(line, i)
+        if (e >= 0) { i = e + 1; continue }
+      }
+      rest += line[i]
+      i++
+    }
+    return rest
+  }
+  const hasExampleLabel = (start) => {
+    const nl = s.lastIndexOf("\n", start - 1)
+    const line = s.slice(nl + 1, start)
+    if (line.trim()) return LABEL_RE.test(stripSpans(line))
+    const prevEnd = nl < 0 ? 0 : nl
+    const nl2 = s.lastIndexOf("\n", prevEnd - 1)
+    const prev = stripSpans(s.slice(nl2 + 1, prevEnd)).trim()
+    return /[：:]$/.test(prev) && LABEL_RE.test(prev)
+  }
+  // 1) 整段就是 JSON
+  add(tryParse(s.trim()))
+  // 2) 围栏块（可能多个）——完整 JSON 代码块是显式动作，不受正文示例闸门影响
+  for (const m of s.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)) add(tryParse(m[1].trim()))
+  // 3) 文本里嵌的 JSON 对象（花括号配对，跳过字符串内的括号）。
+  //    span 没产出动作（外层 wrapper 如 {"result":{…}} / 外层坏 JSON）时从 start+1
+  //    重扫，否则内层真动作会被外壳整段跳过（模型包装输出是常见偏差，第四轮实证）。
+  //    未配平的 span（外壳缺闭括号 / 正文游离 {）同样从 start+1 重扫而非 break：
+  //    旧版 break 会把其后所有完整动作一起丢掉（第十七轮实证）。
+  //    命中动作的 span（含去重掉的重复、被示例闸门拒掉的）仍整段跳过，
+  //    args 里的嵌套数据不会被误提取成动作。
+  let i = 0
+  while (i < s.length) {
+    const start = s.indexOf("{", i)
+    if (start < 0) break
+    const end = spanEndIn(s, start)
     if (end < 0) {
       // 未配平（外壳缺闭括号 / 正文游离 {）：不 break 整段——内层/其后的完整动作
       // 仍可从 start+1 重扫恢复（与坏 JSON 外壳重扫同哲学）。work 预算耗尽则收口，
@@ -369,6 +458,10 @@ export function parseActions(text, knownNames, toolIndex) {
       continue
     }
     const parsed = tryParse(s.slice(start, end + 1))
+    if (parsed && (hasTrailingProse(end + 1) || hasExampleLabel(start))) {
+      i = end + 1
+      continue
+    }
     add(parsed)
     i = parsed ? end + 1 : start + 1
   }

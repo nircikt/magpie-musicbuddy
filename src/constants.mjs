@@ -234,7 +234,15 @@ export function categoryTag(category) {
 /** 单条模型条目：config 路径与 provider.models 路径读的是不同的字段，两套一起写。 */
 export function modelEntry({ id, name, category = "", tag, family, context, output, description = "", availability, costMultiplier }) {
   const ctx = Number(context) > 0 ? Number(context) : CONTEXT_WINDOW
-  const out = Number(output) > 0 ? Number(output) : DEFAULT_MAX_TOKENS
+  // limit.output 只报上游真实给过的输出上限（R8）：num() 单一真源判型，
+  // bool/数组/对象/空白串一律 null → 0（宿主按未知处理，不编上限）。
+  // 上游没给输出上限的证据：context_usage_updated 事件只自报
+  // usedInputTokens / contextWindowTokens / revision，/api/agui/models 的
+  // metrics 是能力数组、不含输出窗口。真实给到的正数（含 32768）原样保留，
+  // 不做值哨兵；agui 动态目录不再硬传 DEFAULT_MAX_TOKENS（stream-fix 移除）。
+  // DEFAULT_MAX_TOKENS 常量本身保留不动（请求侧默认值语义不变）。
+  const outN = num(output)
+  const out = outN !== null && outN > 0 ? outN : 0
   // name 只放纯 label（调用方负责），类目走 tag，厂商走 family —— 三者互不叠加
   const tagText = typeof tag === "string" && tag ? tag : categoryTag(category)
   const familyName = typeof family === "string" && family ? family : familyOf(id)
@@ -244,8 +252,8 @@ export function modelEntry({ id, name, category = "", tag, family, context, outp
     name,
     // 宿主只过滤 status === "deprecated"；上游没给就按 active
     status: availability === "deprecated" ? "deprecated" : "active",
-    // 拿不到美元价就不编，全 0；倍率另有 rate
-    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    // 绝对价格无上游依据（上游只给 costMultiplier 倍率）：整个 cost 字段省略，
+    // 不编 0 美元价（0 会被读成「免费」）；倍率走下面的 rate（R8）。
     // ⚠ 唯一被读的窗口字段名
     limit: { context: ctx, output: out },
 
@@ -316,8 +324,8 @@ export function audioModelEntry({ id, name, costMultiplier }) {
     id,
     name,
     status: "active",
-    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: CONTEXT_WINDOW, output: DEFAULT_MAX_TOKENS },
+    // 同 modelEntry（R8）：绝对价格无上游依据，省略 cost；输出上限无上游依据 → 0（未知）
+    limit: { context: CONTEXT_WINDOW, output: 0 },
     reasoning: false,
     tool_call: false,
     attachment: false,

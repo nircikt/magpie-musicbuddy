@@ -56,9 +56,21 @@ const LIST_VERB_RE = /^(?:列一下|列出|列|ls|dir|看看有什么)\s*(.+)$/i
 const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|打开一下|打开|cat|open)\s*(.+)$/i
 const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
 
-// 无引号命令行的首词白名单。0.2.15：允许无空格单词命令（Get-Date 这类高频 cmdlet
-// 过去因「必须含空格」漏判，每次烧 ~26K 走上游）；白名单已够窄，错判面可控。
-const CMD_FIRST_RE = /^(?:Get-[A-Za-z]+|Set-[A-Za-z]+|dir|ls|cat|git|node|npm|python|pwsh|where|whoami|ipconfig|ping|curl|echo|Start-Process)$/i
+// 无引号命令行的首词白名单。0.2.15 起允许无空格单词命令（Get-Date 这类高频 cmdlet）。
+// R8 收窄：旧版 Get-*/Set-* 通配 + node/npm/python/pwsh/git/curl/Start-Process 会把
+// 解释器与写操作带进零上游本地合成（绕过模型判断与宿主审批链）。现在只认
+// **明确只读**的 Get- cmdlet（逐个枚举，不再通配——第三方模块的 Get- 不保证只读）
+// 与简单只读命令；解释器 / Start-Process / Set-* / git / curl 一律走正常上游。
+// 引号内显式命令不受此白名单限制（用户逐字给出，既有测试契约）；
+// URL 分支的 Start-Process 是插件自造合成（不是用户首词），保留。
+const READONLY_CMDLETS = [
+  "Get-Date", "Get-ChildItem", "Get-Content", "Get-Item", "Get-ItemProperty",
+  "Get-Location", "Get-Process", "Get-Service", "Get-PSDrive", "Get-PSProvider",
+  "Get-Volume", "Get-ComputerInfo", "Get-TimeZone", "Get-Culture", "Get-Host",
+  "Get-Command", "Get-Help", "Get-Module", "Get-Variable", "Get-History",
+]
+const SIMPLE_COMMANDS = ["dir", "ls", "cat", "where", "whoami", "ipconfig", "echo", "ping"]
+const CMD_FIRST_RE = new RegExp(`^(?:${[...READONLY_CMDLETS, ...SIMPLE_COMMANDS].join("|")})$`, "i")
 // 裸域名末段是常见文件扩展名时按文件对待（open README.md 不该被当成打开网页）
 const FILE_EXT_RE = /\.(?:md|txt|js|mjs|cjs|json|ts|py|html?|css|csv|log|ya?ml|xml|exe|dll|zip|png|jpe?g|gif|pdf|docx?|xlsx?|pptx?|sh|bat|ps1|c|cpp|h|java|go|rs|rb|php|sql|ini|toml|lock)$/i
 

@@ -16,7 +16,7 @@
 // 冷却期内**不打上游**，这是打断恶性循环的关键：既保护账号风控，
 // 也让宿主拿到 429 而不是 5xx，从而退避而非判定服务不可用。
 
-/** 冷却：首次 30 秒，连续命中翻倍，封顶 5 分钟。成功一次即清零。 */
+/** 冷却：首次 30 秒，连续命中翻倍，封顶 5 分钟。 */
 const BASE_COOLDOWN_MS = 30_000
 const MAX_COOLDOWN_MS = 5 * 60_000
 
@@ -25,14 +25,10 @@ const MAX_COOLDOWN_MS = 5 * 60_000
 //   一个实例冷却、另一个还在打上游 —— 风控只会更严。
 const W = (globalThis.__mbWaf ??= { hits: 0, until: 0 })
 
-/**
- * 是否是腾讯 WAF 的拦截页。
- * 只认特征串，不认状态码 —— 状态码可能变（501/403/200 都见过风控页），
- * 而页面特征是稳定的。
- */
+/** 是否是腾讯 WAF 的拦截页。只认特征串，不认状态码（风控页状态码不稳定）。 */
 export function looksLikeWaf(text) {
   const s = String(text ?? "")
-  return /waf\.tencent\.com|501page\.html|waf.tencent/i.test(s)
+  return /waf\.tencent\.com|501page\.html|waf\.tencent/i.test(s)
 }
 
 /** 剩余冷却毫秒；0 表示可以正常请求。 */
@@ -66,18 +62,16 @@ export function wafMessage(remainingMs) {
 }
 
 /**
- * 只读面 WAF 守卫（0.2.39）。chat/audio 走 fetchWithRetry 出口统一识别+记账，
+ * 只读面 WAF 守卫（0.2.39，0.2.45 改为有界读取）。
+ * chat/audio 走 fetchWithRetry 出口统一识别+记账，
  * 但 usage/models/checkin/insights/daily-usage 这些只读端点直连 mbFetch/upstreamFetch，
  * 绕过 WAF 判定：风控页先命中只读端点时只报通用「code 」错误、**不记冷却**，
  * 宿主周期刷新额度卡（失败 TTL 仅 5s）会持续撞风控（正是本模块要打断的恶性循环）。
  * 本 helper 给只读面补上与 chat 同口径的识别+记账：命中 ⇒ 记一次冷却（已在冷却中
  * 则不重复翻倍），返回剩余毫秒供调用方说人话；未命中返回 0。
- * ⚠ 只 clone().text() 判定，不消费原 body（调用方随后还要 parseMb）。
+ * ⚠ 只 clone().text() 判定的语义保留，但实际读取走 readBodyBounded：64KB / 10s idle。
  */
-export async function guardReadOnlyWaf(res) {
-  let text = ""
-  try { text = await res.clone().text() } catch { return 0 }
-  if (!looksLikeWaf(text)) return 0
-  // 已在冷却中就不重复 noteWafHit（避免同一次风控被多个只读端点翻倍记账）
-  return wafCooldownRemaining() || noteWafHit()
+export async function guardReadOnlyWaf(res, opts) {
+  const { guardReadOnlyWaf: guard } = await import("./body.mjs")
+  return guard(res, opts)
 }

@@ -12,12 +12,16 @@ import { mbHeaders, parseMb } from "./credential.mjs"
 import { createSession, parseAguiSSE } from "./agui.mjs"
 import { CODES, errorResponse, codeOfRunError, STATUS_OF, redact } from "./errors.mjs"
 import { looksLikeWaf, noteWafHit, wafCooldownRemaining, wafMessage } from "./waf.mjs"
+import { readTextBounded } from "./body.mjs"
 
 const GENERATE_TOOL = "generate_song"
 const GENERATE_RENDER = "render.generate_song"
 // 错误词表内的合法 code 集合（第八轮）：catch 里只放行词表字符串，防 DOMException 数字 code /
 // 网络层 UND_ERR_* 混进错误信封。
 const KNOWN_CODES = new Set(Object.values(CODES))
+// 有界预览只负责错误/WAF 分类，不能替正常音频/JSON正文定义最大体积；
+// 完整解析仍由有界 reader 处理，预览截断不等于响应截断。
+const PREVIEW_BYTES = 256 * 1024
 const COMPLETE_SONG_STATES = new Set(["COMPLETED", "DONE", "PARTIAL_SUCCESS", "SUCCEEDED", "SUCCESS"])
 const FAILED_SONG_STATES = new Set(["AUDITING_FAIL", "CANCELED", "CANCELLED", "ERROR", "FAIL", "FAILED"])
 // 第九轮：任务级完成集与歌曲级同源。前端逆向（evidence/main.pretty.txt L5376-5378 的
@@ -143,7 +147,8 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
     // HTTP 200 也可能是腾讯 WAF 风控页（整页 HTML）：按页面特征判，不认状态码（S2）。
     // 记冷却 + 429 + Retry-After 让宿主退避；绝不把 HTML 当业务错误抛给用户。
     // clone() 只 peek 副本，原响应留给 parseMb，成功/错误语义一律不变。
-    const peek = await res.clone().text().catch(() => "")
+    // 0.2.45：peek 走有界读（X1/X2）—— 扣费链路的错误体挂死/超大页面不再拖死整轮。
+    const peek = await readTextBounded(res.clone(), { idleMs: 10_000, maxBytes: PREVIEW_BYTES })
     if (looksLikeWaf(peek)) {
       // 宿主路径的 fetchWithRetry 出口已记过一次冷却；这里只读余量，避免双记账。
       // 直连 fetch（无出口记账）时才补记一次。
@@ -208,7 +213,10 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
       // 重试作歌（报价/确认轮都是扣费动作），换哪个号都一样被拦。
       const msg = String(ev?.message ?? ev?.error ?? "上游 RUN_ERROR")
       const code = codeOfRunError(ev?.code, msg)
-      collected.failure ??= Object.assign(new Error(msg), { status: STATUS_OF[code] ?? 502, code })
+      collected.failure ??= Object.assign(new Error(msg), {
+        status: STATUS_OF[code] ?? 502, code,
+        ...(code === CODES.sessionExpired || code === CODES.signInRequired ? { signIn: "expired" } : {}),
+      })
     } else if (type === "RUN_FINISHED") {
       collected.finished = true
     }
@@ -284,7 +292,7 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
       signal: withTimeout(ctx.signal, 15_000),
     })
     // 轮询同样可能撞 WAF 风控页（200/501 + HTML）：与 chat 非 SSE 分支同口径分类
-    const peek = await res.clone().text().catch(() => "")
+    const peek = await readTextBounded(res.clone(), { idleMs: 10_000, maxBytes: PREVIEW_BYTES })
     if (looksLikeWaf(peek)) {
       const ms = wafCooldownRemaining() || noteWafHit()
       throw Object.assign(new Error(wafMessage(ms)), { status: 429, retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
@@ -384,9 +392,13 @@ export async function peekAudioStream(response, probeMs = 10_000) {
   let headLength = 0
   let finished = false
   let timer
-  const timeout = new Promise((_, rej) => {
-    timer = setTimeout(() => rej(Object.assign(new Error("音频头探测超时"), { status: 504 })), probeMs)
-  })
+  // 0.2.45（X4）：probeMs<=0 = **禁用**头探测超时，不是 setTimeout(0) 立即超时。
+  // 旧版传 0 会让每一首正常的歌都在第一帧前被判 504。
+  const timeout = probeMs > 0
+    ? new Promise((_, rej) => {
+        timer = setTimeout(() => rej(Object.assign(new Error("音频头探测超时"), { status: 504 })), probeMs)
+      })
+    : null
   const probe = (async () => {
     while (headLength < AUDIO_HEAD_PROBE_BYTES) {
       const { value, done } = await reader.read()
@@ -396,7 +408,7 @@ export async function peekAudioStream(response, probeMs = 10_000) {
     }
   })()
   try {
-    await Promise.race([probe, timeout])
+    await (timeout ? Promise.race([probe, timeout]) : probe)
   } catch (e) {
     try { await reader.cancel() } catch {}
     throw e

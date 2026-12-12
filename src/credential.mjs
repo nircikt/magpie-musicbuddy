@@ -10,6 +10,7 @@ import {
   HEADER_TOKEN, P_USER_INFO, P_POINTS_CURRENT, SUCCESS_BIZ_CODES,
 } from "./constants.mjs"
 import { EXPIRED_CODES, redact } from "./errors.mjs"
+import { readJsonBounded } from "./body.mjs"
 
 /**
  * 缺/错 X-Account-Id 的判定正则 —— **单一真源**（0.2.38）。
@@ -102,8 +103,9 @@ export const mbFetch = (fetchImpl) =>
 
 /** 统一业务响应解析：HTTP200 + code 090001 = 未登录。 */
 export async function parseMb(res) {
-  let doc
-  try { doc = await res.json() } catch { doc = null }
+  // 0.2.45：有界读（X1）—— 旧版 res.json() 无 idle 无体积上限，错误体挂死时
+  // 整条只读面（usage/checkin/insights/作歌轮询）永久挂住，首字节超时管不到 body。
+  const { doc } = await readJsonBounded(res, { idleMs: 10_000, maxBytes: 2 * 1024 * 1024 })
   // 0.2.39：code 是上游可控任意文本 —— 实测信封会回显请求头 token（BUG #166 同族），
   // 旧版把任意长 code 原样内插进 reason/错误/fellBackWhy（5000 字无截断、token 直进 GUI）。
   // 单一真源收口：只认短业务码形状（字母数字._- ≤16），其余归 "unknown"（仍非成功码，

@@ -81,7 +81,8 @@ export function errorResponse(message, code = CODES.upstreamError, { status, sig
       "content-type": "application/json",
       // 非登录问题的 401 必须带 kept，否则宿主会把账号永久标成要重新登录
       ...(signIn ? { "x-magpie-sign-in": signIn } : {}),
-      // 429 带 Retry-After（封顶由调用方做），宿主退避而不是指数重试放大
+      // 429 带 Retry-After（默认兜底 60，调用方可覆盖）：宿主退避而不是指数重试放大
+      ...(st === 429 ? { "retry-after": "60" } : {}),
       ...(headers ?? {}),
     },
   })
@@ -129,6 +130,10 @@ export function codeOfRunError(upstreamCode, message = "") {
   if (c === "safety_revoke" || /safety|违规|内容生成异常/i.test(String(message))) return CODES.auditBlocked
   if (c === "rate_limited") return CODES.rateLimited
   if (c === "timeout") return CODES.upstreamTimeout
+  // R8：登录失效精确业务码 → session_expired（401，宿主据此标 expired），不再降 502。
+  if (EXPIRED_CODES.includes(c)) return CODES.sessionExpired
+  // 已知词表码原样透传（上游 200 SSE 错误信封可能直接携带本词表的 code）。
+  if (Object.hasOwn(STATUS_OF, c)) return c
   return CODES.upstreamError
 }
 

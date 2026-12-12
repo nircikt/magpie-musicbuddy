@@ -27,6 +27,7 @@ import {
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage, guardReadOnlyWaf } from "./src/waf.mjs"
+import { readBodyBounded, readTextBounded } from "./src/body.mjs"
 import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
@@ -35,6 +36,12 @@ import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPri
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact, STATUS_OF, clampStatus } from "./src/errors.mjs"
 
 const snapshotModels = () => staticModels()
+const QUOTA_ACTIONS = [
+  { id: "points", label: "查消费明细" },
+  { id: "hotspot", label: "热点选题" },
+  { id: "works", label: "作品数据" },
+  { id: "referral-claim", label: "领邀请奖励" },
+]
 
 // 契约的 auth.options 只支持布尔开关，数字型会被归一成 false（`o.default === true`），
 // 所以超时用常量，不放 options。
@@ -93,6 +100,21 @@ const stripTokenPrefixes = (raw) => {
   }
   return v
 }
+/** 调用方取消只结束自己的等待，不取消共享请求或改变共享缓存。 */
+function raceCallerSignal(pending, signal) {
+  if (!signal) return pending
+  const cancelled = () => ({ error: "额度读取已取消", windows: [], signIn: "kept" })
+  if (signal.aborted) return Promise.resolve(cancelled())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { signal.removeEventListener("abort", onAbort); resolve(cancelled()) }
+    signal.addEventListener("abort", onAbort, { once: true })
+    pending.then(
+      (value) => { signal.removeEventListener("abort", onAbort); resolve(value) },
+      (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
+    )
+  })
+}
+
 async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
   // 0.2.40（臃肿清理 A4）：旧版带重试/退避循环，但全部调用点 retries 恒 0 ⇒ 循环恒单圈、
   // retriable/body.cancel/Retry-After/sleep 分支永不可达（死代码，~18 行）。删掉循环把
@@ -108,7 +130,9 @@ async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
   // SSE/音频流不能 clone().text()（会把整条流缓冲住），跳过。
   const streamish = ct.includes("event-stream") || ct.includes("audio") || ct.includes("octet-stream")
   if (!streamish && (res.status === 501 || res.status === 403 || res.status === 200 || res.status >= 500)) {
-    const peek = await res.clone().text().catch(() => "")
+    // 0.2.45：peek 也走有界读（X1/X2）—— 旧版 clone().text() 无 idle 无体积上限，
+    // 501/200 大页面或挂死体能把每次 chat/audio 出口拖死（首字节超时管不到 body）。
+    const peek = await readTextBounded(res.clone(), { idleMs: 10_000, maxBytes: 64 * 1024 })
     if (looksLikeWaf(peek)) noteWafHit()
   }
   return res
@@ -188,8 +212,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // （无人再读、无淘汰，随重登次数累积）。按账号前缀全清，与 thread 同款（第十四轮）。
     // 在途 pending 被清后，其写回守卫（pending 仍是登记的那个）自然失效，不会写回陈旧目录。
     for (const k of [...modelCache.keys()]) if (k.startsWith(`${acc}|`)) modelCache.delete(k)
-    usageCache.delete(acc)
-    dailyCache.delete(`daily|${acc}`)
+    // 0.2.45（O8）：usage/daily 的键同样带 token 代际（acc|tokenLast8 / daily|acc|tokenLast8），
+    // 按账号前缀全清 —— 只删当前代会把旧 token 的余额/消耗永久留下（无淘汰、内存累积）。
+    for (const k of [...usageCache.keys()]) if (k === acc || k.startsWith(`${acc}|`)) usageCache.delete(k)
+    for (const k of [...dailyCache.keys()]) if (k === `daily|${acc}` || k.startsWith(`daily|${acc}|`)) dailyCache.delete(k)
   }
 
   const persist = async (record) => {
@@ -511,7 +537,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     }
 
     if (!upstream.ok) {
-      const raw = await upstream.text().catch(() => "")
+      const raw = await readTextBounded(upstream, { idleMs: 10_000, maxBytes: 64 * 1024 })
       const detail = redact(raw, [creds.token])
       // WAF 风控页优先判定：它既不是登录失效也不是「功能未实现」。
       // 报 429 让宿主退避；消息说人话，绝不把那页 HTML 抛给用户。
@@ -559,7 +585,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // 业务码 090001（HTTP 200 但未登录）
     const ct = upstream.headers?.get?.("content-type") ?? ""
     if (!ct.includes("event-stream")) {
-      const text = await upstream.text().catch(() => "")
+      const bodyRead = await readBodyBounded(upstream, { idleMs: 10_000, maxBytes: 2 * 1024 * 1024 })
+      if (bodyRead.timedOut) return errorResponse("上游响应体读取超时", CODES.upstreamTimeout)
+      if (bodyRead.truncated) return errorResponse("上游响应体超过读取上限", CODES.upstreamError)
+      const text = bodyRead.text
       // 200 也可能是风控页（S2）：先判 WAF，别 clearWaf 把冷却清掉
       if (looksLikeWaf(text)) {
         const ms = wafCooldownRemaining(Date.now())
@@ -1087,19 +1116,29 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 都是撞风控。快速失败说人话，signIn 保持 kept（风控不是登录失效）。
         const cooling = wafCooldownRemaining()
         if (cooling > 0) return { error: wafMessage(cooling), windows: [], signIn: "kept" }
-        const uKey = `${creds.accountId || creds.uid}`
+        if (signal?.aborted) return { error: "额度读取已取消", windows: [], signIn: "kept" }
+        // Token generation isolates quota cache entries.
+        // 旧版只按 accountId 建键，30s TTL 内新 token 会吃旧 token 的余额并污染路由权重。
+        const uKey = `${creds.accountId || creds.uid}|${String(creds.token).slice(-8)}`
         const hit = usageCache.get(uKey)
         // 并发单飞（与 models 同口径）：宿主画卡片与刷新额度并发时，同账号不能
         // 各打一遍 points/流水/user-info（读负载翻倍、放大限流面）。
         // asked（用户点刷新）也加入在途结果，避免并发双打。
         // pending 条目没有 at/ttl：显式先认 pending，不靠 Date.now()-undefined=NaN 短路（第七轮项6）
-        if (hit?.pending) return hit.pending
-        if (!asked && hit && Number.isFinite(hit.at) && Date.now() - hit.at < hit.ttl) return hit.value
+        // 0.2.45（AC8）：搭车方只 race 自己的 signal，发起方 promise 不带任何调用方 signal，
+        // 记账全在发起方闭包内 —— 首个调用方取消不再连带取消所有搭车方。
+        // 能力位属于调用方宿主，不能被首个实例写进共享缓存后固化。
+        const forCaller = (reading) => reading?.error ? reading : {
+          ...reading,
+          actions: magpie?.cardActions === true ? QUOTA_ACTIONS : undefined,
+        }
+        if (hit?.pending) return raceCallerSignal(hit.pending, signal).then(forCaller)
+        if (!asked && hit && Number.isFinite(hit.at) && Date.now() - hit.at < hit.ttl) return forCaller(hit.value)
         const pending = (async () => {
         try {
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CURRENT}`, {
             headers: mbHeaders(creds.token, creds.accountId),
-            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000),
+            signal: AbortSignal.timeout(10_000),
           })
           // 0.2.39：只读面 WAF 守卫 —— 风控页先命中余额端点时记冷却并说人话（旧版只报
           // 通用「code 」错误且不记账，宿主周期刷新额度卡持续撞风控）。
@@ -1126,15 +1165,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           // 分母是「当前余额 + 今日已消耗」，不是「每日发放 1000」：实测每日发放只是
           // 每天送的分，用户实际从累计余额里扣，拿 1000 当分母会算出「已用 180%」。
           let todayWin = null
-          let outQuotaHint = ""
           if (has) {
             // 今日消耗要翻页（每次最多 5 页 × 100 条），比余额贵得多。
             // 单独缓存 60 秒：额度卡刷新时不该每次都翻页。
-            const tKey = `daily|${creds.accountId}`
+            // 0.2.45（O8）：键同样带 token 代际，换 token 后不得吃旧账号的消耗。
+            const tKey = `daily|${creds.accountId}|${String(creds.token).slice(-8)}`
             let t = dailyCache.get(tKey)
             // asked（用户点了刷新）不吃缓存，否则点了没反应
             if (asked || !t || Date.now() - t.at > DAILY_TTL_MS) {
-              const got = await todayConsumption(creds.token, creds.accountId, { signal })
+              const got = await todayConsumption(creds.token, creds.accountId, {})
               // 写回守卫（第七轮）：重登可能已在翻页在途时清掉 daily|acc 与 usage pending，
               // 只有本 pending 仍是登记的那个才落缓存，旧 token 的消耗不得写回
               if (got) { t = { at: Date.now(), value: got }; if (usageCache.get(uKey)?.pending === pending) dailyCache.set(tKey, t) }
@@ -1167,7 +1206,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           try {
             const er = await upstreamFetch(`${API_BASE}${P_POINTS_EXPIRATIONS}`, {
               headers: mbHeaders(creds.token, creds.accountId),
-              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : AbortSignal.timeout(8_000),
+              signal: AbortSignal.timeout(8_000),
             })
             if (await guardReadOnlyWaf(er) > 0) throw new Error("waf-skip") // 记冷却，跳过过期窗口
             const ed = await parseMb(er)
@@ -1183,26 +1222,18 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             }
           } catch { /* 过期信息是锦上添花，读不到不报错 */ }
 
-          // 邀请进度（只读 overview；失败跳过）。活动期外上游会关活动，读不到就不显示。
-          // 0.2.42：不再把邀请人数塞进额度 windows —— 宿主模型测试面板会把每个余额型窗口
-          // 的最后一段当「剩余额度」显示，于是邀请 0 人变成「剩余 0 人 · 几乎用尽」，
-          // 误导成积分耗尽。邀请数据仍在 referral-claim 按钮里按需读取，用户没丢能力。
-          try {
-            const prog = await referralProgress({ token: creds.token, accountId: creds.accountId, signal })
-            if (prog) {
-              const inviteWindow = { name: "邀请进度", balance: prog.invited, unit: "人", display: prog.display }
-              outQuotaHint = inviteWindow.display
-            }
-          } catch { /* 同上 */ }
+          // 0.2.45：邀请进度不再在 usage 里读。宿主契约的 usage 返回字段只有
+          // {plan,user,until,renew,balance,error,windows[],resets,signIn,actions}（contract.md:92），
+          // 宿主二进制里 `quotaHint` 0 命中 —— 旧版每次 usage 白打一次 /referral/overview，
+          // 结果两处都不显示。邀请数据仍由 referral-claim 按钮按需读取，能力没丢。
 
           const out = {
-            plan: await planOf(creds, signal),
+            plan: await planOf(creds),
             user: creds.displayName || creds.uid,
+            // 成功读取省略 signIn：宿主靠干净读取清除 lapsed 标记。
             // 顶层 balance 只认字符串
             balance: has ? `${avail} 积分` : "",
-            quotaHint: outQuotaHint || undefined,
             windows,
-            signIn: "kept",
             // 卡片按钮：id 必须出现在这次 reading 里，否则宿主拒绝执行。
             // ⚠ 宿主 actionsOf 硬截断前 4 个（契约 snapshot:6228 `if(out.length>=4)break`，
             //   skill contract.md「最多前 4 个」）。所以这里**只声明恰好 4 个**，不再声明
@@ -1211,12 +1242,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             //   取舍（用户 2026-12-11 定）：保留唯一能领积分的写动作 referral-claim，
             //   配创作核心 hotspot/works 与消费透明 points；去掉只开 URL 的 invite 与
             //   纯信息的 messages/prices。action() 仍保留全量 handler 作防御覆盖。
-            actions: [
-              { id: "points", label: "查消费明细" },
-              { id: "hotspot", label: "热点选题" },
-              { id: "works", label: "作品数据" },
-              { id: "referral-claim", label: "领邀请奖励" },
-            ],
+            // 由 forCaller 根据宿主能力位补入 actions，共享缓存不存调用方能力。
           }
           // ⚠ 重登（forgetAccount）可能已在途时清掉本 key：只有本 pending 仍是登记的那个才写回，
           //   否则旧 token 的余额会顶掉新登录的读取（第七轮实证竞态，与 threadFor 同款守卫）
@@ -1224,20 +1250,15 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           return out
         } catch (e) {
           const fail = { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
-          // 0.2.39：调用方取消（signal.aborted）不是上游故障 —— 不写失败缓存。
-          // 旧版无条件缓存 5s，单飞里第一个调用方取消后，后续全新调用方也吃缓存失败
-          //（探针实证 E2：第三个新调用方未打上游仍失败）。失败结果同样守卫重登竞态。
-          if (!signal?.aborted && usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
+          // 失败记账归共享请求自身，调用方取消不参与缓存写回。
+          if (usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
           return fail
+        } finally {
+          if (usageCache.get(uKey)?.pending === pending) usageCache.delete(uKey)
         }
         })()
         usageCache.set(uKey, { pending })
-        try {
-          return await pending
-        } finally {
-          const cur = usageCache.get(uKey)
-          if (cur?.pending === pending) usageCache.delete(uKey)
-        }
+        return raceCallerSignal(pending, signal).then(forCaller)
       },
 
       /** 卡片按钮。宿主只执行这次 usage() 里声明过的 id。 */
@@ -1328,6 +1349,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // WAF 冷却期内不打上游：签到由宿主调度，冷却期里查流水 + POST bootstrap 都是撞风控。
         const cooling = wafCooldownRemaining()
         if (cooling > 0) return { outcome: "failed", message: wafMessage(cooling) }
+        if (signal?.aborted) return { outcome: "failed", message: "签到已取消；本次未确认到账，可再次查询积分流水" }
 
         const sig = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000)
 
@@ -1363,6 +1385,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         try {
           // ① 今天已签 → 直接报到账，不重复触发 bootstrap（幂等且省一次写请求）
           const before = await queryToday()
+          if (signal?.aborted) throw Object.assign(new Error("签到已取消"), { name: "AbortError" })
           if (before.error === "missingAccount") return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
           if (before.error === "expired") return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (before.error === "queryFailed") return { outcome: "failed", message: "读取积分流水失败" }
@@ -1378,6 +1401,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           const bwms = await guardReadOnlyWaf(boot)
           if (bwms > 0) return { outcome: "failed", message: wafMessage(bwms) }
           const b = await parseMb(boot)
+          if (signal?.aborted) throw Object.assign(new Error("签到已取消"), { name: "AbortError" })
           if (b.expired) return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (b.missingAccount) return { outcome: "failed", message: "缺少 X-Account-Id（账号 ID），请重新登录以补全" }
           if (!b.ok) return { outcome: "failed", message: `触发登录奖励失败：${redact(b.message || "上游拒绝", [creds.token]).slice(0, 120)}` }
@@ -1385,6 +1409,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           // ③ bootstrap 成功 ≠ 一定到账：再查流水实证，仍无则如实回 captcha
           await new Promise((r) => setTimeout(r, 500))
           const after = await queryToday()
+          if (signal?.aborted) throw Object.assign(new Error("签到已取消"), { name: "AbortError" })
           if (after.error === "expired") return { outcome: "inactive", message: "登录已失效，请重新登录" }
           if (after.error === "queryFailed") return { outcome: "failed", message: "复核积分流水失败" }
           if (after.credit) {
@@ -1397,7 +1422,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           return { outcome: "failed",
             message: "已触发登录，但今日每日登录积分未观察到入账（可能已领取、标题变化或流水未读全），插件不虚报到账。" }
         } catch (e) {
-          if (e?.name === "AbortError") return { outcome: "failed", message: "签到被取消" }
+          if (e?.name === "AbortError" || signal?.aborted) return { outcome: "failed", message: "签到已取消；本次未确认到账，可再次查询积分流水" }
           return { outcome: "failed", message: redact(`自动签到失败：${e?.message ?? e}`, [creds.token]) }
         }
       },

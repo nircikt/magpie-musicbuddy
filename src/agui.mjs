@@ -4,14 +4,16 @@ import { randomUUID } from "node:crypto"
 import {
   API_BASE,
   P_MODELS, P_SESSION_CREATE, P_CHAT,
-  CONTEXT_WINDOW, DEFAULT_MAX_TOKENS, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
+  CONTEXT_WINDOW, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
+  SUCCESS_BIZ_CODES,
   MAX_SYSTEM_PROMPT_CHARS,
   MAX_FORWARDED_USER_CHARS, CONTEXT_REPLAY_MAX_CHARS, MAX_TOOL_RESULT_CHARS, capForUpstream,
   familyOf, categoryTag, num,
 } from "./constants.mjs"
-import { mbHeaders, parseMb } from "./credential.mjs"
-import { CODES, errorFrame, codeOfRunError, STATUS_OF, codeOfStatus, redact, fromNetworkError } from "./errors.mjs"
-import { guardReadOnlyWaf, wafMessage } from "./waf.mjs"
+import { mbHeaders, parseMb, MISSING_ACCOUNT_RE } from "./credential.mjs"
+import { CODES, errorFrame, codeOfRunError, STATUS_OF, codeOfStatus, redact, fromNetworkError, EXPIRED_CODES } from "./errors.mjs"
+import { guardReadOnlyWaf, wafMessage, looksLikeWaf, noteWafHit, wafCooldownRemaining } from "./waf.mjs"
+import { readBodyBounded } from "./body.mjs"
 
 
 // ─── 计费账本 ────────────────────────────────────────────────────────────────
@@ -83,11 +85,20 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
     // 宿主放弃列目录时（signal）要能立刻停，别为一个没人要的列表继续等
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
   })
-  // 0.2.39：只读面 WAF 守卫 —— 风控页先命中目录端点时记冷却并说人话（旧版只报
-  // 通用「code 」错误且不记账，宿主反复列目录持续撞风控）。
-  const wafMs = await guardReadOnlyWaf(res)
-  if (wafMs > 0) throw new Error(wafMessage(wafMs))
-  const { doc, ok, expired, code } = await parseMb(res)
+  // 0.2.45：先有界读完整响应体，再在同一份文本上判 WAF 与 JSON —— 旧版
+  // guardReadOnlyWaf(clone) + parseMb(original) 双读，错误体挂死/超大时无上限（X1/X2）。
+  const body = await readBodyBounded(res, { idleMs: 10_000, maxBytes: 2 * 1024 * 1024 })
+  if (looksLikeWaf(body.text)) throw new Error(wafMessage(wafCooldownRemaining() || noteWafHit()))
+  if (body.timedOut || body.truncated) {
+    throw Object.assign(new Error(body.timedOut ? "模型目录响应体读取超时" : "模型目录响应体超限，未读完整"), {
+      status: body.timedOut ? 504 : 502, code: body.timedOut ? CODES.upstreamTimeout : CODES.upstreamError,
+    })
+  }
+  // 复用短业务码净化与 401 missingAccount 分流；网络 body 只读一次，重建的是有界文本。
+  const { doc, expired, missingAccount, ok, code } = await parseMb(new Response(body.text, { status: res.status }))
+  if (missingAccount) {
+    throw Object.assign(new Error(`模型目录账号 ID 不被上游接受（code ${code}）`), { status: 400, code: CODES.missingAccount })
+  }
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
     e.signIn = "expired"
@@ -146,7 +157,7 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
       // 上游不下发厂商，按 id 推；推不出就不传，modelEntry 也不会编
       family: familyOf(m.id) || undefined,
       context: CONTEXT_WINDOW,
-      output: DEFAULT_MAX_TOKENS,
+      output: undefined, // 上游目录未报告输出 token 限额，保留未知，不拿客户端默认值冒充。
       description: m.description || m.description_detail || "",
       availability: m.availability,
       costMultiplier: m.costMultiplier,
@@ -516,7 +527,7 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
  * ③ **结尾没有 \n\n**。上游正常结束但最后一帧没补空行时，那帧不能被丢掉。
  *    旧代码只在 buf.trim() 时处理，用 \n 结尾的合法帧会漏。
  */
-export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0, signal = null } = {}) {
+export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0, signal = null, maxCarryBytes = 1024 * 1024 } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
   // 0.2.39：取消穿透 —— signal abort 时**立刻** cancel 已锁定的 reader 并抛 AbortError，
@@ -542,8 +553,10 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
   // 旧实现每 chunk 对整串 split，2MB 单帧按 1KB 切片是 O(n²)（对方实测 454ms）；
   // 现在无分隔符的块零拷贝（~2ms）。
   let pending = []
+  let pendingBytes = 0
   let lastChar = ""
   let carriedCR = false
+  let wireMode = null // 首个非空白字符判裸 JSON；裸体不按 SSE 空行切碎。
 
   // 空闲看门狗。关键点：**只有真实 data 帧才续期**。
   // 纯心跳（`: keepalive`）到达也会让 read() 返回，若按「收到字节」续期，
@@ -577,35 +590,73 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
   }
   armIdle()
 
+  // 200 + event-stream 也可能装裸 JSON / 错误 data 信封。error-first，空 choices/delta
+  // 不构成成功豁免；只检查事件顶层，CUSTOM.value 内的业务字段（含晚到计费）不误判。
+  const normalizeEvent = (ev) => {
+    if (!ev || typeof ev !== "object" || Array.isArray(ev) || ev.type === "RUN_ERROR") return ev
+    const err = ev.error
+    const nested = err && typeof err === "object" && !Array.isArray(err) ? err : null
+    const upstreamCode = String(nested?.code ?? ev.code ?? "").trim()
+    const status = Number(nested?.status ?? ev.status ?? nested?.statusCode ?? ev.statusCode)
+    const badCode = upstreamCode !== "" && !SUCCESS_BIZ_CODES.has(upstreamCode)
+    const failed = (err !== undefined && err !== null && err !== false && err !== "")
+      || ev.success === false || ev.ok === false || status >= 400
+      || (!ev.type && badCode)
+    if (!failed) return ev
+    const message = String(nested?.message ?? nested?.msg ?? (typeof err === "string" ? err : null) ?? ev.message ?? ev.msg ?? upstreamCode ?? "上游业务错误")
+    const mapped = codeOfRunError(upstreamCode, message)
+    const code = status === 401 && MISSING_ACCOUNT_RE.test(message) ? CODES.missingAccount
+      : EXPIRED_CODES.includes(upstreamCode) ? CODES.sessionExpired
+      : mapped !== CODES.upstreamError ? mapped
+      : status >= 400 && status <= 599 ? codeOfStatus(status) : mapped
+    return { type: "RUN_ERROR", code, message: message || "上游业务错误" }
+  }
+
   // 解析一帧；无 data 行返回 null（注释/心跳），坏 JSON 返回 undefined
   const decodeFrame = (part) => {
     const dataLines = part
       .split(/\r?\n/)
       .filter((l) => l.startsWith("data:"))
       .map((l) => l.slice(5).replace(/^ /, ""))
-    if (!dataLines.length) return null
-    const payload = dataLines.join("\n").trim()
-    if (!payload || payload === "[DONE]") return null
-    try { return JSON.parse(payload) } catch { return undefined }
+    // 裸 JSON 只接受以对象开头的正文；注释/心跳依旧忽略。
+    const payload = (dataLines.length ? dataLines.join("\n") : part).trim()
+    if (!payload || payload === "[DONE]" || (!dataLines.length && !payload.startsWith("{"))) return null
+    try { return normalizeEvent(JSON.parse(payload)) } catch { return undefined }
   }
 
   // 见到分隔符才 join + split 一次；返回完整帧文本数组（不含分隔符）
+  const cancel = () => {
+    try { reader.cancel()?.catch?.(() => {}) } catch {}
+  }
+
+  // 0.2.45：无界 carry 是 OOM 面（AC9）。护栏必须在任何 continue 之前，
+  // 且按字节计（中文 3 字节，字符口径会低估 3 倍）。
+  const guardCarry = (raw) => {
+    pendingBytes += Buffer.byteLength(raw, "utf8")
+    if (maxCarryBytes > 0 && pendingBytes > maxCarryBytes) {
+      cancel()
+      throw Object.assign(new Error(`上游 SSE 未终止正文超过 ${maxCarryBytes} 字节`), { carryTooLarge: true })
+    }
+  }
+  const resetCarry = () => { pending = []; pendingBytes = 0 }
   const flushFrames = () => {
     if (!pending.length) return []
     const joined = pending.join("")
-    pending = []
+    resetCarry()
     const idx = joined.lastIndexOf("\n\n")
     if (idx === -1) {
       pending.push(joined)
+      pendingBytes = Buffer.byteLength(joined, "utf8")
       lastChar = joined.slice(-1)
       return []
     }
     const complete = joined.slice(0, idx + 2)
     const rest = joined.slice(idx + 2)
-    if (rest) { pending.push(rest); lastChar = rest.slice(-1) } else lastChar = ""
+    if (rest) { pending.push(rest); pendingBytes = Buffer.byteLength(rest, "utf8"); lastChar = rest.slice(-1) } else lastChar = ""
     return complete.split("\n\n")
   }
   const pushText = (raw) => {
+    guardCarry(raw)
     let text = raw
     // CRLF 归一只对新块做；跨块孤立的 \r 用标志位接续
     if (carriedCR) { text = "\r" + text; carriedCR = false }
@@ -614,6 +665,25 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
     // 否则 CR-only 的流永远凑不出 \n\n 分隔符，全部事件被静默丢弃（字节级实证）。
     text = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
     if (!text) return []
+    if (!wireMode) {
+      const first = (pending.join("") + text).trimStart()[0]
+      if (first) wireMode = first === "{" ? "json" : "sse"
+    }
+    if (wireMode === "json") {
+      pending.push(text)
+      lastChar = text.slice(-1)
+      // 完整裸 JSON 错误一到即交付（连接可能保持打开）；格式化 JSON 内的空行不是帧界。
+      if (!text.trimEnd().endsWith("}")) return []
+      try {
+        const ev = normalizeEvent(JSON.parse(pending.join("")))
+        if (ev?.type === "RUN_ERROR" || ev?.type === "RUN_FINISHED") {
+          const part = pending.join("")
+          resetCarry()
+          return [part]
+        }
+      } catch {}
+      return []
+    }
     const crosses = lastChar === "\n" && text.startsWith("\n")
     if (!text.includes("\n\n") && !crosses) {
       pending.push(text)
@@ -925,7 +995,7 @@ const hasActionSignal = (text) => ACTION_SIGNAL_RE.test(text) || FENCE_SIGNAL_RE
  * 窗口只计 TEXT_MESSAGE_CONTENT 的字符（reasoning 不占窗口，动作在正文里）；
  * maxEvents 是内存上限，reasoning 长流也不会无限缓存。
  */
-export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 4096, signal = null } = {}) {
+export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 4096, maxBufferedBytes = 8 * 1024 * 1024, signal = null } = {}) {
   // 0.2.39：取消穿透 —— 探测窗口与 replay 共用一个内部 AbortController：外部 abort /
   // replay 下游 cancel 都立刻取消 parseAguiSSE 锁定的 reader。只靠 gen.return() 不够：
   // 生成器卡在在途 next()（上游挂死）时 return 会排队到 next settle 之后，最长拖满
@@ -952,11 +1022,16 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
   let ended = false
   let genDone = false
   let failure = null
+  // 0.2.45：事件数上限之外还要有**字节**上限（AC9 同族）—— carry 护栏只保证单事件
+  // ≤1MiB，4096 个满额事件仍能缓存 ~4GiB。超上限就停止探测（ended/signalled 都不置），
+  // 调用方按「窗口没探完」走真流式 replay，内存有界且不改变回答语义。
+  let bufferedBytes = 0
   try {
-    while (buffered.length < maxEvents) {
+    while (buffered.length < maxEvents && bufferedBytes < maxBufferedBytes) {
       const { value, done } = await gen.next()
       if (done) { ended = true; genDone = true; break }
       buffered.push(value)
+      bufferedBytes += Buffer.byteLength(JSON.stringify(value ?? null), "utf8")
       const t = value?.type
       // 终态帧：流已逻辑结束（后续可能还有计费帧，replay 会继续 drain）
       if (t === "RUN_FINISHED" || t === "RUN_ERROR") { ended = true; break }
@@ -1077,7 +1152,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
     const status = STATUS_OF[error.code] ?? 502
     // 0.2.39：429 必带 Retry-After（与 HTTP429 分支同口径）——旧版 JSON/桥聚合出口
     // 丢头，宿主指数重试放大限流。缺省 60s 封顶。
-    const headers = { "content-type": "application/json" }
+    const headers = { "content-type": "application/json", "x-magpie-sign-in": status === 401 ? "expired" : "kept" }
     if (status === 429) headers["retry-after"] = "60"
     return new Response(JSON.stringify({ error: { message: error.message, type: "upstream_error", code: error.code, status } }), {
       status, headers,

@@ -1687,8 +1687,10 @@ test("code13: usage 并发单飞 + asked 加入在途 + TTL 过期与在途交�
       assert.equal(points, 1, "过期后来者仍加入在途，不双打")
       release()
       const [ra, rb, rc] = await Promise.all([a, b, c])
-      assert.equal(ra, rb)
-      assert.equal(ra, rc)
+      // 0.2.45（AC8）：forCaller 按调用方能力位克隆结果，同一在途/缓存的多个调用方
+      // 拿到内容相同的不同对象 —— 单飞语义改钉深相等 + 上游计数（points===1 已钉）。
+      assert.deepStrictEqual(ra, rb)
+      assert.deepStrictEqual(ra, rc)
       assert.equal(ra.balance, "7 积分")
     } finally { Date.now = realNow }
   }))
@@ -1752,6 +1754,8 @@ test("code13: 重登清缓存后旧在途写回放弃、且不得误删新登记
     return json({ code: "0", data: {} })
   }, async () => {
     const p = await MusicBuddyPlugin({})
+    // 0.2.45（O8）：usage 键带 token 代际（acc|tokenLast8），新 token 的 pending 登记在新键下
+    const newKey = `9|${"NEWTOK9999".slice(-8)}`
     const authOld = async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9" } })
     const authNew = async () => ({ access: "token:NEWTOK9999", metadata: { token: "NEWTOK9999", accountId: "9" } })
     const u1 = p.auth.usage(authOld)
@@ -1760,16 +1764,16 @@ test("code13: 重登清缓存后旧在途写回放弃、且不得误删新登记
     await az.callback("NEWTOK9999")
     const u2 = p.auth.usage(authNew)
     await new Promise((r) => setTimeout(r, 10))
-    assert.ok(usageCache.get("9")?.pending, "新 pending 已登记")
+    assert.ok(usageCache.get(newKey)?.pending, "新 pending 已登记")
     releaseOld()
     const old = await u1
     await new Promise((r) => setTimeout(r, 10))
     assert.equal(old.balance, "111 积分", "旧在途结果仍交付它的调用方")
-    assert.ok(usageCache.get("9")?.pending, "旧 finally 不得误删新 pending")
+    assert.ok(usageCache.get(newKey)?.pending, "旧 finally 不得误删新 pending")
     releaseNew()
     const nu = await u2
     assert.equal(nu.balance, "222 积分")
-    assert.equal(usageCache.get("9")?.value?.balance, "222 积分", "旧 token 余额不得顶掉新值")
+    assert.equal(usageCache.get(newKey)?.value?.balance, "222 积分", "旧 token 余额不得顶掉新值")
   }))
   usageCache.clear(); dailyCache.clear()
 })
@@ -1888,7 +1892,9 @@ test("code15: 空目录（ok 但 0 条 / 全条目被跳过）与失败同口径
 // 把唯一能领积分的写动作 referral-claim 提进前 4（用户 2026-12-11 定），不再声明会被静默
 // 丢弃的死按钮 invite/messages/prices（第十五轮查证 0.2.0 宣称 5 新按钮实际只 2 个生效）。
 test("code16: usage 卡片按钮恰好 4 个且含 referral-claim，不声明宿主会截断的死按钮", async () => {
-  const p = await MusicBuddyPlugin({})
+  // 0.2.45：actions 只在宿主声明 cardActions 能力时返回（forCaller 按调用方能力位补入），
+  // 本测试钉「声明了能力的宿主」拿到的按钮集合；false/缺省不声明见 test-r8-usage.mjs。
+  const p = await MusicBuddyPlugin({ magpie: { cardActions: true } })
   const origFetch = globalThis.fetch
   globalThis.fetch = async (url) => {
     const u = String(url)

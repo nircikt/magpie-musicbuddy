@@ -606,7 +606,11 @@ test("契约: config 路径的模型条目读 limit.context，不是 context", (
   for (const [id, m] of Object.entries(staticModels())) {
     assert.equal(m.id, id)
     assert.equal(m.limit?.context, CONTEXT_WINDOW, `${id} 缺 limit.context —— 窗口传不出去`)
-    assert.ok(m.limit?.output > 0, `${id} 缺 limit.output`)
+    assert.ok(m.limit?.context > 0, `${id} limit.context 必须为正`)
+    // R8：limit.output 只报上游真实给过的输出上限；无上游证据 → 0（宿主按未知处理，
+    // 不编上限）。旧断言 output>0 钉的是已废弃的 DEFAULT_MAX_TOKENS 硬传行为。
+    assert.equal(typeof m.limit?.output, "number", `${id} 缺 limit.output`)
+    assert.ok(Number.isFinite(m.limit.output) && m.limit.output >= 0, `${id} limit.output 应为有限非负数（未知为 0）`)
     // 旧的错名字不能再出现：info() 只读 limit，读不到 context 就当 0
     assert.equal(m.context, undefined)
     assert.equal(m.maxTokens, undefined)
@@ -1846,7 +1850,7 @@ test("insights: 上游失败时降级为可读错误，不抛异常", async () =
   }
 })
 
-test("SSE: 2MB 单帧按 1KB 切片不再 O(n²)（大帧优化）", async () => {
+test("SSE: 2MB 单帧按 1KB 切片不再 O(n²)（大帧优化；1MiB carry 上限可关闭）", async () => {
   const big = "x".repeat(2 * 1024 * 1024)
   const frame = `data: {"type":"TEXT_MESSAGE_CONTENT","delta":${JSON.stringify(big)}}\n\n`
   const enc = new TextEncoder()
@@ -1859,7 +1863,7 @@ test("SSE: 2MB 单帧按 1KB 切片不再 O(n²)（大帧优化）", async () =>
   })
   const t0 = Date.now()
   let got = ""
-  for await (const e of parseAguiSSE(stream, { idleMs: 0 })) got += e.delta ?? ""
+  for await (const e of parseAguiSSE(stream, { idleMs: 0, maxCarryBytes: 0 })) got += e.delta ?? ""
   const ms = Date.now() - t0
   assert.equal(got.length, big.length)
   assert.ok(ms < 1500, `2MB 单帧解析应远小于旧实现的平方级耗时，实际 ${ms}ms`)
@@ -3173,18 +3177,21 @@ test("第七轮: 重登与在途 usage 竞态——旧 token 余额不得写回�
   }
   try {
     const p = await MusicBuddyPlugin({})
+    // 0.2.45（O8）：usage/daily 键带 token 代际（acc|tokenLast8 / daily|acc|tokenLast8）
+    const oldKey = `9|${"OLDTOK9999".slice(-8)}`
+    const oldDailyKey = `daily|9|${"OLDTOK9999".slice(-8)}`
     const u1 = p.auth.usage(async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9", uid: "9" } }))
     await tick()
-    assert.ok(usageCache.get("9")?.pending, "在途 pending 应已登记")
+    assert.ok(usageCache.get(oldKey)?.pending, "在途 pending 应已登记")
     // 重登（粘贴路径 callback → persist → forgetAccount）
     const a = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
     await a.callback("NEWTOK9999")
-    assert.ok(!usageCache.has("9"), "重登必须清掉在途 usage key")
+    assert.ok(!usageCache.has(oldKey), "重登必须清掉在途 usage key")
     releaseOld()
     const old = await u1
     assert.equal(old.balance, "111 积分")   // 在途结果本身仍交给它的调用方
-    assert.ok(!usageCache.has("9"), "在途 resolve 不得把旧 token 余额写回（否则新 token 30s 内读旧值）")
-    assert.ok(!dailyCache.has("daily|9"), "今日消耗缓存同样不得写回")
+    assert.ok(!usageCache.has(oldKey), "在途 resolve 不得把旧 token 余额写回（否则新 token 30s 内读旧值）")
+    assert.ok(!dailyCache.has(oldDailyKey), "今日消耗缓存同样不得写回")
     // 新 token 立刻读：必须打上游拿 222，不能吃 111
     const u2 = await p.auth.usage(async () => ({ access: "token:NEWTOK9999", metadata: { token: "NEWTOK9999", accountId: "9", uid: "9" } }))
     assert.equal(u2.balance, "222 积分")
@@ -3218,15 +3225,16 @@ test("第七轮: 重登与在途 usage 竞态——失败结果也不得写回",
   }
   try {
     const p = await MusicBuddyPlugin({})
+    const oldKey = `9|${"OLDTOK9999".slice(-8)}`   // 0.2.45（O8）：键带 token 代际
     const u1 = p.auth.usage(async () => ({ access: "token:OLDTOK9999", metadata: { token: "OLDTOK9999", accountId: "9", uid: "9" } }))
     await tick()
-    assert.ok(usageCache.get("9")?.pending)
+    assert.ok(usageCache.get(oldKey)?.pending)
     const a = await p.auth.methods[1].authorize({ token: "NEWTOK9999", accountId: "9" })
     await a.callback("NEWTOK9999")
     releaseOld()
     const old = await u1
     assert.match(String(old.error), /额度读取失败/)
-    assert.ok(!usageCache.has("9"), "失败结果也不得在重登后写回（否则新登录 5s 内吃旧失败）")
+    assert.ok(!usageCache.has(oldKey), "失败结果也不得在重登后写回（否则新登录 5s 内吃旧失败）")
     const u2 = await p.auth.usage(async () => ({ access: "token:NEWTOK9999", metadata: { token: "NEWTOK9999", accountId: "9", uid: "9" } }))
     assert.equal(u2.balance, "222 积分")
   } finally {
@@ -3501,21 +3509,24 @@ test("第七轮: pending 显式单飞语义不变（无 at 不靠 NaN；asked/re
   try {
     const p = await MusicBuddyPlugin({})
     const auth = async () => ({ access: "token:t", metadata: { token: "t", accountId: "9", uid: "9" } })
+    const uKey = `9|${"t".slice(-8)}`   // 0.2.45（O8）：usage 键带 token 代际
     // usage：在途 pending 无 at；asked=true 的并发调用加入在途，不另打上游
     const u1 = p.auth.usage(auth)
     await tick()
-    assert.ok(usageCache.get("9")?.pending)
-    assert.equal(usageCache.get("9").at, undefined, "pending 条目没有 at（显式分支，不靠 NaN 短路）")
+    assert.ok(usageCache.get(uKey)?.pending)
+    assert.equal(usageCache.get(uKey).at, undefined, "pending 条目没有 at（显式分支，不靠 NaN 短路）")
     const u2 = p.auth.usage(auth, undefined, { asked: true })
     releasePoints()
     const [r1, r2] = await Promise.all([u1, u2])
-    assert.equal(r1, r2, "asked 并发应加入同一在途结果")
+    // 0.2.45（AC8）：forCaller 按调用方能力位克隆结果（共享缓存不存调用方能力），
+    // 同一在途的两个调用方拿到的是内容相同的不同对象 —— 竞态语义改钉深相等 + 上游计数。
+    assert.deepStrictEqual(r1, r2, "asked 并发应加入同一在途结果")
     assert.equal(pointsCalls, 1, "在途期间不得双打 points/current")
     // TTL 照常：新鲜值吃缓存；把 at 拨过期后必须重拉
     const u3 = await p.auth.usage(auth)
-    assert.equal(u3, r1, "TTL 内应吃缓存")
+    assert.deepStrictEqual(u3, r1, "TTL 内应吃缓存")
     assert.equal(pointsCalls, 1)
-    usageCache.get("9").at = Date.now() - 60_000
+    usageCache.get(uKey).at = Date.now() - 60_000
     const u4 = await p.auth.usage(auth)
     assert.equal(pointsCalls, 2, "过期后必须重拉")
     assert.ok(u4)
