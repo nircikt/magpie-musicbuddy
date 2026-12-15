@@ -141,8 +141,8 @@ test("openaiToAgui: 末尾是工具返回时，发工具结果而非重发原问
 })
 
 // 真实故障（2026-12-09）：历史里上一个任务的工程改动被带进音乐 agent，
-// 模型接着演那个任务（输出「已编辑 README」这类幻觉动作）。
-test("openaiToAgui: 不带历史里的旧任务，只发当前这句", () => {
+// Historical messages are context, while the latest user message remains the task.
+test("openaiToAgui: history replay keeps the current request last", () => {
   const a = openaiToAgui({
     messages: [
       { role: "user", content: "修 Illustrator 代理例外并更新 README" },
@@ -151,7 +151,8 @@ test("openaiToAgui: 不带历史里的旧任务，只发当前这句", () => {
     ],
   }, "t", "m")
   assert.equal(a.messages.length, 1)
-  assert.equal(a.messages[0].content, "帮我写一首关于夏天的歌")
+  assert.ok(a.messages[0].content.includes("修 Illustrator 代理例外并更新 README"))
+  assert.ok(a.messages[0].content.endsWith("【当前消息】\n帮我写一首关于夏天的歌"))
 })
 
 // 上游自带 prompt，不执行客户端工程规则；超长 system 会诱发「这是文件更新提示」误判
@@ -221,9 +222,10 @@ test("上下文回放: fresh 时把此前对话并进当前消息，reminder 不
   assert.ok(c.includes("助手：记住了"))
   assert.ok(!c.includes("reminder"), "reminder 不应进历史记录")
   assert.ok(c.includes("【当前消息】\n暗号是什么"), "当前消息必须原样在末尾")
-  // 命中已有 thread（默认 fresh=false）不灌历史：保持防污染设计
+  // 上游线程缓存不是客户端历史的替代品；关闭会话头时仍须回放。
   const hit = openaiToAgui(body, "t", "m")
-  assert.equal(hit.messages[0].content, "暗号是什么")
+  assert.ok(hit.messages[0].content.includes("第一句：暗号 ZT-3344"))
+  assert.ok(hit.messages[0].content.endsWith("【当前消息】\n暗号是什么"))
 })
 
 test("上下文回放: 历史超预算保留最近部分，总长不超上游硬限", () => {
@@ -282,7 +284,7 @@ test("上下文回放: 进程重启（thread 缓存清空）后同一会话仍�
     await send(m1)
     const m2 = [...m1, { role: "assistant", content: "记住了" }, { role: "user", content: "暗号是什么" }]
     await send(m2)
-    assert.ok(!captured[1].messages[0].content.includes("【本对话此前的记录"), "命中 thread 时不重复灌历史")
+    assert.ok(captured[1].messages[0].content.includes("【本对话此前的记录"), "命中 thread 也保留客户端完整上下文")
     // 模拟进程重启：内存缓存全丢
     threadCache.clear()
     await send(m2)

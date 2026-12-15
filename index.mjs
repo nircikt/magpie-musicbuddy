@@ -416,7 +416,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     const bridgeIdentity = bridgeOn ? bridgeIdentityNote() : ""
     const bridgeReAnchor = bridgeOn ? `（提醒：你的身份是${IDENTITY_LINE}）` : ""
     const bridgeReserve = bridgeOn ? bridgeNote.length + bridgeIdentity.length + bridgeReAnchor.length + 6 : 0
-    const aguiBody = openaiToAgui(parsed, threadId, model, { fresh: freshThread, reserveChars: bridgeReserve })
+    const aguiBody = openaiToAgui(parsed, threadId, model, { reserveChars: bridgeReserve })
 
     // 本地工具桥：客户端带了真实工具（DSH agent 模式）时启用。
     // 上游忽略客户端 tools ⇒ 把工具清单写进 system_prompt，约定文本动作格式，
@@ -495,13 +495,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         if (omitted > 0) bodyText = `（更早的 ${omitted} 条工具结果因长度限制省略）\n\n${bodyText}`
         // 0.2.36：新上游会话时把此前的对话（含 lastUserIdx 处的原问题）一并回放，
         // 否则新 thread 只看到工具输出，不知道用户原本要做什么。
-        if (freshThread) {
-          const header = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
-          const sep = "\n\n【当前消息】\n"
-          const replayBudget = Math.max(0, MAX_FORWARDED_USER_CHARS - bodyText.length - tail.length - header.length - sep.length - 60)
-          const transcript = historyTranscript(msgs, lastUserIdx + 1, Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
-          if (transcript) bodyText = header + transcript + sep + bodyText
-        }
+        const header = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
+        const sep = "\n\n【当前消息】\n"
+        const replayBudget = Math.max(0, MAX_FORWARDED_USER_CHARS - bodyText.length - tail.length - header.length - sep.length - 60)
+        const transcript = historyTranscript(msgs, msgs.length, Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
+        if (transcript) bodyText = header + transcript + sep + bodyText
         aguiBody.messages = [{
           id: `toolturn_${Date.now()}`,
           role: "user",
@@ -898,17 +896,17 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           key: "local-tools",
           label: "本地工具桥（agent 模式）",
           labels: { en: "Local tool bridge (agent mode)" },
-          description: "客户端带工具（DSH agent）时，把工具清单写进提示词，把模型文本里的动作翻译成标准 tool_calls 交回客户端执行——MusicBuddy 因此能真正操作本地文件。纯聊天不受影响。",
-          descriptions: { en: "When the client sends tools (DSH agent mode), inject the tool list into the prompt and translate the model's text actions into standard tool_calls for the client to execute, so MusicBuddy can really operate local files. Pure chat is unaffected." },
+          description: "把客户端真实工具接入 MusicBuddy：全电脑文件读写、命令、浏览器打开/读取/交互，以及按要求用 git/gh 修改并推送 GitHub。执行与审批仍由客户端负责。",
+          descriptions: { en: "Bridge the client's real tools for computer-wide file access, commands, browser navigation and interaction, and requested GitHub edits through git/gh. The client retains execution and approval." },
           default: true,
           placement: "top",
         },
         {
           key: "session-header",
-          label: "附带会话头",
-          labels: { en: "Send session header" },
-          description: "打开后每个请求带 x-musicbuddy-session-id，让同一会话复用上游 thread；关掉便于对比上游的缓存与计费行为。",
-          descriptions: { en: "Send x-musicbuddy-session-id so a conversation reuses its upstream thread. Turn it off to compare upstream caching and billing." },
+          label: "附带上游会话头（兼容开关）",
+          labels: { en: "Send upstream session header (compatibility)" },
+          description: "附加 Magpie 内部会话标识以复用上游线程。关闭时仍按完整对话历史回放上下文，不会因此失忆。",
+          descriptions: { en: "Attach Magpie's internal session identifier to reuse an upstream thread. With it off, full-history replay still preserves context." },
           default: true,
           placement: "top",
         },

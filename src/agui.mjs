@@ -316,9 +316,10 @@ export function historyTranscript(messages, endExclusive, maxChars) {
     }
     if (m.role !== "user" && m.role !== "assistant") continue
     let text = flattenContent(m.content).trim()
-    if (!text && Array.isArray(m.tool_calls) && m.tool_calls.length) {
-      const names = m.tool_calls.map((c) => c?.function?.name).filter(Boolean)
-      text = names.length ? `（调用了工具 ${names.join("、")}）` : ""
+    if (Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const calls = m.tool_calls.filter((call) => call?.function?.name)
+      const details = calls.map((call) => `${call.function.name}(${String(call.function.arguments ?? "").slice(0, 500)})`).join("；")
+      text = [text, details ? `（调用了工具 ${details}）` : ""].filter(Boolean).join("\n")
     }
     if (!text) continue
     lines.push(`${m.role === "user" ? "用户" : "助手"}：${text}`)
@@ -441,16 +442,12 @@ export function openaiToAgui(body, threadId, modelId, opts = {}) {
     }
   })()] : []
 
-  // 0.2.36：上游会话是**新建**的（进程重启 / 空闲超 30 分钟 / 重登 / LRU 淘汰）
-  // 时，上游没有任何记忆，而本插件只发最后一条消息 ⇒ 必然失忆。把此前的
-  // 对话记录并进当前这条消息（上游只读最后一条），让模型能读懂全部上下文。
-  // 只在 fresh 时启用：命中已有 thread 时不重复灌历史（避免旧任务污染与多余扣费）。
-  if (opts?.fresh && picked && pickedIdx >= 0 && aguiMessages[0]) {
+  if (picked && pickedIdx >= 0 && aguiMessages[0]) {
     const header = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
     const sep = "\n\n【当前消息】\n"
     const cur = String(aguiMessages[0].content ?? "")
     // 工具结果轮：原问题在 pickedIdx，必须一并回放（否则新 thread 只看到工具输出）
-    const end = toolBlocks.length ? pickedIdx + 1 : pickedIdx
+    const end = toolBlocks.length ? messages.length : pickedIdx
     // reserveChars：调用方还要在用户消息尾部追加身份块/工具 note（桥接模式），
     // 回放必须先把这部分预算留出来，否则历史会把当前消息挤出硬限（0.2.37）。
     const reserve = Number.isFinite(opts?.reserveChars) ? Math.max(0, opts.reserveChars) : 0

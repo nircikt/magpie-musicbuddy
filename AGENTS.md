@@ -56,6 +56,13 @@ node scripts/contract-diff.mjs   # magpie 升级后比对内嵌契约
 10. **`auth.options` 只有布尔开关**，数字会被归一成 `false`（界面上出现无意义的开关）
 11. **文本模型必须声明 `tool_call` / `capabilities.toolcall` 为 `true`**，两条路径都写（config 顶层平字段 + `provider.models` 的 capabilities）；作歌 audio-only 模型保持 `false`（声明 false 时宿主**根本不发 tools**，clientTools 恒空、bridgeOn=false——卡片桥开关开着，模型仍回「没有本机权限／桥没注册」，0.2.8 真实故障）
 
+## 0.3.0 工具与上下文红线
+
+- 工具名按宿主真实名称匹配：兼容 `mcp__server__tool` 与 Magpie 的 `plugin_tool` 命名空间；短名称只有唯一匹配时才解析，绝不编造工具。
+- 客户端历史是上下文真源：每轮回放用户、助手、工具调用参数和结果；thread 缓存不能代替历史。关闭 `session-header` 不得导致失忆。
+- 浏览器必须可读取和继续交互：`browser_exec` 使用 `new_tab` → `wait_for_load` → `page_info`，后续复用标签页；仅 `Start-Process` 不算完成浏览器任务。
+- GitHub 修改/提交/推送走客户端真实文件与 shell 工具，且只在用户明确要求时执行。
+
 ## 协议事实（实测，不是推断）
 
 | 项 | 结论 |
@@ -97,8 +104,10 @@ node scripts/contract-diff.mjs   # magpie 升级后比对内嵌契约
 **兜底键的代价**：两个不同的对话如果首条用户消息完全一样，会撞到同一个 thread。
 这是有意的取舍 —— 撞会话比失忆更容易被发现。
 
-**验证多轮是否正常**：发两轮，第一轮给一个暗号，第二轮带全量历史问它。答不出来
-就说明 thread 没复用，看上面的表。
+**验证多轮是否正常**：发两轮，第一轮给一个暗号，第二轮带全量历史问它；分别在
+thread 命中、缓存清空、关闭 session-header 三种情况下验证。当前实现每轮回放客户端
+历史，答不出来先检查 `historyTranscript` 是否保留工具参数/结果及当前消息是否仍在末尾，
+不要只查 thread 是否复用。
 
 ## 怎么诊断「对话失败」
 
@@ -130,6 +139,8 @@ node --test "test*.mjs" && node scripts/check.mjs && node --check index.mjs
 `test-r4-checks.mjs` 是第四轮（0.2.39）修复的永久回归：真实读取 `scripts/check.mjs`、
 `scripts/verify-release.mjs`、测试与文档源码，断言跨平台路径归一、provider on 断言门、
 北京日界夹具与 4 按钮文档在位——改回去它就红。
+`test-r9-context-tools.mjs` 锁定命名空间文件工具、写入/修改 schema、真实浏览器导航、
+缓存命中时的历史回放，以及显式 GitHub push 的客户端执行边界。
 
 再加一条实测：通过 magpie 真发一轮流式对话，确认 `completion_tokens` 不为 0、
 `finish_reason` 正常、结尾有 `[DONE]`。

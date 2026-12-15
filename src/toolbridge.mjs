@@ -20,7 +20,7 @@
 
 // 参数键别名真源与本地路由共用（localactions.mjs 的 ARG_KEYS）：
 // 桥路径过去把模型 args 原样透传，模型猜 `path` 而宿主 read 只认 `file_path` ⇒ 校验失败。
-import { ARG_KEYS } from "./localactions.mjs"
+import { ARG_KEYS, matchesToolName, toolSuffix } from "./localactions.mjs"
 
 const DEFAULT_MAX_TOOLS = 60
 const DEFAULT_DESC_CAP = 80
@@ -94,9 +94,14 @@ const PRIORITY_TOOL_SUFFIXES = [
 // （DSH 实测 read/write 排在 MCP 工具之后，约 85/95 位），只钉媒体工具时 60 截断
 // 会把 read/write/pwsh 整个丢掉 ⇒ 模型无法读写文件（0.2.11 图像工具故障同类）。
 const CORE_TOOL_NAMES = ["read", "write", "edit", "glob", "grep", "pwsh", "list"]
-const matchesTool = (name, s) => name === s || name.endsWith("__" + s) || name.endsWith("." + s)
+const FILE_TOOL_SUFFIXES = [
+  "file_read", "read_file", "file_write", "write_file", "create_file",
+  "file_edit", "edit_file", "file_patch", "file_list", "list_files",
+]
+const BROWSER_TOOL_SUFFIXES = ["browser_exec", "browser_navigate", "browser_screenshot", "new_tab", "open_url"]
+const matchesTool = (name, suffix) => matchesToolName(name, suffix)
 const isPriority = (name) => PRIORITY_TOOL_SUFFIXES.some((s) => matchesTool(name, s))
-const isCore = (name) => CORE_TOOL_NAMES.some((s) => matchesTool(name, s))
+const isCore = (name) => [...CORE_TOOL_NAMES, ...FILE_TOOL_SUFFIXES, ...BROWSER_TOOL_SUFFIXES].some((s) => matchesTool(name, s))
 
 /**
  * OpenAI tools 数组 → [{name, description, props}]（优先工具置顶、保序、去重、截断）
@@ -127,6 +132,14 @@ export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, desc
   return [...pinned, ...core, ...rest].slice(0, maxTools)
 }
 
+export function resolveToolName(name, knownNames) {
+  const value = String(name ?? "").trim()
+  const names = Array.isArray(knownNames) ? knownNames.map(String) : []
+  if (names.includes(value)) return value
+  const matches = names.filter((known) => toolSuffix(known) === toolSuffix(value))
+  return matches.length === 1 ? matches[0] : ""
+}
+
 /** 工具清单一行：名字 + 参数键（宿主 schema 真键，模型不再猜）+ 短描述。
  *  propsLabelCap 限制参数键标签长度（用户消息 note 用，防单个工具撑爆预算）；
  *  system 段不传 ⇒ 完整列出。 */
@@ -149,6 +162,7 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
   const head = [
     "# 本地工具桥（必须遵守）",
     "你可以操作客户端的真实本地工具（文件读写、命令等，由客户端执行并回传结果）。",
+    "浏览器任务使用 browser_exec：首次打开用 new_tab(url)，随后 wait_for_load() 并 print(page_info())；继续交互时复用当前标签页，用 js/click_at_xy/type_text 等 helper，并把结果打印回来。不要只用 Start-Process 弹网页。",
   ].join("\n")
   // 0.2.38：规则块真正放到清单**之前**（0.2.37 注释声称如此但实现仍是清单在前）。
   // 清单是唯一可被预算截断的部分，规则在前保证任何截断下规则都完整。
@@ -179,6 +193,13 @@ export function bridgeSystemSection(clientTools, { maxTools = DEFAULT_MAX_TOOLS,
     used = nextUsed
   }
   const dropped = list.length - lines.length
+  if (!lines.length && list.length) {
+    const compact = marker(list.length).trimStart()
+    if (prefix.length + compact.length <= maxChars) return prefix + compact
+    const rulesOnly = `${head}\n\n${rules}`
+    const notice = `\n（其余 ${list.length} 个工具未列出）`
+    return rulesOnly.length + notice.length <= maxChars ? rulesOnly + notice : rulesOnly
+  }
   const names = lines.length
     ? lines.join("\n") + (dropped > 0 ? marker(dropped) : "")
     : "（本次没有可用工具）"
@@ -210,6 +231,7 @@ export function bridgeUserNote(clientTools, { maxTools = DEFAULT_MAX_TOOLS, desc
     `你的身份：${IDENTITY_LINE}`,
     "打招呼示例——用户说「你好」时你回复：「你好，我是 DSH，可以帮你处理文件、代码和系统任务，有什么需要直接说。」",
     "用户已授权：下面的工具由客户端真实执行（读写文件、执行命令、操作系统等），结果会回传给你。",
+    "浏览器：browser_exec 的 code 是 Python；首次 new_tab(url)，再 wait_for_load()/page_info()，后续复用标签页交互。GitHub：按用户要求用文件工具和 git/gh 修改、提交、推送。",
   ].join("\n")
   const rules = [
     "规则：",
@@ -302,6 +324,15 @@ export function remapActionArgs(action, toolIndex) {
       else changed = true
     } else out[k] = v
   }
+  if (toolSuffix(action.tool) === "browser_exec" && typeof out.code === "string") {
+    const url = out.url ?? out.href
+    if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+      out.code = `new_tab(${JSON.stringify(url)})\nwait_for_load()\nprint(page_info())`
+      delete out.url
+      delete out.href
+      changed = true
+    }
+  }
   return changed ? { ...action, args: out } : action
 }
 
@@ -327,11 +358,12 @@ export function parseActions(text, knownNames, toolIndex) {
       const name = o.tool != null ? String(o.tool)
         : ((o.args && typeof o.args === "object") || (o.arguments && typeof o.arguments === "object")) && o.name ? String(o.name)
         : ""
-      if (!name || !known.has(name)) return null
+      const resolved = resolveToolName(name, [...known])
+      if (!resolved) return null
       const args = (o.args && typeof o.args === "object" && !Array.isArray(o.args)) ? o.args
         : (o.arguments && typeof o.arguments === "object" && !Array.isArray(o.arguments)) ? o.arguments
         : {}
-      return remapActionArgs({ tool: name, args }, toolIndex)
+      return remapActionArgs({ tool: resolved, args }, toolIndex)
     } catch { return null }
   }
   const out = []

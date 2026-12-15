@@ -21,7 +21,7 @@
 
 import { flattenContent } from "./agui.mjs"
 
-const MAX_CHARS = 80
+const MAX_CHARS = 512
 const MUSIC_RE = /歌|词|曲|编曲|伴奏|混音|母带|发行|宣推|热点|灵感|BGM|配乐|remix|翻唱/i
 
 // 候选工具名（按顺序取第一个存在的）。跑命令只允许 pwsh 系：command 键通用、
@@ -34,6 +34,21 @@ const BROWSER_TOOLS = ["browser", "browser_use", "open_url", "web_open", "fetch_
   "browser_exec", "new_tab", "open", "browser_navigate"]
 const READ_TOOLS = ["read", "read_file", "cat", "view"]
 const LIST_TOOLS = ["list", "list_dir", "ls"]
+const WRITE_TOOLS = ["write", "write_file", "create_file"]
+const EDIT_TOOLS = ["edit", "edit_file", "file_patch", "str_replace"]
+
+export function toolSuffix(name) {
+  const value = String(name ?? "").trim()
+  const double = value.lastIndexOf("__")
+  if (double >= 0) return value.slice(double + 2)
+  const single = value.lastIndexOf("_")
+  return single >= 0 ? value.slice(single + 1) : value
+}
+
+export function matchesToolName(name, candidate) {
+  const value = String(name ?? "").trim()
+  return value === candidate || toolSuffix(value) === candidate
+}
 
 // 参数键候选（0.2.12 P1）：宿主 schema 给的键名才是唯一有效键。
 // 宿主真实 `read` 工具要 `file_path`（required），过去一律塞 `{path}` ⇒ 参数校验失败。
@@ -41,11 +56,13 @@ const LIST_TOOLS = ["list", "list_dir", "ls"]
 export const ARG_KEYS = {
   read: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
   list: ["path", "dir", "directory", "target_directory"],
+  write: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
+  edit: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
   browser: ["url", "href"],
   shell: ["command", "cmd", "script"],
 }
 // schema 未知（纯工具名 / properties 为空）时退化的默认键：与 0.2.11 及以前完全一致
-const LEGACY_ARG_KEY = { read: "path", list: "path", browser: "url", shell: "command" }
+const LEGACY_ARG_KEY = { read: "path", list: "path", write: "path", edit: "path", browser: "url", shell: "command" }
 
 // 动词必须在句首或紧跟礼貌前缀之后；长动词放前面（打开一下/读一下/跑一下/列一下）
 const POLITE_RE = /^(?:(?:请|麻烦|劳驾|帮我|帮忙|给我|请你|请您|麻烦你)\s*)+/
@@ -55,6 +72,7 @@ const LIST_VERB_RE = /^(?:列一下|列出|列|ls|dir|看看有什么)\s*(.+)$/i
 // 此前英文 open 能读文件、中文「打开 D:\a.md」却漏判走上游（第四轮实证，动词覆盖不对称）。
 const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|打开一下|打开|cat|open)\s*(.+)$/i
 const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
+const PAGE_VERB_RE = /^(?:读取(?:一下)?|查看(?:一下)?|浏览(?:一下)?|read|browse)\s*(?:当前|这个|该)?\s*(?:网页|页面|网站|webpage|page|website)\s*(.*)$/i
 
 // 无引号命令行的首词白名单。0.2.15 起允许无空格单词命令（Get-Date 这类高频 cmdlet）。
 // R8 收窄：旧版 Get-*/Set-* 通配 + node/npm/python/pwsh/git/curl/Start-Process 会把
@@ -154,6 +172,47 @@ function indexTools(tools) {
   return index
 }
 
+function contentKeyFor(props) {
+  return ["content", "text", "file_content", "new_content"].find((key) => props.includes(key)) ?? null
+}
+
+function replacementKeysFor(props) {
+  for (const pair of [["old_text", "new_text"], ["oldText", "newText"], ["old_str", "new_str"], ["old", "new"], ["search", "replace"]]) {
+    if (pair.every((key) => props.includes(key))) return pair
+  }
+  return null
+}
+
+function parseContentCommand(text, verb) {
+  const match = new RegExp(`^(?:${verb})\\s+([\\s\\S]+?)\\s+(?:写入|保存到|内容为|内容写成|with content|content:)\\s*([\\s\\S]+)$`, "i").exec(text)
+  if (!match) return null
+  const target = cleanToken(match[1])
+  const content = cleanToken(match[2])
+  const path = asFilePath(singlePathValue(target.value, target.quoted))
+  return path && content.value ? { path, content: content.value } : null
+}
+
+function parseEditCommand(text) {
+  const match = /^(?:修改|编辑|替换|edit|replace)\s+([\s\S]+?)\s+(?:把|将)?\s*["“‘「『]([\s\S]+?)["”’」』]\s*(?:改成|改为|替换为|替换成|为|to|with)\s*["“‘「『]([\s\S]+?)["”’」』]\s*[。.!！]?$/i.exec(text)
+  if (!match) return null
+  const target = cleanToken(match[1])
+  const path = asFilePath(singlePathValue(target.value, target.quoted))
+  return path ? { path, oldText: match[2], newText: match[3] } : null
+}
+
+function singlePathValue(value, quoted) {
+  if ((value.match(/[A-Za-z]:[\\/]/g) ?? []).length > 1) return ""
+  if (/\s+(?:[A-Za-z]:[\\/]|\\\\)/.test(value)) return ""
+  if (quoted || !/\s/.test(value)) return value
+  if (!/^([A-Za-z]:[\\/]|\\\\)/.test(value)) return ""
+  if (!/[\\/]$/.test(value) && !/\.[A-Za-z0-9]{1,10}$/.test(value)) return ""
+  return value
+}
+
+function browserCode(url) {
+  return `new_tab(${JSON.stringify(url)})\nwait_for_load()\nprint(page_info())`
+}
+
 /** 该类意图在给定 schema 下可用的参数键；null = 该工具用不了（键对不上）。 */
 function argKeyFor(kind, props) {
   // schema 未知（没给 props / properties 为空）⇒ 老默认键，既有行为与探针不变
@@ -172,9 +231,15 @@ export function routeLocalAction(messages, tools) {
   /** 取第一个存在且**参数键可用**的候选工具；props 已知但没一个候选键 ⇒ 该工具不可用。 */
   const choose = (kind, cands) => {
     for (const n of cands) {
-      if (!index.has(n)) continue
-      const key = argKeyFor(kind, index.get(n))
-      if (key) return { tool: n, key }
+      for (const [name, props] of index) {
+        if (!matchesToolName(name, n)) continue
+        if (kind === "browser" && toolSuffix(name) === "browser_exec") {
+          if (props === undefined || props.includes("code")) return { tool: name, key: "code", props }
+          continue
+        }
+        const key = argKeyFor(kind, props)
+        if (key) return { tool: name, key, props }
+      }
     }
     return null
   }
@@ -186,7 +251,11 @@ export function routeLocalAction(messages, tools) {
     if (m?.role === "user" && !isReminder(m)) { idx = i; break }
   }
   if (idx < 0) return null
-  for (let i = idx + 1; i < messages.length; i++) if (messages[i]?.role === "tool") return null
+  for (let i = idx + 1; i < messages.length; i++) {
+    const message = messages[i]
+    if (message?.role === "tool" || message?.role === "function") return null
+    if (message?.role === "assistant" && (message.tool_calls?.length || message.function_call)) return null
+  }
 
   const text = flattenContent(messages[idx].content).trim()
   if (!text || text.length > MAX_CHARS) return null   // 长消息通常是复合任务，交给模型
@@ -195,6 +264,18 @@ export function routeLocalAction(messages, tools) {
 
   const s = text.replace(POLITE_RE, "")
   const shell = choose("shell", SHELL_TOOLS)
+  const writeRequest = parseContentCommand(s, "写入|写|创建文件|新建文件|write|create")
+  if (writeRequest) {
+    const writer = choose("write", WRITE_TOOLS)
+    const contentKey = writer && contentKeyFor(writer.props ?? [])
+    if (writer && contentKey) return { tool: writer.tool, args: { [writer.key]: writeRequest.path, [contentKey]: writeRequest.content } }
+  }
+  const editRequest = parseEditCommand(s)
+  if (editRequest) {
+    const editor = choose("edit", EDIT_TOOLS)
+    const keys = editor && replacementKeysFor(editor.props ?? [])
+    if (editor && keys) return { tool: editor.tool, args: { [editor.key]: editRequest.path, [keys[0]]: editRequest.oldText, [keys[1]]: editRequest.newText } }
+  }
   // 未加引号的目标含空格 ⇒ 默认视为多目标/不明确，放弃（引号包裹的带空格路径是显式单目标）
   const single = (v, quoted) => (quoted || !/\s/.test(v)) ? v : null
   // ⚠ 例外（0.2.10 实测补）：Windows 路径天然带空格（"D:\DSH NEXT\…"），用户很少加引号。
@@ -225,10 +306,23 @@ export function routeLocalAction(messages, tools) {
     const url = multiUrl ? null : asUrl(single(value, quoted) ?? "")
     if (url) {
       const bt = choose("browser", BROWSER_TOOLS)
-      if (bt) return { tool: bt.tool, args: { [bt.key]: url } }
+      if (bt) {
+        if (toolSuffix(bt.tool) === "browser_exec" && bt.props?.includes("code")) return { tool: bt.tool, args: { code: browserCode(url) } }
+        return { tool: bt.tool, args: { [bt.key]: url } }
+      }
       if (shell) return { tool: shell.tool, args: { [shell.key]: `Start-Process '${escPS(url)}'` } }
       return null
     }
+  }
+  const page = PAGE_VERB_RE.exec(s)
+  if (page) {
+    const target = cleanToken(page[1])
+    const url = target.value ? asUrl(single(target.value, target.quoted) ?? "") : ""
+    const browser = choose("browser", BROWSER_TOOLS)
+    if (browser && toolSuffix(browser.tool) === "browser_exec" && browser.props?.includes("code")) {
+      return { tool: browser.tool, args: { code: url ? browserCode(url) : "print(page_info())" } }
+    }
+    if (url && browser) return { tool: browser.tool, args: { [browser.key]: url } }
   }
   // ② 列目录（先于读文件：结尾分隔符的目标是目录，不是文件）
   const lm = LIST_VERB_RE.exec(s)

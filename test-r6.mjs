@@ -58,7 +58,7 @@ test("r6 #468: 空工具结果不产生空行", () => {
   assert.ok(!/工具pwsh 返回：\s*$/m.test(t), "空结果不得入回放")
 })
 
-// ─── 不回归：既有口径保持 ────────────────────────────────────────────────────
+// Cached upstream threads do not replace the client's conversation history.
 test("r6 #468: 当前轮就是工具结果轮时，行为与旧版一致（不重复灌历史工具）", () => {
   const messages = [U("查两个值"), CALLS("pwsh", "pwsh"), T("pwsh", "第一个值=11111", "c1"), T("pwsh", "第二个值=22222", "c2")]
   const c = contentOf(openaiToAgui({ messages }, "th-r6b", "m", { fresh: true }))
@@ -67,11 +67,12 @@ test("r6 #468: 当前轮就是工具结果轮时，行为与旧版一致（不�
   assert.ok(c.length <= MAX_FORWARDED_USER_CHARS)
 })
 
-test("r6 #468: 非 fresh（命中已有 thread）不回放历史", () => {
+test("r6 #468: cached threads still replay client history", () => {
   const messages = [U("q"), CALLS("pwsh"), T("pwsh", "结果=42"), U("追问")]
   const c = contentOf(openaiToAgui({ messages }, "th-r6c", "m", { fresh: false }))
-  assert.ok(!c.includes("本对话此前的记录"), "命中 thread 时不得重复灌历史")
-  assert.ok(!c.includes("结果=42"))
+  assert.ok(c.includes("本对话此前的记录"))
+  assert.ok(c.includes("结果=42"))
+  assert.ok(c.endsWith("【当前消息】\n追问"))
 })
 
 test("r6 #468: system 与 reminder 仍不进回放", () => {

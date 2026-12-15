@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 — 上下文与真实工具桥修复
+
+- 兼容 Magpie/DSH 的命名空间工具名（如 `magpie-ima_ima_file_read`、`mcp__browser-use__browser_exec`），不再因只认短名称而静默失效；模型输出唯一匹配的短名称时解析回真实工具名。
+- 每轮按客户端完整历史回放用户、助手、工具调用参数与结果，不再把上游 thread 缓存当作上下文真源；关闭会话头、缓存命中、重启或纠偏换线程后仍可追问此前结果。
+- 本地路由补齐明确的文件写入/精确修改，并严格使用宿主 schema 的参数键；不猜路径、不编造工具。
+- 浏览器打开改为真实 `browser_exec`：`new_tab` → `wait_for_load` → `page_info`，支持读取当前页面和后续交互，不再仅用 `Start-Process` 弹出网页。
+- GitHub 修改沿用客户端文件工具与 `git`/`gh`；提交、推送只在用户明确要求时执行，复合命令仍交给正常 agent 工具链处理。
+- README 按 magpie-workbuddy 的形式精简，协议细节与维护红线保留在 AGENTS.md；新增 `test-r9-context-tools.mjs` 回归。
+
 ## 0.2.45 — 读体、流握手与并发缓存审查修复
 
 ### Fixed
