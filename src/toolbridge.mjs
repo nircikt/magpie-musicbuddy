@@ -97,8 +97,9 @@ const CORE_TOOL_NAMES = ["read", "write", "edit", "glob", "grep", "pwsh", "list"
 const FILE_TOOL_SUFFIXES = [
   "file_read", "read_file", "file_write", "write_file", "create_file",
   "file_edit", "edit_file", "file_patch", "file_list", "list_files",
+  "github_read", "github_write", "github_push", "shell_exec",
 ]
-const BROWSER_TOOL_SUFFIXES = ["browser_exec", "browser_navigate", "browser_screenshot", "new_tab", "open_url"]
+const BROWSER_TOOL_SUFFIXES = ["browser_exec", "browser_navigate", "browser_screenshot", "new_tab", "open_url", "web_open"]
 const matchesTool = (name, suffix) => matchesToolName(name, suffix)
 const isPriority = (name) => PRIORITY_TOOL_SUFFIXES.some((s) => matchesTool(name, s))
 const isCore = (name) => [...CORE_TOOL_NAMES, ...FILE_TOOL_SUFFIXES, ...BROWSER_TOOL_SUFFIXES].some((s) => matchesTool(name, s))
@@ -136,7 +137,7 @@ export function resolveToolName(name, knownNames) {
   const value = String(name ?? "").trim()
   const names = Array.isArray(knownNames) ? knownNames.map(String) : []
   if (names.includes(value)) return value
-  const matches = names.filter((known) => toolSuffix(known) === toolSuffix(value))
+  const matches = names.filter((known) => matchesToolName(known, value))
   return matches.length === 1 ? matches[0] : ""
 }
 
@@ -324,7 +325,7 @@ export function remapActionArgs(action, toolIndex) {
       else changed = true
     } else out[k] = v
   }
-  if (toolSuffix(action.tool) === "browser_exec" && typeof out.code === "string") {
+  if (matchesToolName(action.tool, "browser_exec") && props.includes("code")) {
     const url = out.url ?? out.href
     if (typeof url === "string" && /^https?:\/\//i.test(url)) {
       out.code = `new_tab(${JSON.stringify(url)})\nwait_for_load()\nprint(page_info())`

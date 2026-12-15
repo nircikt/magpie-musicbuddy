@@ -122,3 +122,35 @@ test("r9: GitHub commit/push remains an explicit client shell action", () => {
   assert.equal(routeLocalAction(user('运行 "git add README.md; git commit -m update; git push"'), tools), null)
   assert.equal(routeLocalAction(user("运行 git push"), tools), null)
 })
+
+test("r9: Magpie GitHub read/write/push tools use their real schemas", () => {
+  const tools = normalizeClientTools([
+    tool("magpie-plugin-loomy_github_read", ["repo", "path", "branch"]),
+    tool("magpie-plugin-loomy_github_write", ["repo", "path", "content", "message", "branch"]),
+    tool("magpie-plugin-loomy_github_push", ["repo", "local_dir", "files", "message", "branch"]),
+  ])
+  assert.deepEqual(routeLocalAction(user("读取 GitHub nircikt/demo 的 README.md"), tools), {
+    tool: "magpie-plugin-loomy_github_read", args: { repo: "nircikt/demo", path: "README.md" },
+  })
+  assert.deepEqual(routeLocalAction(user('修改 GitHub nircikt/demo 的 README.md 内容为 "hello"'), tools), {
+    tool: "magpie-plugin-loomy_github_write", args: { repo: "nircikt/demo", path: "README.md", content: "hello", message: "Update README.md" },
+  })
+  const pushed = routeLocalAction(user("推送 D:\\repo\\ 到 GitHub nircikt/demo 分支 main"), tools)
+  assert.equal(pushed.tool, "magpie-plugin-loomy_github_push")
+  assert.equal(pushed.args.local_dir, "D:\\repo\\")
+  assert.equal(pushed.args.branch, "main")
+  assert.deepEqual(pushed.args.files, ["README.md"])
+})
+
+test("r9: Magpie open_url and shell_exec names are recognized", () => {
+  const tools = normalizeClientTools([
+    tool("magpie-plugin-loomy_open_url", ["url"]),
+    tool("magpie-plugin-loomy_shell_exec", ["command", "cwd"]),
+  ])
+  assert.deepEqual(routeLocalAction(user("打开 https://example.com"), tools), {
+    tool: "magpie-plugin-loomy_open_url", args: { url: "https://example.com" },
+  })
+  assert.deepEqual(routeLocalAction(user("运行 Get-Date"), tools), {
+    tool: "magpie-plugin-loomy_shell_exec", args: { command: "Get-Date" },
+  })
+})

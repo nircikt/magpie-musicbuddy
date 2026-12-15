@@ -305,21 +305,20 @@ test("polish3: generation-status 轮询遇风控页同样 429 记账", async () 
 
 test("polish4: DSH 浏览器工具名命中本地路由，不再回落 pwsh", () => {
   for (const name of ["browser_exec", "new_tab", "open", "browser_navigate"]) {
-    assert.deepEqual(
-      routeLocalAction(U("打开 https://example.com"), [name]),
-      { tool: name, args: { url: "https://example.com" } },
-      `${name} 应命中浏览器路由`,
-    )
+    const routed = routeLocalAction(U("打开 https://example.com"), [name])
+    assert.equal(routed.tool, name)
+    if (name === "browser_exec") assert.match(routed.args.code, /new_tab\("https:\/\/example\.com"\)/)
+    else assert.deepEqual(routed.args, { url: "https://example.com" })
   }
   // schema 已知且有 url 键 → 照常选键
   assert.deepEqual(
     routeLocalAction(U("打开 https://example.com"), [{ name: "browser_navigate", props: ["url"] }]),
     { tool: "browser_navigate", args: { url: "https://example.com" } },
   )
-  // schema 已知但没有 url/href（如 browser_exec 只有 code）→ 仍跳过回落 pwsh，不硬塞参数
+  // browser_exec 只有 code 时生成真实导航代码，不回落 Start-Process。
   assert.deepEqual(
     routeLocalAction(U("打开 https://example.com"), [{ name: "browser_exec", props: ["code"] }, { name: "pwsh", props: ["command"] }]),
-    { tool: "pwsh", args: { command: "Start-Process 'https://example.com'" } },
+    { tool: "browser_exec", args: { code: 'new_tab("https://example.com")\nwait_for_load()\nprint(page_info())' } },
   )
   // 既有候选优先级不变
   assert.equal(routeLocalAction(U("打开 https://example.com"), ["browser", "browser_exec"]).tool, "browser")

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1 — Magpie 实际工具目录兼容
+
+- 补齐 `github_read` / `github_write` / `github_push`、`open_url`、`shell_exec` 的命名空间匹配与真实 schema 参数。
+- GitHub 读取/单文件修改提交/本地目录推送按明确指令生成客户端工具调用；不猜仓库、路径或分支。
+- 修正浏览器短名称与 `browser_exec` 代码参数转换，旧式裸工具名也走真实页面导航。
+- 全量回归增至 566 例。
+
 ## 0.3.0 — 上下文与真实工具桥修复
 
 - 兼容 Magpie/DSH 的命名空间工具名（如 `magpie-ima_ima_file_read`、`mcp__browser-use__browser_exec`），不再因只认短名称而静默失效；模型输出唯一匹配的短名称时解析回真实工具名。

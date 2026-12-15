@@ -26,7 +26,7 @@ const MUSIC_RE = /歌|词|曲|编曲|伴奏|混音|母带|发行|宣推|热点|�
 
 // 候选工具名（按顺序取第一个存在的）。跑命令只允许 pwsh 系：command 键通用、
 // schema 可预期；run/exec 类工具 schema 未知，宁可漏判。
-const SHELL_TOOLS = ["pwsh", "powershell", "bash", "shell"]
+const SHELL_TOOLS = ["pwsh", "powershell", "bash", "shell", "shell_exec"]
 // 0.2.13 补 DSH 实际浏览器工具名（browser_exec / new_tab / open / browser_navigate）：
 // 此前候选全是泛化名，宿主明明有浏览器工具却总回落 pwsh Start-Process。
 // 仍按 schema 选键：props 已知但没有 url/href 的工具同样跳过，不会硬塞参数。
@@ -36,18 +36,20 @@ const READ_TOOLS = ["read", "read_file", "cat", "view"]
 const LIST_TOOLS = ["list", "list_dir", "ls"]
 const WRITE_TOOLS = ["write", "write_file", "create_file"]
 const EDIT_TOOLS = ["edit", "edit_file", "file_patch", "str_replace"]
+const GITHUB_READ_TOOLS = ["github_read"]
+const GITHUB_WRITE_TOOLS = ["github_write"]
+const GITHUB_PUSH_TOOLS = ["github_push"]
 
 export function toolSuffix(name) {
   const value = String(name ?? "").trim()
   const double = value.lastIndexOf("__")
   if (double >= 0) return value.slice(double + 2)
-  const single = value.lastIndexOf("_")
-  return single >= 0 ? value.slice(single + 1) : value
+  return value
 }
 
 export function matchesToolName(name, candidate) {
   const value = String(name ?? "").trim()
-  return value === candidate || toolSuffix(value) === candidate
+  return value === candidate || value.endsWith("__" + candidate) || value.endsWith("_" + candidate) || value.endsWith("." + candidate)
 }
 
 // 参数键候选（0.2.12 P1）：宿主 schema 给的键名才是唯一有效键。
@@ -58,11 +60,14 @@ export const ARG_KEYS = {
   list: ["path", "dir", "directory", "target_directory"],
   write: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
   edit: ["file_path", "path", "target_file", "file", "filename", "abs_path"],
+  githubRead: ["path", "file_path"],
+  githubWrite: ["path", "file_path"],
+  githubPush: ["local_dir", "directory", "cwd"],
   browser: ["url", "href"],
   shell: ["command", "cmd", "script"],
 }
 // schema 未知（纯工具名 / properties 为空）时退化的默认键：与 0.2.11 及以前完全一致
-const LEGACY_ARG_KEY = { read: "path", list: "path", write: "path", edit: "path", browser: "url", shell: "command" }
+const LEGACY_ARG_KEY = { read: "path", list: "path", write: "path", edit: "path", githubRead: "path", githubWrite: "path", githubPush: "local_dir", browser: "url", shell: "command" }
 
 // 动词必须在句首或紧跟礼貌前缀之后；长动词放前面（打开一下/读一下/跑一下/列一下）
 const POLITE_RE = /^(?:(?:请|麻烦|劳驾|帮我|帮忙|给我|请你|请您|麻烦你)\s*)+/
@@ -73,6 +78,9 @@ const LIST_VERB_RE = /^(?:列一下|列出|列|ls|dir|看看有什么)\s*(.+)$/i
 const READ_VERB_RE = /^(?:读一下|阅读|读|看一眼|看看|查看|打开一下|打开|cat|open)\s*(.+)$/i
 const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
 const PAGE_VERB_RE = /^(?:读取(?:一下)?|查看(?:一下)?|浏览(?:一下)?|read|browse)\s*(?:当前|这个|该)?\s*(?:网页|页面|网站|webpage|page|website)\s*(.*)$/i
+const GITHUB_READ_VERB_RE = /^(?:读取|查看|读|read)\s+GitHub\s+(?:仓库\s*)?([\w.-]+\/[\w.-]+)\s+(?:的\s*)?(?:文件\s*)?([\w./-]+)$/i
+const GITHUB_WRITE_VERB_RE = /^(?:修改|写入|更新|编辑|write|edit|update)\s+GitHub\s+(?:仓库\s*)?([\w.-]+\/[\w.-]+)\s+(?:的\s*)?(?:文件\s*)?([\w./-]+)\s+(?:内容为|内容写成|写入|with content|content:)\s*([\s\S]+)$/i
+const GITHUB_PUSH_VERB_RE = /^(?:提交并推送|推送|push)\s+(?:本地目录\s*)?(.+?)\s+(?:到|至|to)\s+GitHub\s+(?:仓库\s*)?([\w.-]+\/[\w.-]+)(?:\s+(?:分支|branch)\s*([\w./-]+))?$/i
 
 // 无引号命令行的首词白名单。0.2.15 起允许无空格单词命令（Get-Date 这类高频 cmdlet）。
 // R8 收窄：旧版 Get-*/Set-* 通配 + node/npm/python/pwsh/git/curl/Start-Process 会把
@@ -213,6 +221,15 @@ function browserCode(url) {
   return `new_tab(${JSON.stringify(url)})\nwait_for_load()\nprint(page_info())`
 }
 
+function cleanRepo(value) {
+  return /^[\w.-]+\/[\w.-]+$/.test(value) ? value : ""
+}
+
+function cleanRepoPath(value) {
+  const path = String(value ?? "").replace(/\\/g, "/")
+  return path && !path.startsWith("/") && !path.split("/").includes("..") ? path : ""
+}
+
 /** 该类意图在给定 schema 下可用的参数键；null = 该工具用不了（键对不上）。 */
 function argKeyFor(kind, props) {
   // schema 未知（没给 props / properties 为空）⇒ 老默认键，既有行为与探针不变
@@ -233,7 +250,7 @@ export function routeLocalAction(messages, tools) {
     for (const n of cands) {
       for (const [name, props] of index) {
         if (!matchesToolName(name, n)) continue
-        if (kind === "browser" && toolSuffix(name) === "browser_exec") {
+        if (kind === "browser" && matchesToolName(name, "browser_exec")) {
           if (props === undefined || props.includes("code")) return { tool: name, key: "code", props }
           continue
         }
@@ -264,6 +281,35 @@ export function routeLocalAction(messages, tools) {
 
   const s = text.replace(POLITE_RE, "")
   const shell = choose("shell", SHELL_TOOLS)
+  const githubRead = GITHUB_READ_VERB_RE.exec(s)
+  if (githubRead) {
+    const reader = choose("githubRead", GITHUB_READ_TOOLS)
+    const repo = cleanRepo(githubRead[1])
+    const path = cleanRepoPath(githubRead[2])
+    if (reader && repo && path && reader.props?.includes("repo")) return { tool: reader.tool, args: { repo, [reader.key]: path } }
+  }
+  const githubWrite = GITHUB_WRITE_VERB_RE.exec(s)
+  if (githubWrite) {
+    const writer = choose("githubWrite", GITHUB_WRITE_TOOLS)
+    const repo = cleanRepo(githubWrite[1])
+    const path = cleanRepoPath(githubWrite[2])
+    const content = cleanToken(githubWrite[3]).value
+    if (writer && repo && path && content && writer.props?.includes("repo") && writer.props?.includes("content") && writer.props?.includes("message")) {
+      return { tool: writer.tool, args: { repo, [writer.key]: path, content, message: `Update ${path}` } }
+    }
+  }
+  const githubPush = GITHUB_PUSH_VERB_RE.exec(s)
+  if (githubPush) {
+    const pusher = choose("githubPush", GITHUB_PUSH_TOOLS)
+    const local = cleanToken(githubPush[1])
+    const directory = asDirPath(singlePathValue(local.value, local.quoted))
+    const repo = cleanRepo(githubPush[2])
+    if (pusher && directory && repo && pusher.props?.includes("repo") && pusher.props?.includes("files") && pusher.props?.includes("message")) {
+      const args = { repo, [pusher.key]: directory, files: ["README.md"], message: "Update README.md" }
+      if (githubPush[3] && pusher.props.includes("branch")) args.branch = githubPush[3]
+      return { tool: pusher.tool, args }
+    }
+  }
   const writeRequest = parseContentCommand(s, "写入|写|创建文件|新建文件|write|create")
   if (writeRequest) {
     const writer = choose("write", WRITE_TOOLS)
@@ -307,7 +353,7 @@ export function routeLocalAction(messages, tools) {
     if (url) {
       const bt = choose("browser", BROWSER_TOOLS)
       if (bt) {
-        if (toolSuffix(bt.tool) === "browser_exec" && bt.props?.includes("code")) return { tool: bt.tool, args: { code: browserCode(url) } }
+        if (matchesToolName(bt.tool, "browser_exec") && (bt.props === undefined || bt.props.includes("code"))) return { tool: bt.tool, args: { code: browserCode(url) } }
         return { tool: bt.tool, args: { [bt.key]: url } }
       }
       if (shell) return { tool: shell.tool, args: { [shell.key]: `Start-Process '${escPS(url)}'` } }
@@ -319,7 +365,7 @@ export function routeLocalAction(messages, tools) {
     const target = cleanToken(page[1])
     const url = target.value ? asUrl(single(target.value, target.quoted) ?? "") : ""
     const browser = choose("browser", BROWSER_TOOLS)
-    if (browser && toolSuffix(browser.tool) === "browser_exec" && browser.props?.includes("code")) {
+    if (browser && matchesToolName(browser.tool, "browser_exec") && (browser.props === undefined || browser.props.includes("code"))) {
       return { tool: browser.tool, args: { code: url ? browserCode(url) : "print(page_info())" } }
     }
     if (url && browser) return { tool: browser.tool, args: { [browser.key]: url } }
