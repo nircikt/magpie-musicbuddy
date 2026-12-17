@@ -791,6 +791,20 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
       let sentRole = false
       let usedInput = 0
       let text = ""
+      // 只保留“可能是工具标记前缀”的极短尾部：<tool_call>/DSML 可能被上游拆到
+      // 两个 delta，逐帧正则看不到完整标记就会先把前半截发给客户端。普通正文
+      // （尤其是短回答）仍立即发送，不改变现有流式帧形状。
+      let pendingTail = ""
+      const MARKER_PREFIXES = ["<tool_call>", "｜｜DSML｜｜", "||DSML||", "invoke name="]
+      const tailHold = (s) => {
+        let hold = 0
+        for (const marker of MARKER_PREFIXES) {
+          for (let n = 1; n < marker.length; n++) {
+            if (s.endsWith(marker.slice(0, n))) hold = Math.max(hold, n)
+          }
+        }
+        return hold
+      }
       const send = (frameStr) => {
         if (dead) return
         try { controller.enqueue(enc.encode(frameStr)) } catch { dead = true }
@@ -829,6 +843,29 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         const d = sentRole ? delta : { role: "assistant", ...delta }
         sentRole = true
         send(sseFrame(chunk(id, model, d)))
+      }
+      const feedContent = (delta) => {
+        const merged = pendingTail + delta
+        if (STREAM_TOOL_MARKUP_RE.test(merged)) return false
+        const cut = Math.max(0, merged.length - tailHold(merged))
+        if (cut > 0) {
+          const out = merged.slice(0, cut)
+          text += out
+          visibleText += out
+          deltaFrame({ content: out })
+        }
+        pendingTail = merged.slice(cut)
+        return true
+      }
+      const flushTail = () => {
+        if (!pendingTail) return true
+        if (STREAM_TOOL_MARKUP_RE.test(pendingTail)) return false
+        const out = pendingTail
+        pendingTail = ""
+        text += out
+        visibleText += out
+        deltaFrame({ content: out })
+        return true
       }
       // 正常结束帧：include_usage 开启时 usage 独立 choices:[] 帧（OpenAI 规范）
       const finishFrame = (usage) => {
@@ -885,17 +922,15 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             const channel = t === "TEXT_MESSAGE_CHUNK" ? "chunk" : "content"
             const used = textChannels.get(messageId)
             if (used === undefined || used === channel) {
+              textChannels.set(messageId, channel)
               // 流式探测窗口之后才出现的工具标记：宁可打断并报错，也不能把
-              // <tool_call>/DSML/invoke 原文当正文发给客户端。
-              if (STREAM_TOOL_MARKUP_RE.test(ev.delta)) {
+              // <tool_call>/DSML/invoke 原文当正文发给客户端。尾部缓冲避免
+              // 标记跨两个 delta 时先泄漏前半截。
+              if (!feedContent(ev.delta)) {
                 errorOut("工具调用标记出现在流式探测窗口之后，已阻止原始标记透传；请重试或改用非流式", CODES.upstreamError, usageOf())
                 finished = true
                 break
               }
-              textChannels.set(messageId, channel)
-              text += ev.delta
-              visibleText += ev.delta
-              deltaFrame({ content: ev.delta })
             }
           } else if (includeReasoning && t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             text += ev.delta
@@ -917,20 +952,24 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           // 正常收口：RUN_FINISHED 后 drain 完晚到计费帧，按 settled 真值记账 + finish 帧。
           // RUN_ERROR 也置 finished，但 errored 已真 ⇒ 不重复发 finish（errorOut 已发错误帧）。
           settleBilling()
-          if (!errored && !visibleText.trim()) {
+          if (!errored && !flushTail()) {
+            errorOut("工具调用标记出现在流式探测窗口之后，已阻止原始标记透传；请重试或改用非流式", CODES.upstreamError, usageOf())
+          } else if (!errored && !visibleText.trim()) {
             errorOut("上游没有返回可显示的正文就结束了", CODES.upstreamTimeout, usageOf())
           } else if (!errored) finishFrame(usageOf())
         } else {
           settleBilling()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
-          if (!errored) errorOut(
-            visibleText.trim()
-              ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
-              : "上游没有返回任何内容就结束了",
-            CODES.upstreamTimeout,
-            usageOf(),
-          )
+          if (!errored) {
+            errorOut(
+              visibleText.trim()
+                ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
+                : "上游没有返回任何内容就结束了",
+              CODES.upstreamTimeout,
+              usageOf(),
+            )
+          }
         }
         // [DONE] 只在正常结束发：错误后补 [DONE] 会被标准客户端当成功收尾
         if (!errored) send("data: [DONE]\n\n")
@@ -1035,6 +1074,7 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
   }
   const gen = parseAguiSSE(upstream.body, { signal: ac.signal })
   const buffered = []
+  const textChannels = new Map()
   let text = ""
   let signalled = false
   let ended = false
@@ -1053,10 +1093,16 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
       const t = value?.type
       // 终态帧：流已逻辑结束（后续可能还有计费帧，replay 会继续 drain）
       if (t === "RUN_FINISHED" || t === "RUN_ERROR") { ended = true; break }
-      if (t === "TEXT_MESSAGE_CONTENT" && typeof value.delta === "string") {
-        text += value.delta
-        if (hasActionSignal(text)) { signalled = true; break }
-        if (text.length >= peekChars) break
+      if ((t === "TEXT_MESSAGE_CONTENT" || t === "TEXT_MESSAGE_CHUNK") && typeof value.delta === "string") {
+        const messageId = String(value?.messageId ?? "")
+        const channel = t === "TEXT_MESSAGE_CHUNK" ? "chunk" : "content"
+        const used = textChannels.get(messageId)
+        if (used === undefined || used === channel) {
+          textChannels.set(messageId, channel)
+          text += value.delta
+          if (hasActionSignal(text)) { signalled = true; break }
+          if (text.length >= peekChars) break
+        }
       }
     }
   } catch (e) {

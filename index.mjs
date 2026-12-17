@@ -11,6 +11,7 @@
 //   · expires 为 0 ⇒ 永不续期（没有 refresh 端点的插件必须这么写）
 //   · auth.options 是**布尔开关**，default 只认 true/false
 
+import { randomUUID } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, API_BASE, ICON, CLIENT_VERSION,
   staticModels, DEFAULT_MODEL,
@@ -707,14 +708,61 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         return wantStream ? toolCallSseResponse({ model, action: actions, usage: doc?.usage }) : toolCallJsonResponse({ model, action: actions, usage: doc?.usage })
       }
       // AZ4/AZ5：出现完整工具标记但解析失败时，绝不把原始标记当最终答复透给用户。
-      // 这里先做不可重试的明确报错；格式纠偏重试由后续版本按同一 thread 回灌。
+      // 先按同一 thread 回灌一次格式纠偏；仍无法解析再明确报错。
       if (hasToolMarkup(content)) {
-        log("本地工具桥：检测到无法解析的工具调用标记，拒绝原始标记泄漏", "warn")
-        return errorResponse(
-          "上游返回了无法解析的工具调用格式（<tool_call>/DSML/invoke）。请重试；若持续出现，请把原始提示词反馈给插件维护者。",
-          CODES.upstreamError,
-          { status: 502 },
-        )
+        log("本地工具桥：检测到无法解析的工具调用标记，回灌格式纠偏", "warn")
+        try {
+          const correction = [
+            "【工具格式纠偏】你上一条输出里的工具调用无法解析。",
+            "请只输出标准 JSON：{\"tool\":\"<客户端工具名>\",\"args\":{...}}；",
+            "不要使用 <tool_call>、DSML、invoke/parameter 等标记，也不要输出解释文字。",
+            "如果任务已经完成，请直接输出普通文字总结。现在继续处理用户刚才的请求。",
+          ].join("\n")
+          const retryBody = {
+            ...aguiBody,
+            runId: randomUUID().replaceAll("-", ""),
+            messages: [{ id: `msg_${randomUUID().replaceAll("-", "")}`, role: "user", content: correction }],
+          }
+          const up2 = await fetchWithRetry(`${API_BASE}${P_CHAT}`, {
+            method: "POST",
+            headers: mbHeaders(creds.token, creds.accountId),
+            body: JSON.stringify(retryBody),
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
+            redirect: "error",
+          }, { signal })
+          if (!up2.ok) {
+            try { await up2.body?.cancel() } catch {}
+            throw Object.assign(new Error(`工具格式纠偏请求失败（HTTP ${up2.status}）`), { status: up2.status, code: codeOfStatus(up2.status) })
+          }
+          const doc2 = await aggregate(up2)
+          if (!doc2 || doc2.error) {
+            throw Object.assign(new Error(doc2?.error?.message ?? "工具格式纠偏返回无法解析"), {
+              status: doc2?.error?.status ?? 502,
+              code: doc2?.error?.code ?? CODES.upstreamError,
+            })
+          }
+          const content2 = String(doc2?.choices?.[0]?.message?.content ?? "")
+          const actions2 = parseActions(content2, toolNames, toolIndex)
+          if (actions2.length) {
+            log(`本地工具桥：纠偏后请求执行 ${actions2.map((a) => a.tool).join(", ")}`, "info")
+            return wantStream ? toolCallSseResponse({ model, action: actions2, usage: doc2?.usage }) : toolCallJsonResponse({ model, action: actions2, usage: doc2?.usage })
+          }
+          if (hasToolMarkup(content2) || !content2.trim()) {
+            return errorResponse(
+              "上游连续返回无法解析的工具调用格式（<tool_call>/DSML/invoke）。请重试；若持续出现，请把原始提示词反馈给插件维护者。",
+              CODES.upstreamError,
+              { status: 502 },
+            )
+          }
+          return wantStream ? contentSseResponse({ model, content: content2, usage: doc2?.usage }) : contentJsonResponse({ model, content: content2, usage: doc2?.usage })
+        } catch (e) {
+          if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
+          return errorResponse(
+            `工具格式纠偏失败：${e?.message ?? e}`,
+            e?.code ?? CODES.upstreamError,
+            { status: e?.status ?? 502 },
+          )
+        }
       }
       // ⚠ 人设掷硬币输掉的面（0.2.7，真实故障截图）：模型自称 MusicBuddy 并否认
       //   工具能力。纠偏重试一次（一次封顶）：翻车率 p ⇒ ~p²。

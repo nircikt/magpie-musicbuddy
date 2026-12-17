@@ -2827,6 +2827,27 @@ test("契约: 流式窗口后出现工具标记 ⇒ 错误收口，不把标记�
   assert.ok(!frames.some((f) => f.choices?.[0]?.delta?.content?.includes("<tool_call>")), "不得透出标记")
 })
 
+test("契约: 工具标记跨 delta 拆分也不泄漏前半截", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"<tool_"}\n\n'
+    + 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"call>{\\"tool\\":\\"read\\"}</tool_call>"}\n\n'
+    + 'data: {"type":"RUN_FINISHED"}\n\n'
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  assert.ok(frames.some((f) => f.error && /工具调用标记/.test(f.error.message)))
+  assert.ok(!frames.some((f) => f.choices?.[0]?.delta?.content?.includes("<tool_")), "不得透出标记前缀")
+})
+
+test("探测窗口: CHUNK-only 正文同样计入动作信号", async () => {
+  const sse = [
+    'data: {"type":"TEXT_MESSAGE_CHUNK","messageId":"m1","delta":"你好"}',
+    'data: {"type":"TEXT_MESSAGE_CHUNK","messageId":"m1","delta":"{\\"tool\\":\\"read\\",\\"args\\":{}}"}',
+    'data: {"type":"RUN_FINISHED"}',
+  ].join("\n\n") + "\n\n"
+  const p = await peekAguiStream(new Response(sse), { peekChars: 400 })
+  assert.equal(p.signalled, true)
+  assert.ok(p.text.includes("\"tool\""))
+  await p.replay().text()   // 消费 replay，释放探测层的上游 reader
+})
+
 test("契约: 工具回合历史不重复当前工具结果", () => {
   const body = openaiToAgui({
     messages: [

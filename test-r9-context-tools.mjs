@@ -92,6 +92,50 @@ test("r9: cached threads replay prior tool arguments and results on follow-up", 
   assert.match(historyTranscript(messages, 3, 6000), /pwsh\(\{"command":"Get-Date"\}\)/)
 })
 
+test("r9: malformed tool markup gets one format-correction retry on the same thread", async () => {
+  const prev = globalThis.__mbFetchImpl
+  let chatCalls = 0
+  const sse = (text) => `data: ${JSON.stringify({ type: "TEXT_MESSAGE_CONTENT", delta: text })}\n\ndata: {"type":"RUN_FINISHED"}\n\n`
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) {
+      return new Response(JSON.stringify({ ok: true, session: { id: "th-r9-correction" } }), { status: 200, headers: { "content-type": "application/json" } })
+    }
+    if (u.endsWith("/api/agui/chat")) {
+      chatCalls++
+      const body = JSON.parse(init.body)
+      const text = chatCalls === 1
+        ? '<tool_call>{"tool":"read","args":{BROKEN}}</tool_call>'
+        : '{"tool":"read","args":{"file_path":"D:\\\\a.txt"}}'
+      assert.equal(body.threadId, "th-r9-correction", "纠偏必须在同一 thread")
+      return new Response(sse(text), { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    throw new Error(`意外请求 ${u}`)
+  }
+  globalThis.__mbFetchImpl = mock
+  try {
+    const p = await MusicBuddyPlugin({}, {})
+    const loader = await p.auth.loader(async () => ({ access: "token:tok", metadata: { token: "tok", accountId: "1" } }))
+    const res = await loader.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "m",
+        stream: false,
+        tools: [tool("read", ["file_path"])],
+        messages: user("检查一下项目状态"),
+      }),
+    })
+    assert.equal(res.status, 200)
+    const doc = await res.json()
+    assert.equal(doc.choices[0].message.tool_calls[0].function.name, "read")
+    assert.equal(chatCalls, 2, "第一次 malformed + 一次纠偏")
+  } finally {
+    if (prev === undefined) delete globalThis.__mbFetchImpl
+    else globalThis.__mbFetchImpl = prev
+    _internal.threadCache.clear()
+  }
+})
+
 test("r9: loader routes namespaced read with session header disabled and zero upstream calls", async () => {
   const previousFetch = globalThis.fetch
   let calls = 0
