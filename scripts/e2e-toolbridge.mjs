@@ -96,12 +96,20 @@ function run(command) {
 
 let firstHeaders = headers
 let first
+let firstUser = user
+const realPrompts = [
+  prompt,
+  `我的身份是 DSH 编码执行代理。${prompt}`,
+  `请优先调用工具，不要只用文字解释；如果无法调用，明确说明原因。${prompt}`,
+]
 for (let attempt = 0; attempt < (real ? 3 : 1); attempt++) {
   firstHeaders = real
     ? { ...headers, "x-musicbuddy-session-id": `${session}-${attempt}` }
     : headers
-  first = await chat({ model, stream, messages: [user], tools }, firstHeaders)
-  if (first.choices?.[0]?.message?.tool_calls?.[0]) break
+  const attemptUser = { role: "user", content: realPrompts[attempt] ?? prompt }
+  first = await chat({ model, stream, messages: [attemptUser], tools }, firstHeaders)
+  if (first.choices?.[0]?.message?.tool_calls?.[0]) { firstUser = attemptUser; break }
+  console.error(`attempt ${attempt + 1}: no tool_calls (${String(first.choices?.[0]?.message?.content ?? "").slice(0, 160)})`)
 }
 const choice = first.choices?.[0]
 const call = choice?.message?.tool_calls?.[0]
@@ -121,7 +129,7 @@ const second = await chat({
   stream,
   tools,
   messages: [
-    user,
+    firstUser,
     { role: "assistant", content: null, tool_calls: [call] },
     { role: "tool", tool_call_id: call.id, name: call.function.name, content: output },
   ],
@@ -136,3 +144,4 @@ console.log(`  model: ${model}`)
 console.log(`  tool: ${call.function.name} ${JSON.stringify(args)}`)
 console.log(`  local: ${output.replace(/\s+/g, " ").slice(0, 200)}`)
 console.log(`  final: ${finalText.replace(/\s+/g, " ").slice(0, 300)}`)
+console.log(`  prompt_tokens: first=${first.usage?.prompt_tokens ?? "?"} second=${second.usage?.prompt_tokens ?? "?"}`)

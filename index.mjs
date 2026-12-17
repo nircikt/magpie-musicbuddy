@@ -33,7 +33,7 @@ import { readBodyBounded, readTextBounded } from "./src/body.mjs"
 import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, selectPromptTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
-import { handleAudioSpeech } from "./src/audio.mjs"
+import { handleAudioSpeech, lastSongTask } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact, STATUS_OF, clampStatus } from "./src/errors.mjs"
 
@@ -370,8 +370,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         : contentJsonResponse({ model, content: localAnswer })
     }
 
-    // 会话兜底键：优先客户端会话提示；否则首轮用首条用户消息，第二轮起加入
-    // 首条 assistant 指纹，显著降低「同一句开场白」跨对话撞 thread 的概率。
+    // 会话兜底键：有客户端提示时直接稳定哈希；无提示时首轮用随机 nonce（完全
+    // 避免相同开场白撞 thread），第二轮起用「首条用户 + 首条 assistant」指纹。
+    // 首轮随机意味着无 session 头时第二轮会新建一个 thread，并由 openaiToAgui
+    // 回放历史；这是用一次额外上游 session 换取消歧义。
     const headerHint = rawHeaders?.get?.("x-dsh-conversation-id")
       || rawHeaders?.get?.("x-dsh-session-id")
       || rawHeaders?.get?.("x-conversation-id")
@@ -396,9 +398,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             ? firstAssistant.tool_calls.map((c) => c?.function?.name ?? "").join("|")
             : "")
         : ""
+      if (hint) return { conversationKey: hash(base), legacyConversationKey: "" }
+      if (assistantText) return { conversationKey: hash(`${base}\u0000${assistantText}`), legacyConversationKey: "" }
       return {
-        conversationKey: hash(assistantText ? `${base}\u0000${assistantText}` : base),
-        legacyConversationKey: hash(base),
+        conversationKey: `n${randomUUID().replaceAll("-", "")}`,
+        legacyConversationKey: "",
       }
     })()
 
@@ -987,6 +991,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const pending = (async () => {
           try {
             const models = await loadModels(creds.token, creds.accountId, upstreamFetch, signal)
+            const candidates = modelCandidates()
+            if (candidates.length) {
+              log(`模型候选 ${candidates.length} 个（未暴露）：${candidates.slice(0, 8).map((x) => x.id).join(", ")}`, "info")
+            }
             // 空目录（ok 但 0 条，或全部条目被跳过：未知类目 / 原型名 id）与拉取失败同口径回退。
             // ⚠ 绝不交一张新造静态表当真实目录——宿主会拿它顶掉上一份好目录且不自恢复（契约 fellBack，
             //   与下方 catch 分支同款）。第十五轮：旧版 `Object.keys(models).length ? models : snapshotModels()`
@@ -1278,7 +1286,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         // 能力位属于调用方宿主，不能被首个实例写进共享缓存后固化。
         const forCaller = (reading) => reading?.error ? reading : {
           ...reading,
-          actions: magpie?.cardActions === true ? QUOTA_ACTIONS : undefined,
+          actions: magpie?.cardActions === true
+            ? (lastSongTask(creds.accountId)
+              ? [
+                  { id: "points", label: "查消费明细" },
+                  { id: "song-task", label: "最近作歌任务" },
+                  { id: "hotspot", label: "热点选题" },
+                  { id: "referral-claim", label: "领邀请奖励" },
+                ]
+              : QUOTA_ACTIONS)
+            : undefined,
         }
         if (hit?.pending) {
           const release = trackUsageCaller(hit.pending.__mbWork, signal)
@@ -1437,6 +1454,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       /** 卡片按钮。宿主只执行这次 usage() 里声明过的 id。 */
       async action(getAuth, _provider, { id, signal } = {}) {
         if (id === "invite") return { url: INVITE_URL, message: "已在浏览器打开邀请页" }
+        if (id === "song-task") {
+          let c
+          try { c = credsOf(await getAuth()) } catch { return { message: "读取登录态失败" } }
+          const t = lastSongTask(c.accountId)
+          if (!t) return { message: "还没有记录到作歌任务" }
+          return {
+            message: `最近作歌任务 task_id=${t.taskId}（${new Date(t.at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}）。`
+              + ` 调用 /v1/audio/speech 并带 {"task_id":"${t.taskId}"} 或 {"task_id":"latest"} 可继续查询/下载。`,
+          }
+        }
         // WAF 冷却期内不打上游：洞察/明细按钮都读上游，冷却期里点一次撞一次风控。
         const cooling = wafCooldownRemaining()
         if (cooling > 0) return { message: wafMessage(cooling) }

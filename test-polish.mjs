@@ -17,7 +17,7 @@ import { mbFetch, parseMb, verifyToken, MISSING_ACCOUNT_RE } from "./src/credent
 import { todayConsumption } from "./src/daily-usage.mjs"
 import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
-import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome } from "./src/audio.mjs"
+import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome, lastSongTask } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools, capabilityDenial, DENIAL_CORRECTION } from "./src/toolbridge.mjs"
 import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels, flattenContent, createSession } from "./src/agui.mjs"
@@ -1186,6 +1186,13 @@ test("code8: 带 task_id 恢复作歌任务 ⇒ 跳过报价/提交，直接轮�
   assert.equal(res.status, 200)
   assert.equal(res.headers.get("content-type"), "audio/mpeg")
   assert.equal(chats, 0)
+  assert.equal(lastSongTask("1")?.taskId, "task-resume-1")
+  const latest = await handleAudioSpeech({
+    token: "t", accountId: "1",
+    body: { model: "mureka_9.5", task_id: "latest" },
+    fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
+  })
+  assert.equal(latest.status, 200, "task_id=latest 应恢复最近任务")
 })
 
 test("code8: 轮询期间用户取消 ⇒ 499 且不再继续轮询（cancel 传播回归锁）", async () => {

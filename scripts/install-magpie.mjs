@@ -35,6 +35,16 @@ function providerVisible() {
   }
 }
 
+function pluginSpec() {
+  try {
+    const line = run("magpie", ["plugin", "list"]).split(/\r?\n/)
+      .find((l) => /magpie-musicbuddy/i.test(l))
+    return line ? line.trim().split(/\s+\(/)[0].replace(/^>\s*/, "") : ""
+  } catch {
+    return ""
+  }
+}
+
 function magpieStatus() {
   try { return JSON.parse(run("magpie", ["status", "--json"])) } catch { return null }
 }
@@ -72,12 +82,15 @@ async function restartHost() {
   await sleep(5000)
 }
 
+const beforeSpec = pluginSpec()
 if (!noAdd) {
   console.log(`magpie plugin add ${spec}`)
   run("magpie", ["plugin", "add", spec], { stdio: "inherit" })
 }
 
-if (!noAdd && !noRestart) await restartHost()
+const afterSpec = pluginSpec()
+const changed = !beforeSpec || beforeSpec !== afterSpec
+if (!noRestart && (!providerVisible() || changed)) await restartHost()
 let visible = await waitProvider(noAdd ? 5000 : 30_000)
 if (!visible) {
   console.error("FAIL: provider musicbuddy 未出现；可重试或检查 magpie providers")

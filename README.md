@@ -16,6 +16,9 @@ The bridge uses the tools actually supplied by the host, including namespaced Ma
 
 Music generation uses `/v1/audio/speech` with `tme-standard`, `mureka_9.5`, or `mureka_8`. Confirmation charges points (about 300 per song) and is not retried automatically. Image/file attachments are not sent to MusicBuddy; use the host's file tools instead.
 
+If a generation succeeded but audio download failed, resume without re-charging:
+`{"model":"mureka_9.5","task_id":"latest"}` or the exact task id from the error.
+
 ## 能力边界
 
 | 能力 | 状态 | 说明 |

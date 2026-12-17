@@ -564,7 +564,7 @@ const chunk = (id, model, delta, finish = null, usage = null) => ({
  * ③ **结尾没有 \n\n**。上游正常结束但最后一帧没补空行时，那帧不能被丢掉。
  *    旧代码只在 buf.trim() 时处理，用 \n 结尾的合法帧会漏。
  */
-export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0, signal = null, maxCarryBytes = 1024 * 1024 } = {}) {
+export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, terminalDrainMs = 0, terminalDrainExtraMs = 5_000, signal = null, maxCarryBytes = 1024 * 1024 } = {}) {
   const reader = bodyStream.getReader()
   const decoder = new TextDecoder("utf-8", { fatal: false })
   // 0.2.39：取消穿透 —— signal abort 时**立刻** cancel 已锁定的 reader 并抛 AbortError，
@@ -604,12 +604,14 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
   // 上游/宿主忽略 fetch AbortSignal 时也保证收口；非流式默认不启用此选项。
   let terminalTimer = null
   let terminalDrain = null
+  let sawPendingBilling = false
   const armTerminalDrain = (ev) => {
     if (!(terminalDrainMs > 0) || terminalDrain || ev?.type !== "RUN_FINISHED") return
+    const drainMs = terminalDrainMs + (sawPendingBilling ? terminalDrainExtraMs : 0)
     terminalDrain = new Promise((_, reject) => {
       terminalTimer = setTimeout(() => reject(Object.assign(
         new Error("成功终态后的计费流等待已结束"), { terminalDrain: true },
-      )), terminalDrainMs)
+      )), drainMs)
     })
     terminalDrain.catch(() => {})
   }
@@ -751,7 +753,12 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
         const ev = decodeFrame(part)
         if (ev === null) continue
         sawData = true
-        if (ev !== undefined) { armTerminalDrain(ev); yield ev }
+        if (ev !== undefined) {
+          if (ev.type === "CUSTOM" && ev.name === "musicbuddy.run_billing_summary"
+            && String(ev.value?.status ?? "") === "pending") sawPendingBilling = true
+          armTerminalDrain(ev)
+          yield ev
+        }
       }
       if (sawData) armIdle()
     }

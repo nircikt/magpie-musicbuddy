@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.9 — 首轮去重、作歌恢复入口与按需重启
+
+- 无 session/会话头提示时，首轮 conversationKey 改为随机 nonce，相同开场白彻底不再共用 thread；第二轮按首条 assistant 指纹新建并回放历史，第三轮起稳定复用。
+- 按账号记住最近作歌 task，`/v1/audio/speech` 支持 `{"task_id":"latest"}` 恢复；有任务时额度卡增加“最近作歌任务”按钮，显示 task_id 与恢复方式。
+- `install:magpie` 根据安装前后 spec 变化/ provider 缺失决定是否重启宿主，不再每次安装都强制重启。
+- `e2e:bridge` 的 `E2E_REAL=1` 增加三次递进提示并输出 attempt 失败原因和 `prompt_tokens`。
+- 终态 drain 自适应：看到 pending 计费帧时额外多等 5s（默认 5s → 10s），降低漏记 settled 的概率。
+- 模型候选加载时写日志；契约快照新增章节存在性断言。
+- 回归 587 例；`check.mjs` 与 `contract-diff` 全绿。
+
 ## 0.3.8 — 提示预算、作歌恢复与安装自动化
 
 - 工具桥按用户意图选择提示工具子集（最多 36 个），解析/执行仍保留全量工具名；缓存 thread 时历史回放上限从 6000 收到 3000，降低每轮 token。

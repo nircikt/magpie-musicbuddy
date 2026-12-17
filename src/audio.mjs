@@ -36,6 +36,19 @@ export const DEFAULT_POLL_INTERVAL_MS = 5000
 export const DEFAULT_MAX_WAIT_MS = 10 * 60_000
 const DEFAULT_AUDIO_MIME = "audio/mpeg"
 const AUDIO_HEAD_PROBE_BYTES = 12
+const SONG_TASK_KEY = "__mbSongTasks"
+const songTasks = (globalThis[SONG_TASK_KEY] ??= new Map())
+
+export function rememberSongTask(accountId, taskId, meta = {}) {
+  const acc = String(accountId || "")
+  const id = String(taskId || "").trim()
+  if (!acc || !id) return
+  songTasks.set(acc, { taskId: id, at: Date.now(), ...meta })
+}
+
+export function lastSongTask(accountId) {
+  return songTasks.get(String(accountId || "")) ?? null
+}
 // 追问必须中性：用户要带人声的歌，注入「纯音乐/${style}」会带偏付费需求（M7）
 const CONFIRM_FOLLOW_UPS = [
   "按我上面的描述继续，先把方案和费用确认卡给我看",
@@ -462,7 +475,12 @@ export async function handleAudioSpeech({
   if (!token) return errorResponse("未登录：先在 magpie 里登录 MusicBuddy", CODES.signInRequired, { signIn: "expired" })
   if (!accountId) return errorResponse("缺 X-Account-Id：请用「浏览器登录」重新导入（同时抓 token 和 accountId）", CODES.missingAccount)
   let modelId = textOf(body?.model)
-  const resumeTaskId = textOf(body?.task_id ?? body?.taskId ?? body?.resume_task_id)
+  let resumeTaskId = textOf(body?.task_id ?? body?.taskId ?? body?.resume_task_id)
+  if (resumeTaskId === "latest") {
+    const last = lastSongTask(accountId)
+    if (!last) return errorResponse("没有可恢复的作歌任务：请先生成一首歌，或直接传 task_id", CODES.invalidRequest)
+    resumeTaskId = last.taskId
+  }
   if (!modelId && resumeTaskId) modelId = "tme-standard"
   if (!isAudioModel(modelId)) {
     return errorResponse(`model 必须是作歌模型（tme-standard / mureka_9.5 / mureka_8），收到 ${modelId || "(空)"}`, CODES.invalidRequest)
@@ -486,12 +504,14 @@ export async function handleAudioSpeech({
     if (resumeTaskId) {
       // 恢复模式：不再报价/确认/提交，只轮询既有任务并下载，避免失败后双扣。
       submitted = true
+      rememberSongTask(accountId, resumeTaskId, { model: modelId })
       song = await awaitGeneratedSong(ctx, resumeTaskId, { pollIntervalMs, maxWaitMs })
     } else {
       const confirmation = await requestSongConfirmation(ctx, input)
       submitted = true
       const taskId = await submitSongGeneration(ctx, confirmation)
       lastTaskId = taskId
+      rememberSongTask(accountId, taskId, { model: modelId })
       song = await awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs })
     }
     const upstreamAudio = await openSongAudio(ctx, song)

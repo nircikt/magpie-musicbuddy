@@ -595,6 +595,9 @@ test("契约快照: 插件关键字段没有被瘦身过滤掉", () => {
   for (const key of ["limit.context", "toolcall", "auth.options", "X-Magpie-Sign-In", "cardActions", "checkin"]) {
     assert.ok(txt.includes(key), `契约快照缺 ${key}`)
   }
+  for (const section of ["providers and models", "one provider's hooks", "usage", "card actions", "check-in"]) {
+    assert.ok(txt.includes(`// ---- ${section}`), `契约快照缺章节 ${section}`)
+  }
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────
@@ -1509,7 +1512,7 @@ test("契约: 重登后清掉该账号的旧 thread 与缓存", async () => {
   }
 })
 
-test("契约: 没有 sessionID 时按首条消息分会话（同类连续、异类不串）", async () => {
+test("契约: 没有 sessionID 时首轮使用随机 nonce，相同开场白也不共用 thread", async () => {
   const p = await MusicBuddyPlugin({})
   const origFetch = globalThis.fetch
   let created = 0
@@ -1532,22 +1535,22 @@ test("契约: 没有 sessionID 时按首条消息分会话（同类连续、异�
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "m", messages: [{ role: "user", content: first }] }),
     })
-    // 同一对话的两轮（首条消息相同）⇒ 复用同一 thread
+    // 只有首条用户消息，无法区分两个对话 ⇒ 首轮随机 nonce，各自建 thread
     await go("帮我写一段歌词")
     await go("帮我写一段歌词")
-    assert.equal(created, 1, `同一对话应复用，实际建了 ${created} 个`)
-    assert.equal(threadCache.size, 1)
-
-    // 另一个对话（首条消息不同）⇒ 必须另建，不能串
-    await go("今天天气怎么样")
-    assert.equal(created, 2, `不同对话必须分开，实际建了 ${created} 个`)
+    assert.equal(created, 2, `首轮同开场白必须分开，实际建了 ${created} 个`)
     assert.equal(threadCache.size, 2)
+
+    // 另一个不同的首条消息 ⇒ 仍必须另建
+    await go("今天天气怎么样")
+    assert.equal(created, 3, `不同对话必须分开，实际建了 ${created} 个`)
+    assert.equal(threadCache.size, 3)
   } finally {
     globalThis.fetch = origFetch
   }
 })
 
-test("契约: 无 sessionID 时首轮 legacy thread 在第二轮迁移，相同开场白不永久串会话", async () => {
+test("契约: 无 sessionID 时第二轮按首条 assistant 分 thread，第三轮稳定复用", async () => {
   const p = await MusicBuddyPlugin({})
   const origFetch = globalThis.fetch
   let created = 0
@@ -1571,19 +1574,19 @@ test("契约: 无 sessionID 时首轮 legacy thread 在第二轮迁移，相同�
     })
     await go([{ role: "user", content: "同一句开场白" }])
     assert.equal(created, 1)
-    // 第二轮拿到首条 assistant 后，legacy thread 必须迁移而不是新建
+    // 第二轮拿到首条 assistant 后，用新指纹建干净 thread（首轮 nonce 无法迁移）
     await go([{ role: "user", content: "同一句开场白" }, { role: "assistant", content: "答案 A" }])
-    assert.equal(created, 1, "同一对话第二轮应复用首轮 legacy thread")
+    assert.equal(created, 2, "第二轮应新建干净 thread 并回放历史")
     // 同开场白但首条 assistant 不同 ⇒ 必须分开
     await go([{ role: "user", content: "同一句开场白" }, { role: "assistant", content: "答案 B" }])
-    assert.equal(created, 2, "不同首条回答必须分开，不能永久共用同一 thread")
+    assert.equal(created, 3, "不同首条回答必须分开，不能永久共用同一 thread")
     // A 的第三轮仍命中 A（不因 B 另建而失忆）
     await go([
       { role: "user", content: "同一句开场白" },
       { role: "assistant", content: "答案 A" },
       { role: "user", content: "继续 A" },
     ])
-    assert.equal(created, 2, "A 的后续轮不得新建")
+    assert.equal(created, 3, "A 的后续轮不得新建")
   } finally {
     globalThis.fetch = origFetch
     _internal.threadCache.clear()
