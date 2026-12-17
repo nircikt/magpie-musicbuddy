@@ -56,4 +56,5 @@ If a generation succeeded but audio download failed, resume without re-charging:
 Development: `node --test "test*.mjs"` and `node scripts/check.mjs`. Protocol details and maintenance constraints are in `AGENTS.md`; release history is in `CHANGELOG.md`.
 
 Real bridge smoke against a running Magpie gateway: `npm run e2e:bridge` (`MAGPIE_URL`, `MAGPIE_MODEL` optional).
+CI-safe bridge smoke with a mock upstream: `npm run e2e:mock`.
 Install/update through Magpie and restart the host if needed: `npm run install:magpie`.

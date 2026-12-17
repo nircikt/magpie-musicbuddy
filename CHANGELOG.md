@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0 — CI mock E2E 与最终收敛
+
+- 新增 `npm run e2e:mock`：不依赖 Magpie/真实上游，用 mock 网关驱动插件完成 tool_calls → 执行 → 回灌 → 最终答复，可在 CI 跑。
+- `e2e:bridge` 流式模式解析 usage，输出 `prompt_tokens`，便于后续 token 预算对比。
+- README 补 mock E2E 与 `install:magpie` 说明。
+- 回归 587 例；`check.mjs`/`contract-diff` 全绿。
+
 ## 0.3.9 — 首轮去重、作歌恢复入口与按需重启
 
 - 无 session/会话头提示时，首轮 conversationKey 改为随机 nonce，相同开场白彻底不再共用 thread；第二轮按首条 assistant 指纹新建并回放历史，第三轮起稳定复用。
