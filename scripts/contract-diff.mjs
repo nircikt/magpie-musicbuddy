@@ -8,7 +8,7 @@
 // 而插件不会因此报错 —— 只会静默少一块能力（比如 limit.context 改名后窗口就传不出去）。
 // 没有这个脚本，只能等用户报「模型上下文显示 0」才发现。
 import { execFileSync } from "node:child_process"
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs"
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from "node:fs"
 import { join, dirname } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -52,12 +52,41 @@ if (!EXE || !existsSync(EXE)) {
 
 let raw
 const FULL = join(root, "scripts", "magpie-plugin-contract-full.txt")
+/** Python 3 候选：显式 PYTHON > PATH 启动器 > Windows 常见安装目录（含 D 盘）。
+ *  商店版 python 别名在 PATH 里但运行时直接报错，必须继续尝试后面的真实解释器。 */
+function pythonCandidates() {
+  const out = []
+  if (process.env.PYTHON) out.push(process.env.PYTHON)
+  out.push("python", "python3", "py")
+  if (process.platform === "win32") {
+    const roots = [
+      "D:\\", "C:\\",
+      process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "Programs", "Python") : "",
+      process.env.ProgramFiles || "",
+    ].filter(Boolean)
+    for (const root of roots) {
+      let names = []
+      try { names = readdirSync(root) } catch { continue }
+      for (const name of names) {
+        if (!/^Python\d+/i.test(name)) continue
+        const p = join(root, name, "python.exe")
+        if (existsSync(p)) out.push(p)
+      }
+      const direct = join(root, "python.exe")
+      if (existsSync(direct)) out.push(direct)
+    }
+  }
+  return [...new Set(out)]
+}
 try {
-  // Windows 商店版 python 只是个别名（运行时什么都不输出），退到 python3 / py
   let lastErr = null
-  for (const cmd of ["python", "python3", "py"]) {
+  for (const cmd of pythonCandidates()) {
     try {
-      execFileSync(cmd, [PY, EXE], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 })
+      execFileSync(cmd, [PY, EXE], {
+        encoding: "utf8",
+        maxBuffer: 128 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "ignore"],
+      })
       lastErr = null
       break
     } catch (e) { lastErr = e }
