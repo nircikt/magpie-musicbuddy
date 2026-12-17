@@ -1165,6 +1165,29 @@ test("code8: 任务完成但音频响应为空 ⇒ 409 不可重试", async () =
   assert.match((await res.json()).error.message, /音频响应为空|请勿自动重试/)
 })
 
+test("code8: 带 task_id 恢复作歌任务 ⇒ 跳过报价/提交，直接轮询并下载", async () => {
+  const mp3 = new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+  let chats = 0
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th-resume" } })
+    if (u.endsWith("/api/agui/chat")) { chats++; throw new Error("恢复模式不应调用 chat") }
+    if (u.endsWith("/api/agui/generation-status")) {
+      return json({ code: "0", data: { generation_task: { task_status: "COMPLETED", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/s1.mp3" }] } } })
+    }
+    if (u.includes("cdn.example")) return new Response(mp3, { status: 200, headers: { "content-type": "audio/mpeg" } })
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({
+    token: "t", accountId: "1",
+    body: { model: "mureka_9.5", input: "", task_id: "task-resume-1" },
+    fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("content-type"), "audio/mpeg")
+  assert.equal(chats, 0)
+})
+
 test("code8: 轮询期间用户取消 ⇒ 499 且不再继续轮询（cancel 传播回归锁）", async () => {
   const ac = new AbortController()
   let polls = 0

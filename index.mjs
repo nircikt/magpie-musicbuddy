@@ -25,12 +25,12 @@ import {
   verifyToken, parseMb, MISSING_ACCOUNT_RE,
 } from "./src/credential.mjs"
 import {
-  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage, historyTranscript
+  loadModels, createSession, openaiToAgui, translateAguiStream, translateAguiJson, flattenContent, peekAguiStream, isReminderMessage, historyTranscript, modelCandidates
 } from "./src/agui.mjs"
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage, guardReadOnlyWaf } from "./src/waf.mjs"
 import { readBodyBounded, readTextBounded } from "./src/body.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, selectPromptTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
@@ -182,6 +182,10 @@ const USAGE_FAIL_MS = 5_000
 const usageCache = (globalThis.__mbUsageCache ??= new Map())   // key -> { at, ttl, value } | { pending }
 const dailyCache = (globalThis.__mbDailyCache ??= new Map())   // key -> { at, value }  今日消耗（翻页取，比余额贵）
 const DAILY_TTL_MS = 60_000
+const planCache = (globalThis.__mbPlanCache ??= new Map())     // 会员名（user/info）
+const expCache = (globalThis.__mbExpCache ??= new Map())       // 即将过期积分
+const PLAN_TTL_MS = 60_000
+const EXP_TTL_MS = 60_000
 
 // 重登代际（第七轮）：accountId -> 代数，forgetAccount/refresh 时 +1。
 // 纠偏重试这类**没有 pending 登记**的异步写回，无法用「pending 仍是登记的那个」做守卫，
@@ -249,6 +253,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // 按账号前缀全清 —— 只删当前代会把旧 token 的余额/消耗永久留下（无淘汰、内存累积）。
     for (const k of [...usageCache.keys()]) if (k === acc || k.startsWith(`${acc}|`)) usageCache.delete(k)
     for (const k of [...dailyCache.keys()]) if (k === `daily|${acc}` || k.startsWith(`daily|${acc}|`)) dailyCache.delete(k)
+    for (const k of [...planCache.keys()]) if (k.startsWith(`${acc}|`)) planCache.delete(k)
+    for (const k of [...expCache.keys()]) if (k.startsWith(`${acc}|`)) expCache.delete(k)
   }
 
   const persist = async (record) => {
@@ -403,6 +409,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // P1：本地指令路由需要工具自己的参数键（宿主 read 要 file_path，不是 path）。
     // normalizeClientTools 每项带 props；parseActions 仍吃纯字符串数组，单独映射。
     const normTools = bridgeOn ? normalizeClientTools(clientTools) : []
+    const promptTools = bridgeOn ? selectPromptTools(normTools, parsed.messages) : []
     const toolNames = normTools.map((t) => t.name)
     // 0.2.15 P1：桥路径也要按宿主 schema 重映射参数键（模型猜 path，宿主 read 要 file_path）
     const toolIndex = new Map(normTools.map((t) => [t.name, t.props]))
@@ -486,11 +493,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     // 0.2.37：桥接会在用户消息尾部追加身份块 + 工具 note（最多约 4K 字符）。
     // 回放历史前必须先把这部分预算留出来 —— 否则历史占满头部，末尾的当前
     // 用户消息会被 capForUpstream（保头截断）整段切掉，模型看不到当前问题。
-    const bridgeNote = bridgeOn ? bridgeUserNote(clientTools) : ""
+    const bridgeNote = bridgeOn ? bridgeUserNote(promptTools) : ""
     const bridgeIdentity = bridgeOn ? bridgeIdentityNote() : ""
     const bridgeReAnchor = bridgeOn ? `（提醒：你的身份是${IDENTITY_LINE}）` : ""
     const bridgeReserve = bridgeOn ? bridgeNote.length + bridgeIdentity.length + bridgeReAnchor.length + 6 : 0
-    const aguiBody = openaiToAgui(parsed, threadId, model, { reserveChars: bridgeReserve })
+    const aguiBody = openaiToAgui(parsed, threadId, model, {
+      reserveChars: bridgeReserve,
+      replayMaxChars: freshThread ? CONTEXT_REPLAY_MAX_CHARS : 3000,
+    })
 
     // 本地工具桥：客户端带了真实工具（DSH agent 模式）时启用。
     // 上游忽略客户端 tools ⇒ 把工具清单写进 system_prompt，约定文本动作格式，
@@ -509,7 +519,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       )
       // 0.2.37：桥段按剩余预算单独截断（规则块在清单前，截断只切清单尾部）。
       // 旧版对整体保头截断，长清单下规则段与尾部工具行整段消失。
-      const bridgeSection = bridgeSystemSection(clientTools, {
+      const bridgeSection = bridgeSystemSection(promptTools, {
         maxChars: MAX_FORWARDED_SYSTEM_CHARS - identityTakeover.length - clientSystem.length - 4,
       })
       aguiBody.state.system_prompt = capForUpstream(
@@ -579,7 +589,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const sep = "\n\n【当前消息】\n"
         const replayBudget = Math.max(0, MAX_FORWARDED_USER_CHARS - bodyText.length - tail.length - header.length - sep.length - 60)
         // 只回放原问题及其之前的历史；当前工具结果已在 bodyText 里，不能重复。
-        const transcript = historyTranscript(msgs, Math.max(0, lastUserIdx + 1), Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
+        const transcript = historyTranscript(msgs, Math.max(0, lastUserIdx + 1), Math.min(freshThread ? CONTEXT_REPLAY_MAX_CHARS : 3000, replayBudget))
         if (transcript) bodyText = header + transcript + sep + bodyText
         aguiBody.messages = [{
           id: `toolturn_${Date.now()}`,
@@ -1345,34 +1355,51 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
           // 即将过期（只读 GET，失败就跳过这条窗口，不影响主卡片）。
           // 实测形状：data.{windowDays, totalExpiringPoints}（windowDays=31）。
-          try {
-            const er = await upstreamFetch(`${API_BASE}${P_POINTS_EXPIRATIONS}`, {
-              headers: mbHeaders(creds.token, creds.accountId),
-              signal: AbortSignal.any([work.signal, AbortSignal.timeout(8_000)]),
-            })
-            if (await guardReadOnlyWaf(er) > 0) throw new Error("waf-skip") // 记冷却，跳过过期窗口
-            const ed = await parseMb(er)
-            const exp = num(ed?.doc?.data?.totalExpiringPoints)
-            const days = num(ed?.doc?.data?.windowDays)
-            if (ed.ok && Number.isFinite(exp) && exp > 0) {
-              windows.push({
-                name: "即将过期",
-                balance: exp,
-                unit: "积分",
-                display: days > 0 ? `${days} 天内过期 ${exp}` : `即将过期 ${exp}`,
+          let exp = !asked ? expCache.get(uKey) : null
+          if (!exp || Date.now() - exp.at > EXP_TTL_MS) {
+            try {
+              const er = await upstreamFetch(`${API_BASE}${P_POINTS_EXPIRATIONS}`, {
+                headers: mbHeaders(creds.token, creds.accountId),
+                signal: AbortSignal.any([work.signal, AbortSignal.timeout(8_000)]),
               })
-            }
-          } catch { /* 过期信息是锦上添花，读不到不报错 */ }
+              if (await guardReadOnlyWaf(er) > 0) throw new Error("waf-skip") // 记冷却，跳过过期窗口
+              const ed = await parseMb(er)
+              const points = num(ed?.doc?.data?.totalExpiringPoints)
+              const days = num(ed?.doc?.data?.windowDays)
+              if (ed.ok && Number.isFinite(points) && points > 0) {
+                exp = { at: Date.now(), points, days }
+                expCache.set(uKey, exp)
+              } else exp = null
+            } catch { /* 过期信息是锦上添花，读不到不报错 */ }
+          }
+          if (exp?.points > 0) {
+            windows.push({
+              name: "即将过期",
+              balance: exp.points,
+              unit: "积分",
+              display: exp.days > 0 ? `${exp.days} 天内过期 ${exp.points}` : `即将过期 ${exp.points}`,
+            })
+          }
 
           // 0.2.45：邀请进度不再在 usage 里读。宿主契约的 usage 返回字段只有
           // {plan,user,until,renew,balance,error,windows[],resets,signIn,actions}（contract.md:92），
           // 宿主二进制里 `quotaHint` 0 命中 —— 旧版每次 usage 白打一次 /referral/overview，
           // 结果两处都不显示。邀请数据仍由 referral-claim 按钮按需读取，能力没丢。
 
-          const plan = await planOf(creds, work.signal)
+          let plan = !asked ? planCache.get(uKey) : null
+          if (!plan || Date.now() - plan.at > PLAN_TTL_MS) {
+            plan = null
+            const value = await planOf(creds, work.signal)
+            if (!work.signal.aborted) {
+              plan = { at: Date.now(), value }
+              planCache.set(uKey, plan)
+            } else {
+              plan = { at: 0, value }
+            }
+          }
           if (work.signal.aborted) return { error: "额度读取已取消", windows: [], signIn: "kept" }
           const out = {
-            plan,
+            plan: plan.value,
             user: creds.displayName || creds.uid,
             // 成功读取省略 signIn：宿主靠干净读取清除 lapsed 标记。
             // 顶层 balance 只认字符串
@@ -1600,7 +1627,7 @@ async function planOf(creds, signal) {
 }
 
 export const _internal = {
-  PROVIDER, credsOf, recordOf, successOf, errorResponse, snapshotModels,
+  PROVIDER, credsOf, recordOf, successOf, errorResponse, snapshotModels, modelCandidates,
   openaiToAgui, threadCache, threadGet, threadSet, THREAD_MOST, verifyToken, CODES, codeOfStatus,
   BRIDGE_PEEK_CHARS, peekAguiStream,
 }

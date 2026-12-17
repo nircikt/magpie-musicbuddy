@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { routeLocalAction } from "./src/localactions.mjs"
-import { normalizeClientTools, parseActions, bridgeSystemSection, bridgeUserNote } from "./src/toolbridge.mjs"
+import { normalizeClientTools, selectPromptTools, parseActions, bridgeSystemSection, bridgeUserNote } from "./src/toolbridge.mjs"
 import { historyTranscript, openaiToAgui } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 
@@ -84,6 +84,20 @@ test("r9: namespaced core tools survive a long catalog and browser guidance surv
   assert.match(section, /new_tab/)
   assert.ok(section.length <= 3000)
   assert.match(bridgeUserNote(tools), /GitHub/)
+})
+
+test("r9: prompt tool selection keeps intent tools and stays bounded", () => {
+  const tools = [
+    ...Array.from({ length: 100 }, (_, index) => tool(`filler_${index}`, ["value"])),
+    ...fileTools,
+    tool("mcp__browser-use__browser_exec", ["code"]),
+    tool("pwsh", ["command"]),
+  ]
+  const normalized = normalizeClientTools(tools, { maxTools: 1000 })
+  const selected = selectPromptTools(normalized, user("读一下 D:\\notes\\a.txt"), { maxTools: 24 })
+  assert.ok(selected.length <= 24)
+  assert.ok(selected.some((t) => t.name.includes("file_read")), "读意图必须保留读工具")
+  assert.ok(selected.some((t) => t.name === "pwsh"), "核心 shell 工具仍保留")
 })
 
 test("r9: cached threads replay prior tool arguments and results on follow-up", () => {

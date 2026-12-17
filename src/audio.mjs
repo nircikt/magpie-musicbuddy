@@ -461,12 +461,14 @@ export async function handleAudioSpeech({
 } = {}) {
   if (!token) return errorResponse("未登录：先在 magpie 里登录 MusicBuddy", CODES.signInRequired, { signIn: "expired" })
   if (!accountId) return errorResponse("缺 X-Account-Id：请用「浏览器登录」重新导入（同时抓 token 和 accountId）", CODES.missingAccount)
-  const modelId = textOf(body?.model)
+  let modelId = textOf(body?.model)
+  const resumeTaskId = textOf(body?.task_id ?? body?.taskId ?? body?.resume_task_id)
+  if (!modelId && resumeTaskId) modelId = "tme-standard"
   if (!isAudioModel(modelId)) {
     return errorResponse(`model 必须是作歌模型（tme-standard / mureka_9.5 / mureka_8），收到 ${modelId || "(空)"}`, CODES.invalidRequest)
   }
   const input = textOf(body?.input)
-  if (!input) return errorResponse("input 不能为空：写一段歌曲描述", CODES.invalidRequest)
+  if (!resumeTaskId && !input) return errorResponse("input 不能为空：写一段歌曲描述", CODES.invalidRequest)
   const cooling = wafCooldownRemaining()
   if (cooling > 0) {
     return errorResponse(wafMessage(cooling), CODES.rateLimited, {
@@ -476,13 +478,22 @@ export async function handleAudioSpeech({
   // 拿到确认卡后就会进入“可能已冻结扣费”的阶段。从这里开始，除用户取消外，
   // 任何失败都必须返回不可重试的 409，绝不能把 429/5xx 交回宿主重跑整条生成链。
   let submitted = false
+  let lastTaskId = resumeTaskId
   try {
     const threadId = await createSession(token, {}, accountId, fetchImpl, signal)
     const ctx = { token, accountId, threadId, modelId, signal, fetchImpl }
-    const confirmation = await requestSongConfirmation(ctx, input)
-    submitted = true
-    const taskId = await submitSongGeneration(ctx, confirmation)
-    const song = await awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs })
+    let song
+    if (resumeTaskId) {
+      // 恢复模式：不再报价/确认/提交，只轮询既有任务并下载，避免失败后双扣。
+      submitted = true
+      song = await awaitGeneratedSong(ctx, resumeTaskId, { pollIntervalMs, maxWaitMs })
+    } else {
+      const confirmation = await requestSongConfirmation(ctx, input)
+      submitted = true
+      const taskId = await submitSongGeneration(ctx, confirmation)
+      lastTaskId = taskId
+      song = await awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs })
+    }
     const upstreamAudio = await openSongAudio(ctx, song)
     // 头探测挂死保护在 peekAudioStream 内部（10s 读不到前 12 字节即超时并取消上游）
     const { mime, stream } = await peekAudioStream(upstreamAudio)
@@ -506,11 +517,12 @@ export async function handleAudioSpeech({
       const suffix = /任务已创建|确认已提交|请勿/.test(msg)
         ? ""
         : "（确认已提交，任务可能已创建；请勿自动重试，可到 MusicBuddy 官网任务列表核对）"
+      const taskHint = lastTaskId ? `（task_id=${lastTaskId}；可重新调用 /v1/audio/speech 并带 task_id 继续下载）` : ""
       const known = typeof e?.code === "string" && KNOWN_CODES.has(e.code) ? e.code : null
       const code = e?.signIn === "expired" ? CODES.sessionExpired
         : known === CODES.auditBlocked || known === CODES.missingAccount ? known
         : CODES.upstreamError
-      return errorResponse(redact(msg + suffix, [token]), code, {
+      return errorResponse(redact(msg + suffix + taskHint, [token]), code, {
         status: 409,
         signIn: e?.signIn ?? "kept",
       })

@@ -124,13 +124,43 @@ export function normalizeClientTools(tools, { maxTools = DEFAULT_MAX_TOOLS, desc
     const desc = String(f?.description ?? "").replace(/\s+/g, " ").slice(0, descCap)
     const schemaProps = f?.parameters?.properties
     const props = schemaProps && typeof schemaProps === "object" && !Array.isArray(schemaProps)
-      ? Object.keys(schemaProps) : []
+      ? Object.keys(schemaProps)
+      : (Array.isArray(f?.props) ? f.props.map(String) : [])
     all.push({ name, description: desc, props })
   }
   const pinned = all.filter((t) => isPriority(t.name))
   const core = all.filter((t) => !isPriority(t.name) && isCore(t.name))
   const rest = all.filter((t) => !isPriority(t.name) && !isCore(t.name))
   return [...pinned, ...core, ...rest].slice(0, maxTools)
+}
+
+/** 按当前用户意图挑选提示词里展示的工具子集。解析仍用全量 knownNames，
+ *  所以模型若记得未展示的真实工具名仍可执行；这里只节省 system/user note 体积。 */
+export function selectPromptTools(tools, messages, { maxTools = 36 } = {}) {
+  const list = normalizeClientTools(tools, { maxTools: 1000 })
+  const last = [...(Array.isArray(messages) ? messages : [])].reverse()
+    .find((m) => m?.role === "user" && !String(m?.content ?? "").startsWith("<system-reminder"))
+  const text = typeof last?.content === "string" ? last.content : ""
+  const groups = [
+    [/读|查看|文件|目录|路径|read|cat|list|ls|glob/i, ["read", "read_file", "file_read", "list", "list_dir", "ls", "glob", "grep"]],
+    [/写|改|编辑|替换|保存|write|edit|patch|replace/i, ["write", "write_file", "file_write", "edit", "edit_file", "file_edit", "file_patch"]],
+    [/运行|执行|命令|终端|shell|pwsh|powershell|bash|run|exec/i, ["pwsh", "powershell", "shell", "shell_exec", "bash"]],
+    [/打开|网页|浏览器|页面|网址|url|browser|open|http/i, ["browser", "browser_exec", "new_tab", "open_url", "browser_navigate"]],
+    [/github|仓库|提交|推送|commit|push|pr\b/i, ["github_read", "github_write", "github_push"]],
+    [/图片|图像|视频|生图|image|video/i, ["generate_image", "generate_video", "analyze_image"]],
+  ]
+  const must = list.filter((t) => isPriority(t.name) || isCore(t.name))
+  const matched = []
+  for (const [re, suffixes] of groups) {
+    if (!re.test(text)) continue
+    for (const t of list) if (suffixes.some((s) => matchesToolName(t.name, s))) matched.push(t)
+  }
+  const seen = new Set()
+  return [...must, ...matched, ...list].filter((t) => {
+    if (seen.has(t.name)) return false
+    seen.add(t.name)
+    return true
+  }).slice(0, maxTools)
 }
 
 export function resolveToolName(name, knownNames) {

@@ -53,3 +53,4 @@ Music generation uses `/v1/audio/speech` with `tme-standard`, `mureka_9.5`, or `
 Development: `node --test "test*.mjs"` and `node scripts/check.mjs`. Protocol details and maintenance constraints are in `AGENTS.md`; release history is in `CHANGELOG.md`.
 
 Real bridge smoke against a running Magpie gateway: `npm run e2e:bridge` (`MAGPIE_URL`, `MAGPIE_MODEL` optional).
+Install/update through Magpie and restart the host if needed: `npm run install:magpie`.

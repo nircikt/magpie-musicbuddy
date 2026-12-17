@@ -2,7 +2,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
-import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent, peekAguiStream, historyTranscript, createSession } from "./src/agui.mjs"
+import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, modelCandidates, flattenContent, peekAguiStream, historyTranscript, createSession } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { chargedPointsOf, recordBilling, billingSnapshot } from "./src/agui.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
@@ -573,6 +573,28 @@ test("loadModels: 解析模型目录", async () => {
   const models = await loadModels("tok", mockFetch)
   assert.ok(models.m1)
   assert.equal(models.m1.name, "模型一")
+})
+
+test("loadModels: 未知 category 进入候选集而不是静默丢弃", async () => {
+  globalThis.__musicbuddyModelCandidates.length = 0
+  const mockFetch = async () => new Response(JSON.stringify({
+    ok: true,
+    models: [
+      { id: "m1", label: "模型一", category: "text", costMultiplier: 1 },
+      { id: "agent-x", label: "实验代理", category: "agent", costMultiplier: 1 },
+    ],
+  }), { status: 200 })
+  const models = await loadModels("tok2", mockFetch)
+  assert.ok(models.m1)
+  assert.ok(!models["agent-x"], "未知 category 不应直接暴露为聊天模型")
+  assert.deepEqual(modelCandidates().map((x) => x.id), ["agent-x"])
+})
+
+test("契约快照: 插件关键字段没有被瘦身过滤掉", () => {
+  const txt = readFileSync(new URL("./.code/contract/snapshot.txt", import.meta.url), "utf8")
+  for (const key of ["limit.context", "toolcall", "auth.options", "X-Magpie-Sign-In", "cardActions", "checkin"]) {
+    assert.ok(txt.includes(key), `契约快照缺 ${key}`)
+  }
 })
 
 // ─── 工厂契约 ───────────────────────────────────────────────────────────────

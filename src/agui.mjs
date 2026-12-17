@@ -12,7 +12,7 @@ import {
 } from "./constants.mjs"
 import { mbHeaders, parseMb, MISSING_ACCOUNT_RE } from "./credential.mjs"
 import { CODES, errorFrame, codeOfRunError, STATUS_OF, codeOfStatus, redact, fromNetworkError, EXPIRED_CODES } from "./errors.mjs"
-import { guardReadOnlyWaf, wafMessage, looksLikeWaf, noteWafHit, wafCooldownRemaining } from "./waf.mjs"
+import { wafMessage, looksLikeWaf, noteWafHit, wafCooldownRemaining } from "./waf.mjs"
 import { readBodyBounded } from "./body.mjs"
 
 
@@ -22,6 +22,12 @@ import { readBodyBounded } from "./body.mjs"
 // 各持一份模块级变量会导致账本分裂。
 const BILLING_KEY = "__musicbuddyBilling"
 const billingLedger = (globalThis[BILLING_KEY] ??= { sessions: new Map(), total: 0, runs: 0 })
+const CANDIDATE_KEY = "__musicbuddyModelCandidates"
+const modelCandidateList = (globalThis[CANDIDATE_KEY] ??= [])
+
+export function modelCandidates() {
+  return modelCandidateList.slice()
+}
 
 export function recordBilling(sessionID, chargedPoints, model) {
   if (!Number.isFinite(chargedPoints) || chargedPoints <= 0) return
@@ -140,7 +146,20 @@ export async function loadModels(token, accountId = "", fetchImpl = fetch, signa
       }
       continue
     }
-    if (!CHAT_CATEGORIES.includes(cat)) continue
+    if (!CHAT_CATEGORIES.includes(cat)) {
+      // AY：未知/实验 category 不静默丢掉，进入候选集并保留来源证据。
+      if (!modelCandidateList.some((x) => x.id === String(m.id) && x.category === cat)) {
+        modelCandidateList.push({
+          id: String(m.id),
+          category: cat,
+          label: String(m.label ?? m.id),
+          description: String(m.description ?? m.description_detail ?? ""),
+          at: Date.now(),
+        })
+        if (modelCandidateList.length > 200) modelCandidateList.shift()
+      }
+      continue
+    }
     seenCategory[m.id] = seenCategory[m.id] || []
     if (cat && !seenCategory[m.id].includes(cat)) seenCategory[m.id].push(cat)
     const cats = seenCategory[m.id]
@@ -191,15 +210,24 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
     const f = fromNetworkError(e)
     throw Object.assign(new Error(f.message), { status: f.status, code: f.code, signIn: f.signIn })
   }
-  // createSession 也可能先撞腾讯 WAF（200/501 + HTML）。不识别就会落成
-  // “创建会话失败：{}” 的 502，且不记冷却，宿主会继续重试撞墙。
-  const wms = await guardReadOnlyWaf(res)
-  if (wms > 0) {
-    throw Object.assign(new Error(wafMessage(wms)), {
-      status: 429, code: CODES.rateLimited, retryAfterMs: wms,
+  // 有界读一次，WAF 与 JSON 都在同一份正文上判断；旧版 clone + parseMb
+  // 会把同一个响应读两遍。
+  const bodyRead = await readBodyBounded(res, { idleMs: 10_000, maxBytes: 2 * 1024 * 1024 })
+  if (looksLikeWaf(bodyRead.text)) {
+    const ms = wafCooldownRemaining() || noteWafHit()
+    throw Object.assign(new Error(wafMessage(ms)), {
+      status: 429, code: CODES.rateLimited, retryAfterMs: ms,
     })
   }
-  const { doc, ok, expired, missingAccount, code } = await parseMb(res)
+  if (bodyRead.timedOut || bodyRead.truncated) {
+    throw Object.assign(new Error(bodyRead.timedOut ? "会话创建响应体读取超时" : "会话创建响应体超限"), {
+      status: bodyRead.timedOut ? 504 : 502,
+      code: bodyRead.timedOut ? CODES.upstreamTimeout : CODES.upstreamError,
+    })
+  }
+  const { doc, ok, expired, missingAccount, code } = await parseMb(
+    new Response(bodyRead.text, { status: res.status, headers: res.headers }),
+  )
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
     e.signIn = "expired"
@@ -462,7 +490,9 @@ export function openaiToAgui(body, threadId, modelId, opts = {}) {
     // 回放必须先把这部分预算留出来，否则历史会把当前消息挤出硬限（0.2.37）。
     const reserve = Number.isFinite(opts?.reserveChars) ? Math.max(0, opts.reserveChars) : 0
     const budget = Math.max(0, MAX_FORWARDED_USER_CHARS - cur.length - header.length - sep.length - 60 - reserve)
-    const transcript = historyTranscript(messages, end, Math.min(CONTEXT_REPLAY_MAX_CHARS, budget))
+    const replayMax = Number.isFinite(opts?.replayMaxChars)
+      ? Math.max(0, opts.replayMaxChars) : CONTEXT_REPLAY_MAX_CHARS
+    const transcript = historyTranscript(messages, end, Math.min(replayMax, budget))
     if (transcript) aguiMessages[0].content = header + transcript + sep + cur
   }
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.8 — 提示预算、作歌恢复与安装自动化
+
+- 工具桥按用户意图选择提示工具子集（最多 36 个），解析/执行仍保留全量工具名；缓存 thread 时历史回放上限从 6000 收到 3000，降低每轮 token。
+- 作歌支持 `task_id` 恢复：`/v1/audio/speech` 带 `task_id` 时跳过报价/确认/提交，直接轮询并下载；409 错误附带 task_id，提示可恢复下载。
+- 新增 `npm run install:magpie`：安装、等待 provider、必要时重启宿主并跑 `provider test`。
+- `npm run e2e:bridge` 支持 `E2E_STREAM=1` 流式与 `E2E_REAL=1` 模型自主工具调用（最多尝试 3 次）。
+- 会员名/即将过期积分增加 60s 缓存；`createSession` 改为单次有界读，去除 clone 双读。
+- 未知模型 category 进入候选集（最多 200 条），不再静默丢弃。
+- 新增契约快照关键字段测试；回归 583 → 587 例，`check.mjs`/`contract-diff` 全绿。
+
 ## 0.3.7 — 收尾延迟、契约瘦身与 E2E smoke
 
 - 流式/非流式 `RUN_FINISHED` 后的计费收尾窗口从 45s 缩短到 5s（`SSE_TERMINAL_DRAIN_MS`）；正文空闲看门狗仍是 45s，不影响长思考。
