@@ -54,6 +54,7 @@ function parseStream(text) {
   let content = ""
   const calls = new Map()
   let finish = null
+  let usage = null
   for (const line of text.split(/\r?\n/)) {
     if (!line.startsWith("data:")) continue
     const payload = line.slice(5).trim()
@@ -61,6 +62,7 @@ function parseStream(text) {
     let ev
     try { ev = JSON.parse(payload) } catch { continue }
     if (ev.error) throw new Error(`stream error: ${JSON.stringify(ev.error).slice(0, 500)}`)
+    if (ev.usage) usage = ev.usage
     const choice = ev.choices?.[0]
     if (!choice) continue
     if (choice.finish_reason) finish = choice.finish_reason
@@ -81,6 +83,7 @@ function parseStream(text) {
       finish_reason: finish,
       message: { role: "assistant", content: content || null, ...(tool_calls.length ? { tool_calls } : {}) },
     }],
+    ...(usage ? { usage } : {}),
   }
 }
 
