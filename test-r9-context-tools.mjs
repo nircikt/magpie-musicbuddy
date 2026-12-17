@@ -27,6 +27,15 @@ test("r9: real Magpie namespaced file tools route reads and lists", () => {
   })
 })
 
+test("r9: empty provider name/api from saved config is backfilled", async () => {
+  const p = await MusicBuddyPlugin({}, {})
+  const cfg = { provider: { musicbuddy: { name: "", api: "", npm: "", models: {} } } }
+  p.config(cfg)
+  assert.equal(cfg.provider.musicbuddy.name, "MusicBuddy")
+  assert.equal(cfg.provider.musicbuddy.api, "https://www.musicbuddy.cn/openapi/musicbuddy/api")
+  assert.equal(cfg.provider.musicbuddy.npm, "@ai-sdk/openai-compatible")
+})
+
 test("r9: explicit writes and edits use the host schema without inventing keys", () => {
   const tools = normalizeClientTools(fileTools)
   assert.deepEqual(routeLocalAction(user('写入 D:\\notes\\a.txt 内容为 "hello"'), tools), {

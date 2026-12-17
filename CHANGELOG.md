@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.4 — 空 provider 配置回填
+
+- 修复 magpie 重装/升级后把 provider `name`/`api`/`npm` 写成空串时，`config` 用 `??` 不回填、provider 以空名字注册而不可见的问题；空串现在按未配置处理。
+- 回归 580 → 581 例；`scripts/check.mjs` 全绿。
+
 ## 0.3.3 — 流式探测、格式纠偏与标记尾部缓冲
 
 - `peekAguiStream` 同时统计 `TEXT_MESSAGE_CHUNK`，CHUNK-only 流不再延迟首字节或在长流里漏掉动作信号。

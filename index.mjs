@@ -853,9 +853,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // 同名键是 undefined，默认值就被抹掉 —— 卡片会变成空的。
       cfg.provider[PROVIDER] = {
         ...was,
-        name: was.name ?? PROVIDER_NAME,
-        npm: was.npm ?? "@ai-sdk/openai-compatible",
-        api: was.api ?? `${API_BASE}/api`,
+        // 空串也视为未配置：magpie 升级/重装后可能把 name/api 写成空串，
+        // `??` 不会回填，provider 会以空名字注册而不可见。
+        name: was.name || PROVIDER_NAME,
+        npm: was.npm || "@ai-sdk/openai-compatible",
+        api: was.api || `${API_BASE}/api`,
         // 模型取并集：用户写的覆盖我们的；宿主的 disabled 由它自己处理
         models: { ...snapshotModels(), ...(was.models ?? {}) },
       }
