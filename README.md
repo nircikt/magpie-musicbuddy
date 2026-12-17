@@ -5,7 +5,7 @@ MusicBuddy provider plugin for magpie. Text chat, music generation, and a client
 Install:
 
 ```powershell
-magpie plugin add github:nircikt/magpie-musicbuddy#44d1fbd2c3e3cccee4ac97eac61c46ddd97f0455
+magpie plugin add github:nircikt/magpie-musicbuddy#0bef1252160ee39b9749ea4233b21293532158bb
 magpie plugin login musicbuddy
 magpie provider on musicbuddy
 ```
