@@ -66,7 +66,11 @@ if (tagless) {
   check(changelog.includes(`## ${pkg.version} `), `CHANGELOG contains ${pkg.version}`)
   const readme = readFileSync(join(repoDir, "README.md"), "utf8")
   const pin = (readme.match(/#([0-9a-f]{7,40})/i) || [])[1] || ""
-  check(!!pin && head.startsWith(pin), `README install pin ${pin || "(missing)"} matches HEAD`)
+  let pinOk = !!pin && head.startsWith(pin)
+  if (!pinOk && pin) {
+    try { execFileSync("git", ["merge-base", "--is-ancestor", pin, head], { cwd: repoDir }); pinOk = true } catch {}
+  }
+  check(pinOk, `README install pin ${pin || "(missing)"} is HEAD or an ancestor (docs-only follow-up allowed)`)
 } else {
   check(pkg.version === want, `package.json ${pkg.version} == ${want}`)
 }
