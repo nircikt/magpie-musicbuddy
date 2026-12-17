@@ -2070,6 +2070,8 @@ test("动作解析: 完整 <tool_call> / DSML / 纯文本 invoke 都能归一成
   assert.ok(TB.hasToolMarkup(dsml))
   assert.ok(!TB.hasToolMarkup("说明 invoke name=\"read\" 这种写法"))
   assert.ok(!TB.hasToolMarkup("普通回答 <b>不是工具</b>"))
+  assert.ok(TB.looksLikeToolIntent('{"tool":"read","args":{BROKEN}}'))
+  assert.ok(!TB.looksLikeToolIntent("普通回答：今天天气不错"))
 })
 
 test("动作解析: 示例/请勿执行标记、DSML 自闭合参数与空参数不执行", () => {

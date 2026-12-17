@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.6 — 裸畸形动作、桥规则预算与契约基线
+
+- 工具桥新增 `looksLikeToolIntent`：裸 JSON/半截 JSON 看起来像动作但解析失败时，同样回灌格式纠偏，不再把原始 JSON 当最终答复。
+- 工具桥 system prompt 为规则/清单保留最小预算（1600 字符），客户端 system 再长也不会把“只输出动作 JSON”的规则整段截掉。
+- 无 session 头时额外读取 `x-dsh-session-id` / `x-conversation-id` 等客户端会话头作为 conversationKey 提示，进一步降低同开场白撞 thread。
+- `verify-release --sha` 增加“当前版本必须大于上一提交版本”的检查；契约基线更新到 magpie 0.1.6649（8643 行）并随包分发。
+- `contract-diff` 自动发现本机 Python 3（`PYTHON`、PATH、`D:\Python*` 等），不再依赖 `py` 启动器。
+- 回归 583 例；`scripts/check.mjs` 全绿。
+
 ## 0.3.5 — 会话键迁移、额度共享取消与真实工具桥验收
 
 - 无 `x-musicbuddy-session-id` 时，conversationKey 从 32 位首条消息哈希升级为 SHA-256；首轮 legacy thread 在拿到首条 assistant 后迁移到「首条用户 + 首条回答」键，相同开场白不再永久共用同一上游 thread。

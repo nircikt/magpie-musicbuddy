@@ -561,6 +561,24 @@ export function hasToolMarkup(text) {
     || (/invoke\s+name=/i.test(s) && /parameter\s+name=/i.test(s))
 }
 
+/** 看起来像工具动作、但没有被 parseActions 解析出来（裸 JSON / 半截 JSON）。
+ *  用于桥接模式的“解析失败也要纠偏”闸门，避免原始 JSON 当最终答复。 */
+export function looksLikeToolIntent(text) {
+  const s = String(text ?? "").trim()
+  if (!s) return false
+  if (/^\{\s*"(?:tool|name)"\s*:/i.test(s)) return true
+  if (s.startsWith("{")) {
+    try {
+      const o = JSON.parse(s)
+      return !!(o && typeof o === "object" && !Array.isArray(o)
+        && (o.tool != null || o.name != null || o.args != null || o.arguments != null))
+    } catch {
+      return /"(?:tool|args|arguments)"\s*:/i.test(s)
+    }
+  }
+  return false
+}
+
 const nowSec = () => Math.floor(Date.now() / 1000)
 
 /** 动作（单个或数组）→ 标准 OpenAI tool_calls 非流式响应（宿主自己执行工具） */

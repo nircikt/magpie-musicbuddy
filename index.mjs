@@ -30,7 +30,7 @@ import {
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage, guardReadOnlyWaf } from "./src/waf.mjs"
 import { readBodyBounded, readTextBounded } from "./src/body.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, hasToolMarkup, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
@@ -54,6 +54,8 @@ const LOGIN_TIMEOUT_MS = 5 * 60_000
 // 窗口内有动作 ⇒ 照旧聚合走 tool_calls；没有 ⇒ 真流式透传（首字节不再等全轮）。
 // 窗口之后才出现的动作按普通正文走 —— 宁可漏判不可错判（与本地路由同哲学）。
 const BRIDGE_PEEK_CHARS = 400
+// 无论客户端 system prompt 多长，都给工具桥规则/清单保留的最小预算。
+const BRIDGE_SYSTEM_MIN = 1600
 
 // 站点账号行显示「并发 8」，这是上游给这个账号的事实额度
 const MAX_CONCURRENCY = 8
@@ -364,6 +366,11 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
     // 会话兜底键：优先客户端会话提示；否则首轮用首条用户消息，第二轮起加入
     // 首条 assistant 指纹，显著降低「同一句开场白」跨对话撞 thread 的概率。
+    const headerHint = rawHeaders?.get?.("x-dsh-conversation-id")
+      || rawHeaders?.get?.("x-dsh-session-id")
+      || rawHeaders?.get?.("x-conversation-id")
+      || rawHeaders?.get?.("x-session-id")
+      || ""
     const { conversationKey, legacyConversationKey } = (() => {
       const msgs = Array.isArray(parsed.messages) ? parsed.messages : []
       const firstUserIdx = msgs.findIndex((m) => m?.role === "user" && !isReminderMessage(m))
@@ -372,8 +379,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 32)
       const userText = flattenContent(firstUser.content).trim()
       const hint = String(
-        parsed.session_id ?? parsed.sessionId ?? parsed.conversation_id ?? parsed.conversationId
-        ?? parsed.user ?? parsed.metadata?.session_id ?? parsed.metadata?.conversation_id ?? "",
+        headerHint || parsed.session_id || parsed.sessionId || parsed.conversation_id || parsed.conversationId
+        || parsed.user || parsed.metadata?.session_id || parsed.metadata?.conversation_id || "",
       )
       const base = `${hint}\u0000${userText}`
       const firstAssistant = msgs.slice(firstUserIdx + 1).find((m) => m?.role === "assistant")
@@ -493,11 +500,17 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       // 身份锚定放 system_prompt 最开头（正向声明，不用否定式——否定会强化旧人设）：
       // 服务端自注入 ~26K token 的 MusicBuddy 平台人设（2026-12-09 实测三轮否定式措辞无效）。
       const identityTakeover = `# 你的身份：${IDENTITY_LINE}用户需要音乐创作相关帮助时，再使用你的音乐能力。`
-      const clientSystem = aguiBody.state.system_prompt ?? ""
+      const rawClientSystem = aguiBody.state.system_prompt ?? ""
+      // 先给桥规则留固定最小预算，再截客户端 system；否则 12K 系统提示会把
+      // 尾部的“只输出动作 JSON”规则整段截掉。
+      const clientSystem = capForUpstream(
+        rawClientSystem,
+        Math.max(0, MAX_FORWARDED_SYSTEM_CHARS - identityTakeover.length - BRIDGE_SYSTEM_MIN - 4),
+      )
       // 0.2.37：桥段按剩余预算单独截断（规则块在清单前，截断只切清单尾部）。
       // 旧版对整体保头截断，长清单下规则段与尾部工具行整段消失。
       const bridgeSection = bridgeSystemSection(clientTools, {
-        maxChars: MAX_FORWARDED_SYSTEM_CHARS - identityTakeover.length - clientSystem.length - 2,
+        maxChars: MAX_FORWARDED_SYSTEM_CHARS - identityTakeover.length - clientSystem.length - 4,
       })
       aguiBody.state.system_prompt = capForUpstream(
         `${identityTakeover}\n\n${clientSystem}\n\n${bridgeSection}`.trim(),
@@ -768,7 +781,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       }
       // AZ4/AZ5：出现完整工具标记但解析失败时，绝不把原始标记当最终答复透给用户。
       // 先按同一 thread 回灌一次格式纠偏；仍无法解析再明确报错。
-      if (hasToolMarkup(content)) {
+      if (hasToolMarkup(content) || looksLikeToolIntent(content)) {
         log("本地工具桥：检测到无法解析的工具调用标记，回灌格式纠偏", "warn")
         try {
           const correction = [
@@ -806,7 +819,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             log(`本地工具桥：纠偏后请求执行 ${actions2.map((a) => a.tool).join(", ")}`, "info")
             return wantStream ? toolCallSseResponse({ model, action: actions2, usage: doc2?.usage }) : toolCallJsonResponse({ model, action: actions2, usage: doc2?.usage })
           }
-          if (hasToolMarkup(content2) || !content2.trim()) {
+          if (hasToolMarkup(content2) || looksLikeToolIntent(content2) || !content2.trim()) {
             return errorResponse(
               "上游连续返回无法解析的工具调用格式（<tool_call>/DSML/invoke）。请重试；若持续出现，请把原始提示词反馈给插件维护者。",
               CODES.upstreamError,

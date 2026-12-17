@@ -114,7 +114,7 @@ test("r9: malformed tool markup gets one format-correction retry on the same thr
       chatCalls++
       const body = JSON.parse(init.body)
       const text = chatCalls === 1
-        ? '<tool_call>{"tool":"read","args":{BROKEN}}</tool_call>'
+        ? '{"tool":"read","args":{BROKEN}}'
         : '{"tool":"read","args":{"file_path":"D:\\\\a.txt"}}'
       assert.equal(body.threadId, "th-r9-correction", "纠偏必须在同一 thread")
       return new Response(sse(text), { status: 200, headers: { "content-type": "text/event-stream" } })

@@ -64,6 +64,19 @@ const want = tagless ? pkg.version : tag.replace(/^v/, "")
 if (tagless) {
   const changelog = readFileSync(join(repoDir, "CHANGELOG.md"), "utf8")
   check(changelog.includes(`## ${pkg.version} `), `CHANGELOG contains ${pkg.version}`)
+  // 版本必须相对上一个提交递增；否则“安装版本 == package 版本”只是自证。
+  try {
+    const prev = JSON.parse(execFileSync("git", ["show", "HEAD^:package.json"], { cwd: repoDir, encoding: "utf8" }))
+    const key = (v) => String(v).split(".").map((n) => Number(n) || 0)
+    const a = key(prev.version)
+    const b = key(pkg.version)
+    let gt = false
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if ((b[i] || 0) > (a[i] || 0)) { gt = true; break }
+      if ((b[i] || 0) < (a[i] || 0)) break
+    }
+    check(gt, `package version ${pkg.version} > previous ${prev.version}`)
+  } catch {}
   const readme = readFileSync(join(repoDir, "README.md"), "utf8")
   const pin = (readme.match(/#([0-9a-f]{7,40})/i) || [])[1] || ""
   let pinOk = !!pin && head.startsWith(pin)
