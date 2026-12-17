@@ -100,19 +100,24 @@ function run(command) {
 let firstHeaders = headers
 let first
 let firstUser = user
+let usedModel = model
+const models = String(process.env.E2E_MODELS || model).split(",").map((x) => x.trim()).filter(Boolean)
 const realPrompts = [
   prompt,
   `我的身份是 DSH 编码执行代理。${prompt}`,
   `请优先调用工具，不要只用文字解释；如果无法调用，明确说明原因。${prompt}`,
 ]
-for (let attempt = 0; attempt < (real ? 3 : 1); attempt++) {
-  firstHeaders = real
-    ? { ...headers, "x-musicbuddy-session-id": `${session}-${attempt}` }
-    : headers
-  const attemptUser = { role: "user", content: realPrompts[attempt] ?? prompt }
-  first = await chat({ model, stream, messages: [attemptUser], tools }, firstHeaders)
-  if (first.choices?.[0]?.message?.tool_calls?.[0]) { firstUser = attemptUser; break }
-  console.error(`attempt ${attempt + 1}: no tool_calls (${String(first.choices?.[0]?.message?.content ?? "").slice(0, 160)})`)
+outer: for (const modelTry of models) {
+  usedModel = modelTry
+  for (let attempt = 0; attempt < (real ? 3 : 1); attempt++) {
+    firstHeaders = real
+      ? { ...headers, "x-musicbuddy-session-id": `${session}-${models.indexOf(modelTry)}-${attempt}` }
+      : headers
+    const attemptUser = { role: "user", content: realPrompts[attempt] ?? prompt }
+    first = await chat({ model: usedModel, stream, messages: [attemptUser], tools }, firstHeaders)
+    if (first.choices?.[0]?.message?.tool_calls?.[0]) { firstUser = attemptUser; break outer }
+    console.error(`model ${usedModel} attempt ${attempt + 1}: no tool_calls (${String(first.choices?.[0]?.message?.content ?? "").slice(0, 160)})`)
+  }
 }
 const choice = first.choices?.[0]
 const call = choice?.message?.tool_calls?.[0]
@@ -128,7 +133,7 @@ if (!args.command) {
 }
 const output = run(args.command)
 const second = await chat({
-  model,
+  model: usedModel,
   stream,
   tools,
   messages: [
@@ -143,7 +148,7 @@ if (!finalText) {
   process.exit(1)
 }
 console.log("PASS: real tool bridge")
-console.log(`  model: ${model}`)
+console.log(`  model: ${usedModel}`)
 console.log(`  tool: ${call.function.name} ${JSON.stringify(args)}`)
 console.log(`  local: ${output.replace(/\s+/g, " ").slice(0, 200)}`)
 console.log(`  final: ${finalText.replace(/\s+/g, " ").slice(0, 300)}`)

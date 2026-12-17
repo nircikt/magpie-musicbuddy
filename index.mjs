@@ -33,7 +33,7 @@ import { readBodyBounded, readTextBounded } from "./src/body.mjs"
 import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, selectPromptTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
-import { handleAudioSpeech, lastSongTask } from "./src/audio.mjs"
+import { handleAudioSpeech, lastSongTask, songTaskStatus } from "./src/audio.mjs"
 import { referralProgress, hotspotTopics, worksOverview, messagesDigest, toolPrices, claimReferralRewards } from "./src/insights.mjs"
 import { CODES, errorResponse, codeOfStatus, fromNetworkError, EXPIRED_CODES, redact, STATUS_OF, clampStatus } from "./src/errors.mjs"
 
@@ -1459,9 +1459,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           try { c = credsOf(await getAuth()) } catch { return { message: "读取登录态失败" } }
           const t = lastSongTask(c.accountId)
           if (!t) return { message: "还没有记录到作歌任务" }
-          return {
-            message: `最近作歌任务 task_id=${t.taskId}（${new Date(t.at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai" })}）。`
-              + ` 调用 /v1/audio/speech 并带 {"task_id":"${t.taskId}"} 或 {"task_id":"latest"} 可继续查询/下载。`,
+          try {
+            const { outcome } = await songTaskStatus({
+              token: c.token, accountId: c.accountId, taskId: t.taskId, signal, fetchImpl: upstreamFetch,
+            })
+            const resume = `调用 /v1/audio/speech 并带 {"task_id":"${t.taskId}"} 或 {"task_id":"latest"} 可继续下载。`
+            if (outcome.kind === "ready") return { message: `最近作歌任务 ${t.taskId} 已完成。${resume}` }
+            if (outcome.kind === "failed") return { message: `最近作歌任务 ${t.taskId} 失败：${outcome.message}` }
+            return { message: `最近作歌任务 ${t.taskId} 仍在生成中，稍后再点一次查询。` }
+          } catch (e) {
+            return { message: `最近作歌任务 ${t.taskId}，状态查询失败：${e?.message ?? e}` }
           }
         }
         // WAF 冷却期内不打上游：洞察/明细按钮都读上游，冷却期里点一次撞一次风控。

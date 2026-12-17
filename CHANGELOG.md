@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1 — 作歌状态查询、settled 提前收口与 CI 收敛
+
+- 作歌任务按账号持久化到临时状态文件，Magpie 重启后 `task_id:"latest"` 仍可恢复；“最近作歌任务”按钮现在会实际查询 `generation-status`，显示完成/失败/生成中。
+- `RUN_FINISHED` 后一旦收到 settled 计费真值立即收口，不再等满 terminal drain。
+- CI 显式跑全部 `test*.mjs` 和 `npm run e2e:mock`。
+- `install:magpie` 新增 `--wait [秒]`，重启宿主前可留出在途请求收尾时间。
+- `e2e:bridge` 的 `E2E_REAL` 支持 `E2E_MODELS` 多模型 fallback，并记录每次失败原因。
+- 回归 587 → 588 例；`check.mjs`/`contract-diff`/mock E2E 全绿。
+
 ## 0.4.0 — CI mock E2E 与最终收敛
 
 - 新增 `npm run e2e:mock`：不依赖 Magpie/真实上游，用 mock 网关驱动插件完成 tool_calls → 执行 → 回灌 → 最终答复，可在 CI 跑。

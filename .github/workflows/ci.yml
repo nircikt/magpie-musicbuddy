@@ -14,7 +14,9 @@ jobs:
         with:
           node-version: 24
       - name: 单测（不需登录态）
-        run: node --test test.mjs test-polish.mjs
+        run: node --test test*.mjs
+      - name: 工具桥 mock E2E（不依赖 Magpie）
+        run: node scripts/e2e-mock.mjs
       - name: 语法检查
         run: for f in index.mjs src/*.mjs scripts/*.mjs; do node --check "$f"; done
       - name: 模块可加载

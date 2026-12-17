@@ -943,6 +943,11 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             if (cp) {
               // settled 优先且不可被晚到 pending 回退；同状态取 updatedAt 更新的（记账推迟到终态）
               billing = preferBilling(billing, cp)
+              // RUN_FINISHED 后收到 settled 真值即可收口，不必再等满 terminal drain。
+              if (finished && billing?.status === "settled") {
+                settleBilling()
+                break
+              }
             }
             continue
           }
@@ -1210,7 +1215,13 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
         if (n !== null && n > 0) usedInput = n
       }
       const cp = chargedPointsOf(ev)
-      if (cp) billing = preferBilling(billing, cp)
+      if (cp) {
+        billing = preferBilling(billing, cp)
+        if (finished && billing?.status === "settled") {
+          settleBilling()
+          break
+        }
+      }
       continue
     }
     // 0.2.39：post-FIN 守卫 —— RUN_FINISHED 之后正文/错误/重复终态一律忽略（run 已成功

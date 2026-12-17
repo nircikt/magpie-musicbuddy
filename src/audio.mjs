@@ -5,6 +5,9 @@
 // 链路：建会话 → 报价轮（可能追问）→ 确认卡 tool 回执 → 取 task_id → 轮询 → 下载 mp3。
 // ⚠ 确认提交即冻结扣费（~300 积分/首），不可撤销；values 必须裁到 fields[].key，多键整单被拒。
 import { randomUUID } from "node:crypto"
+import { readFileSync, renameSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   API_BASE, P_CHAT, P_GENERATION_STATUS, P_AUDIO_CONTENT, isAudioModel,
 } from "./constants.mjs"
@@ -37,17 +40,67 @@ export const DEFAULT_MAX_WAIT_MS = 10 * 60_000
 const DEFAULT_AUDIO_MIME = "audio/mpeg"
 const AUDIO_HEAD_PROBE_BYTES = 12
 const SONG_TASK_KEY = "__mbSongTasks"
-const songTasks = (globalThis[SONG_TASK_KEY] ??= new Map())
+const SONG_TASK_FILE = process.env.MB_TASK_STATE || join(tmpdir(), "magpie-musicbuddy-tasks.json")
+
+function loadSongTasks() {
+  try {
+    const raw = JSON.parse(readFileSync(SONG_TASK_FILE, "utf8"))
+    return new Map(Object.entries(raw && typeof raw === "object" ? raw : {}))
+  } catch {
+    return new Map()
+  }
+}
+
+const songTasks = (globalThis[SONG_TASK_KEY] ??= loadSongTasks())
+
+function saveSongTasks() {
+  try {
+    const tmp = `${SONG_TASK_FILE}.tmp-${process.pid}`
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(songTasks), null, 2))
+    renameSync(tmp, SONG_TASK_FILE)
+  } catch { /* 任务缓存落盘失败不影响生成/下载 */ }
+}
 
 export function rememberSongTask(accountId, taskId, meta = {}) {
   const acc = String(accountId || "")
   const id = String(taskId || "").trim()
   if (!acc || !id) return
   songTasks.set(acc, { taskId: id, at: Date.now(), ...meta })
+  if (songTasks.size > 100) {
+    const oldest = [...songTasks.entries()].sort((a, b) => (a[1]?.at ?? 0) - (b[1]?.at ?? 0))[0]?.[0]
+    if (oldest) songTasks.delete(oldest)
+  }
+  saveSongTasks()
 }
 
 export function lastSongTask(accountId) {
   return songTasks.get(String(accountId || "")) ?? null
+}
+
+/** 查询已记录 task 的当前状态（不报价、不提交、不扣费）。 */
+export async function songTaskStatus({ token, accountId = "", taskId, fetchImpl = fetch, signal } = {}) {
+  if (!token || !accountId || !taskId) throw Object.assign(new Error("缺少账号或 task_id"), { status: 400, code: CODES.invalidRequest })
+  const threadId = await createSession(token, {}, accountId, fetchImpl, signal)
+  const res = await fetchImpl(`${API_BASE}${P_GENERATION_STATUS}`, {
+    method: "POST",
+    headers: mbHeaders(token, accountId),
+    body: JSON.stringify({ task_id: taskId, threadId, state: { model_id: "tme-standard" } }),
+    signal: withTimeout(signal, 15_000),
+  })
+  const peek = await readTextBounded(res.clone(), { idleMs: 10_000, maxBytes: PREVIEW_BYTES })
+  if (looksLikeWaf(peek)) {
+    const ms = wafCooldownRemaining() || noteWafHit()
+    throw Object.assign(new Error(wafMessage(ms)), { status: 429, retryAfter: Math.max(1, Math.ceil(ms / 1000)) })
+  }
+  const { doc, ok, expired, missingAccount, code } = await parseMb(res)
+  if (expired) throw Object.assign(new Error(`登录失效（code ${code}）`), { signIn: "expired" })
+  if (missingAccount) throw Object.assign(new Error("账号 ID 不被上游接受"), { status: 400, code: CODES.missingAccount })
+  if (!ok) throw Object.assign(new Error(`查询任务失败（code ${code}）`), { status: 502 })
+  const task = doc?.generation_task ?? doc?.data?.generation_task
+  if (!task || typeof task !== "object" || Array.isArray(task)) {
+    throw Object.assign(new Error("generation-status 没返回任务对象"), { status: 502 })
+  }
+  return { task, outcome: generationOutcome(task) }
 }
 // 追问必须中性：用户要带人声的歌，注入「纯音乐/${style}」会带偏付费需求（M7）
 const CONFIRM_FOLLOW_UPS = [

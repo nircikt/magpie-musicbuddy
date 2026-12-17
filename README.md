@@ -18,6 +18,7 @@ Music generation uses `/v1/audio/speech` with `tme-standard`, `mureka_9.5`, or `
 
 If a generation succeeded but audio download failed, resume without re-charging:
 `{"model":"mureka_9.5","task_id":"latest"}` or the exact task id from the error.
+The last task per account is remembered across Magpie restarts; the “最近作歌任务” card button queries its current status.
 
 ## 能力边界
 
@@ -57,4 +58,4 @@ Development: `node --test "test*.mjs"` and `node scripts/check.mjs`. Protocol de
 
 Real bridge smoke against a running Magpie gateway: `npm run e2e:bridge` (`MAGPIE_URL`, `MAGPIE_MODEL` optional).
 CI-safe bridge smoke with a mock upstream: `npm run e2e:mock`.
-Install/update through Magpie and restart the host if needed: `npm run install:magpie`.
+Install/update through Magpie and restart the host if needed: `npm run install:magpie` (`--wait 10` delays restart for in-flight requests).

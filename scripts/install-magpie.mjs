@@ -20,6 +20,7 @@ const value = (name) => {
 }
 const noRestart = flag("--no-restart")
 const noAdd = flag("--no-add")
+const waitSec = flag("--wait") ? (Number(value("--wait")) || 10) : 0
 const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim()
 const spec = value("--spec") || process.env.MAGPIE_SPEC || `github:nircikt/magpie-musicbuddy#${head}`
 
@@ -75,6 +76,10 @@ async function restartHost() {
   if (!st?.pid) throw new Error("magpie status 没有 pid")
   const exe = exeOfPid(st.pid)
   if (!exe) throw new Error("找不到 Magpie 可执行文件；请设置 MAGPIE_EXE")
+  if (waitSec > 0) {
+    console.log(`waiting ${waitSec}s before restart (--wait)`)
+    await sleep(waitSec * 1000)
+  }
   console.log(`restarting Magpie ${st.role || ""} pid ${st.pid}`)
   try { process.kill(st.pid) } catch {}
   await sleep(2500)

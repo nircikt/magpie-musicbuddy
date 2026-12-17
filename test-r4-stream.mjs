@@ -130,6 +130,23 @@ test("r4: pending→settled 跨态升级不受 updatedAt 影响，settled 只记
   assert.equal(billingSnapshot().runs - before.runs, 1)
 })
 
+test("r4: FIN 后收到 settled 立即收口，不等上游关闭流", async () => {
+  const frames = [
+    `data: ${JSON.stringify(CONTENT("done"))}\n\n`,
+    `data: ${JSON.stringify(FIN)}\n\n`,
+    `data: ${JSON.stringify(bill(12, "settled"))}\n\n`,
+  ].join("")
+  const stream = new ReadableStream({
+    start(c) { c.enqueue(new TextEncoder().encode(frames)) }, // 故意不 close
+  })
+  const res = translateAguiStream(new Response(stream), { model: "m", sessionID: "early-settle" })
+  const text = await Promise.race([
+    res.text(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("settled 后未及时收口")), 1000)),
+  ])
+  assert.ok(text.includes('"charged_points":12'))
+})
+
 test("r4: settled 终态不被晚到 pending 回退（哪怕 pending 的 updatedAt 更新、估价更高）", async () => {
   const before = billingSnapshot()
   const r = await aggJson([bill(7, "settled", 1), FIN, bill(999, "pending", 99)])

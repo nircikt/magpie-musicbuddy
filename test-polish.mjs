@@ -17,7 +17,7 @@ import { mbFetch, parseMb, verifyToken, MISSING_ACCOUNT_RE } from "./src/credent
 import { todayConsumption } from "./src/daily-usage.mjs"
 import * as DU from "./src/daily-usage.mjs"
 import * as INS from "./src/insights.mjs"
-import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome, lastSongTask } from "./src/audio.mjs"
+import { handleAudioSpeech, peekAudioStream, confirmationFromRender, generationOutcome, lastSongTask, songTaskStatus } from "./src/audio.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { parseActions, remapActionArgs, bridgeSystemSection, bridgeUserNote, normalizeClientTools, capabilityDenial, DENIAL_CORRECTION } from "./src/toolbridge.mjs"
 import { translateAguiStream, parseAguiSSE, openaiToAgui, billingSnapshot, translateAguiJson, chargedPointsOf, loadModels, flattenContent, createSession } from "./src/agui.mjs"
@@ -1193,6 +1193,8 @@ test("code8: 带 task_id 恢复作歌任务 ⇒ 跳过报价/提交，直接轮�
     fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
   })
   assert.equal(latest.status, 200, "task_id=latest 应恢复最近任务")
+  const status = await songTaskStatus({ token: "t", accountId: "1", taskId: "task-resume-1", fetchImpl: mock })
+  assert.equal(status.outcome.kind, "ready")
 })
 
 test("code8: 轮询期间用户取消 ⇒ 499 且不再继续轮询（cancel 传播回归锁）", async () => {
@@ -1304,6 +1306,7 @@ test("code11: FIN 后持续 CUSTOM context 帧也有非续期 drain 上限", asy
   let canceled = 0, interval
   const upstream = new Response(new ReadableStream({
     start(c) {
+      c.enqueue(c11Frame({ type: "TEXT_MESSAGE_CONTENT", delta: "ok" }))
       c.enqueue(c11Frame({ type: "RUN_FINISHED" }))
       interval = setInterval(() => c.enqueue(c11Frame({ type: "CUSTOM", name: "context_usage_updated", value: { usedInputTokens: 10 } })), 30)
     }, cancel() { clearInterval(interval); canceled++ },
@@ -1321,6 +1324,7 @@ test("code11: FIN 后 AbortError 按已成功 run 收口，settled 只记一次"
   const before = billingSnapshot()
   const upstream = new Response(new ReadableStream({
     start(c) {
+      c.enqueue(c11Frame({ type: "TEXT_MESSAGE_CONTENT", delta: "ok" }))
       c.enqueue(c11Frame({ type: "RUN_FINISHED" }))
       c.enqueue(c11Frame({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 7, status: "settled" } }))
       setTimeout(() => c.error(new DOMException("user stopped", "AbortError")), 10)
