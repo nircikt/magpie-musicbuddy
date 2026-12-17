@@ -51,3 +51,5 @@ Music generation uses `/v1/audio/speech` with `tme-standard`, `mureka_9.5`, or `
 邀请进度**不在窗口里**；邀请奖励仅由按钮手点读取/领取，不自动轮询。
 
 Development: `node --test "test*.mjs"` and `node scripts/check.mjs`. Protocol details and maintenance constraints are in `AGENTS.md`; release history is in `CHANGELOG.md`.
+
+Real bridge smoke against a running Magpie gateway: `npm run e2e:bridge` (`MAGPIE_URL`, `MAGPIE_MODEL` optional).

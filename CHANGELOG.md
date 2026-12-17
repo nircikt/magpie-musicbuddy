@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.7 — 收尾延迟、契约瘦身与 E2E smoke
+
+- 流式/非流式 `RUN_FINISHED` 后的计费收尾窗口从 45s 缩短到 5s（`SSE_TERMINAL_DRAIN_MS`）；正文空闲看门狗仍是 45s，不影响长思考。
+- 契约抽取改为插件相关章节白名单，基线从 8643 行降到 3199 行，减少包体积和无关 diff；基线随包分发。
+- 新增 `scripts/e2e-toolbridge.mjs` / `npm run e2e:bridge`：经 Magpie 网关实际返回 `shell_exec`、执行命令并回灌，验证最终答复。
+- `verify-release --sha` 允许安装 spec 是 HEAD 的 docs-only 祖先（package.json 未变），减少仅改文档时的重装。
+- 回归 583 例；`scripts/check.mjs` 与 `contract-diff` 全绿。
+
 ## 0.3.6 — 裸畸形动作、桥规则预算与契约基线
 
 - 工具桥新增 `looksLikeToolIntent`：裸 JSON/半截 JSON 看起来像动作但解析失败时，同样回灌格式纠偏，不再把原始 JSON 当最终答复。

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto"
 import {
   API_BASE,
   P_MODELS, P_SESSION_CREATE, P_CHAT,
-  CONTEXT_WINDOW, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS,
+  CONTEXT_WINDOW, DEFAULT_MODEL, CHAT_CATEGORIES, modelEntry, audioModelEntry, SSE_BODY_IDLE_MS, SSE_TERMINAL_DRAIN_MS,
   SUCCESS_BIZ_CODES,
   MAX_SYSTEM_PROMPT_CHARS,
   MAX_FORWARDED_USER_CHARS, CONTEXT_REPLAY_MAX_CHARS, MAX_TOOL_RESULT_CHARS, capForUpstream,
@@ -890,7 +890,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
         send(sseFrame(errorFrame(safe, code, { status })))
       }
       try {
-        for await (const ev of parseAguiSSE(upstream.body, { terminalDrainMs: SSE_BODY_IDLE_MS, signal: ac.signal })) {
+        for await (const ev of parseAguiSSE(upstream.body, { terminalDrainMs: SSE_TERMINAL_DRAIN_MS, signal: ac.signal })) {
           const t = ev?.type
           if (t === "CUSTOM") {
             // 平台自报的账单与上下文用量（实测事件名）。
@@ -1162,7 +1162,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   try {
   // 0.2.40（R5-chat P3-10）：与流式同口径加 terminalDrain 上限 —— RUN_FINISHED 后若上游
   // 以 <idle 间隔持续滴 CUSTOM 帧，idle 不断续期会让 JSON 聚合无限挂死（流式有 45s 上限）。
-  for await (const ev of parseAguiSSE(upstream.body, { signal, terminalDrainMs: SSE_BODY_IDLE_MS })) {
+  for await (const ev of parseAguiSSE(upstream.body, { signal, terminalDrainMs: SSE_TERMINAL_DRAIN_MS })) {
     const t = ev?.type
     // CUSTOM（计费/上下文）不绑终态：settled 常在 RUN_FINISHED 之后才结算下发，
     // 终态后仍要吸收（与 translateAguiStream / audio 同口径，F31）。

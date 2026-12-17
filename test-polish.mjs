@@ -1229,7 +1229,11 @@ test("code8: 纠偏重试在途时经 auth.import 重登 ⇒ 代际递增，旧 
 const c11Frame = (ev) => new TextEncoder().encode(`data: ${JSON.stringify(ev)}\n\n`)
 async function c11FastIdle(fn) {
   const original = globalThis.setTimeout
-  globalThis.setTimeout = (f, ms, ...args) => original(f, ms === C.SSE_BODY_IDLE_MS ? 50 : ms, ...args)
+  globalThis.setTimeout = (f, ms, ...args) => original(
+    f,
+    ms === C.SSE_BODY_IDLE_MS || ms === C.SSE_TERMINAL_DRAIN_MS ? 50 : ms,
+    ...args,
+  )
   try { return await fn() } finally { globalThis.setTimeout = original }
 }
 

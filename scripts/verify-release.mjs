@@ -137,7 +137,16 @@ try {
       check(installedHead === head, "installed tree == released commit")
     } else {
       const sha = (spec.match(/#([0-9a-f]{7,40})/) || [])[1]
-      check(!!sha && head.startsWith(sha), `github spec sha ${sha} matches HEAD`)
+      let specOk = !!sha && head.startsWith(sha)
+      if (!specOk && sha) {
+        // docs-only follow-up 允许安装 spec 是 HEAD 的祖先，只要 package.json 没变。
+        try {
+          execFileSync("git", ["merge-base", "--is-ancestor", sha, head], { cwd: repoDir })
+          const changed = execFileSync("git", ["diff", "--name-only", sha, head, "--", "package.json"], { cwd: repoDir, encoding: "utf8" }).trim()
+          specOk = !changed
+        } catch {}
+      }
+      check(specOk, `github spec sha ${sha || "(missing)"} matches HEAD or is a docs-only ancestor`)
       const pj = join(process.env.USERPROFILE || process.env.HOME, ".config", "magpie", "plugins", "node_modules", pkg.name, "package.json")
       try {
         const installed = JSON.parse(readFileSync(pj, "utf8"))

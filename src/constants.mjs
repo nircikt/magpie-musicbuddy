@@ -149,6 +149,9 @@ export const isExpiredCode = (code) => EXPIRED_CODES.includes(String(code ?? "")
 
 // AG-UI SSE body 空闲看门狗：只认真实 data 事件续期，心跳/注释不续期
 export const SSE_BODY_IDLE_MS = 45_000
+// RUN_FINISHED 后等待晚到计费帧的短窗口：实际 settled 多在毫秒级到达，
+// 45s 只是防止无限 drain；收口延迟单独缩短，不影响正文空闲看门狗。
+export const SSE_TERMINAL_DRAIN_MS = 5_000
 
 // threadId 会话缓存：TTL + LRU 上限，防无限增长
 export const THREAD_CACHE_TTL_MS = 30 * 60_000

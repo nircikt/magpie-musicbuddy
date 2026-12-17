@@ -219,7 +219,7 @@ test("r5 P3-10: translateAguiJson 调用点必须传 terminalDrainMs（源码锁
   const src = readFileSync(new URL("./src/agui.mjs", import.meta.url), "utf8")
   const jsonFn = src.slice(src.indexOf("export async function translateAguiJson"))
   const call = jsonFn.slice(0, jsonFn.indexOf("for await"))
-  assert.match(jsonFn, /parseAguiSSE\(upstream\.body,\s*\{[^}]*terminalDrainMs:\s*SSE_BODY_IDLE_MS/, "JSON 聚合必须传 terminalDrainMs 上限")
+  assert.match(jsonFn, /parseAguiSSE\(upstream\.body,\s*\{[^}]*terminalDrainMs:\s*SSE_TERMINAL_DRAIN_MS/, "JSON 聚合必须传 terminalDrainMs 上限")
 })
 
 // ─── R5-3：capabilityDenial 第一人称锚 + 没办法变体 + 去裸「工具」─────────────
