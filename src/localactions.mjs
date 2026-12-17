@@ -38,7 +38,6 @@ const WRITE_TOOLS = ["write", "write_file", "create_file"]
 const EDIT_TOOLS = ["edit", "edit_file", "file_patch", "str_replace"]
 const GITHUB_READ_TOOLS = ["github_read"]
 const GITHUB_WRITE_TOOLS = ["github_write"]
-const GITHUB_PUSH_TOOLS = ["github_push"]
 
 export function toolSuffix(name) {
   const value = String(name ?? "").trim()
@@ -80,7 +79,6 @@ const RUN_VERB_RE = /^(?:跑一下|运行|执行|跑|run|exec)\s*(.+)$/i
 const PAGE_VERB_RE = /^(?:读取(?:一下)?|查看(?:一下)?|浏览(?:一下)?|read|browse)\s*(?:当前|这个|该)?\s*(?:网页|页面|网站|webpage|page|website)\s*(.*)$/i
 const GITHUB_READ_VERB_RE = /^(?:读取|查看|读|read)\s+GitHub\s+(?:仓库\s*)?([\w.-]+\/[\w.-]+)\s+(?:的\s*)?(?:文件\s*)?([\w./-]+)$/i
 const GITHUB_WRITE_VERB_RE = /^(?:修改|写入|更新|编辑|write|edit|update)\s+GitHub\s+(?:仓库\s*)?([\w.-]+\/[\w.-]+)\s+(?:的\s*)?(?:文件\s*)?([\w./-]+)\s+(?:内容为|内容写成|写入|with content|content:)\s*([\s\S]+)$/i
-const GITHUB_PUSH_VERB_RE = /^(?:提交并推送|推送|push)\s+(?:本地目录\s*)?(.+?)\s+(?:到|至|to)\s+GitHub\s+(?:仓库\s*)?([\w.-]+\/[\w.-]+)(?:\s+(?:分支|branch)\s*([\w./-]+))?$/i
 
 // 无引号命令行的首词白名单。0.2.15 起允许无空格单词命令（Get-Date 这类高频 cmdlet）。
 // R8 收窄：旧版 Get-*/Set-* 通配 + node/npm/python/pwsh/git/curl/Start-Process 会把
@@ -298,18 +296,9 @@ export function routeLocalAction(messages, tools) {
       return { tool: writer.tool, args: { repo, [writer.key]: path, content, message: `Update ${path}` } }
     }
   }
-  const githubPush = GITHUB_PUSH_VERB_RE.exec(s)
-  if (githubPush) {
-    const pusher = choose("githubPush", GITHUB_PUSH_TOOLS)
-    const local = cleanToken(githubPush[1])
-    const directory = asDirPath(singlePathValue(local.value, local.quoted))
-    const repo = cleanRepo(githubPush[2])
-    if (pusher && directory && repo && pusher.props?.includes("repo") && pusher.props?.includes("files") && pusher.props?.includes("message")) {
-      const args = { repo, [pusher.key]: directory, files: ["README.md"], message: "Update README.md" }
-      if (githubPush[3] && pusher.props.includes("branch")) args.branch = githubPush[3]
-      return { tool: pusher.tool, args }
-    }
-  }
+  // GitHub push 不做本地确定性路由：插件无法枚举目录里的真实文件，旧版硬编码
+  // files:["README.md"] 会把「推送整个目录」静默变成「只推 README」。这类请求
+  // 交给上游/正常 agent 工具链，先用文件工具列出目录再显式推送。
   const writeRequest = parseContentCommand(s, "写入|写|创建文件|新建文件|write|create")
   if (writeRequest) {
     const writer = choose("write", WRITE_TOOLS)

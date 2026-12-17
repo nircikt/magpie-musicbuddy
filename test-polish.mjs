@@ -268,7 +268,7 @@ test("polish3: 200 业务信封仍 502、登录失效仍 401 expired、非 WAF H
   })
 })
 
-test("polish3: generation-status 轮询遇风控页同样 429 记账", async () => {
+test("polish3: generation-status 轮询遇风控页 ⇒ 409 不可重试并记账", async () => {
   await withWaf(async (w) => {
     const evs = (...events) => events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
     const quoteSse = evs(
@@ -295,8 +295,8 @@ test("polish3: generation-status 轮询遇风控页同样 429 记账", async () 
       token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" },
       fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 200,
     })
-    assert.equal(res.status, 429)
-    assert.ok(Number(res.headers.get("retry-after")) >= 1)
+    assert.equal(res.status, 409)
+    assert.match((await res.json()).error.message, /请勿自动重试|任务可能已创建/)
     assert.equal(w.hits, 1)
   })
 })
@@ -547,7 +547,7 @@ test("polish11: peekAudioStream 头探测超时取消上游 reader（不泄漏�
   assert.ok(cancelled, "超时必须取消上游 reader，否则连接半开泄漏")
 })
 
-test("polish11: 作歌完成但 CDN 回 200 错误页 → 502 且取消音频上游", async () => {
+test("polish11: 作歌完成但 CDN 回 200 错误页 → 409 且取消音频上游", async () => {
   const evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
   const quote = evs(
     { type: "RUN_STARTED" },
@@ -572,7 +572,8 @@ test("polish11: 作歌完成但 CDN 回 200 错误页 → 502 且取消音频上
     throw new Error(`意外请求 ${u}`)
   }
   const res = await handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 500 })
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 409)
+  assert.match((await res.json()).error.message, /请勿自动重试|任务可能已创建/)
   assert.ok(audioCancelled, "错误页必须取消上游音频连接，不能半开泄漏")
 })
 
@@ -607,7 +608,7 @@ test("polish11: 浏览器启动失败快速失败且不崩宿主进程（spawn e
 
 // ─── ⑫ 0.2.16 收口：轮询 429 透传 Retry-After / 作歌冷却闸门带头 / 引号多目标 ───
 
-test("polish12: generation-status 纯 429 JSON 透传 Retry-After，不再归 502", async () => {
+test("polish12: generation-status 纯 429 JSON ⇒ 409 不可重试，消息保留 Retry-After", async () => {
   const evs = (...e) => e.map((x) => `data: ${JSON.stringify(x)}\n\n`).join("")
   const quote = evs(
     { type: "RUN_STARTED" },
@@ -626,8 +627,10 @@ test("polish12: generation-status 纯 429 JSON 透传 Retry-After，不再归 50
     throw new Error(`意外请求 ${u}`)
   }
   const res = await handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 500 })
-  assert.equal(res.status, 429)
-  assert.equal(res.headers.get("retry-after"), "42")
+  assert.equal(res.status, 409)
+  const doc = await res.json()
+  assert.match(doc.error.message, /任务已创建/)
+  assert.match(doc.error.message, /Retry-After 42s/)
 })
 
 test("polish12: 作歌 loader 冷却闸门 429 带 retry-after 头（与 chat 同口径）", async () => {
@@ -1086,16 +1089,80 @@ test("code8: audio RUN_ERROR safety_revoke ⇒ 400 audit_blocked（与 chat 同�
   assert.equal((await r2.json()).error.code, E.CODES.upstreamError)
 })
 
-test("code8: 轮询到 maxWait 仍未完成 ⇒ 504 upstream_timeout（超时出口回归锁）", async () => {
+test("code8: 轮询到 maxWait 仍未完成 ⇒ 409 不可重试（避免整条作歌链双扣）", async () => {
   const mock = c8ChatMock(async (u) => {
     if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: { generation_task: { task_status: "GENERATING", songs: [] } } })
     throw new Error(`意外请求 ${u}`)
   })
   const res = await handleAudioSpeech({ ...C8_ARGS, maxWaitMs: 80, fetchImpl: mock })
-  assert.equal(res.status, 504)
+  assert.equal(res.status, 409)
   const doc = await res.json()
-  assert.equal(doc.error.code, E.CODES.upstreamTimeout)
-  assert.match(doc.error.message, /仍未完成/)
+  assert.equal(doc.error.code, E.CODES.upstreamError)
+  assert.match(doc.error.message, /任务已创建/)
+  assert.match(doc.error.message, /请勿重新生成/)
+})
+
+test("code8: 确认已提交但没拿到 task_id ⇒ 409 不可重试，不落 502 诱导重提", async () => {
+  const noTask = c8Evs({ type: "RUN_STARTED" }, { type: "RUN_FINISHED" })
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      return new Response(msg.role === "tool" ? noTask : C8_QUOTE, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 409)
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.upstreamError)
+  assert.match(doc.error.message, /task_id/)
+  assert.match(doc.error.message, /请勿自动重试/)
+})
+
+test("code8: 任务完成但音频下载失败 ⇒ 409 不可重试，不诱导重新生成", async () => {
+  const mock = c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) {
+      return json({ code: "0", data: { generation_task: { task_status: "COMPLETED", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/s1.mp3" }] } } })
+    }
+    if (u.includes("cdn.example") || u.includes("songId=")) return json({ code: "050001", message: "not found" }, 404)
+    throw new Error(`意外请求 ${u}`)
+  })
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 409)
+  const doc = await res.json()
+  assert.equal(doc.error.code, E.CODES.upstreamError)
+  assert.match(doc.error.message, /请勿重新生成/)
+})
+
+test("code8: 提交轮非 SSE 500 ⇒ 409 不可重试（不再透传 500）", async () => {
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.endsWith("/api/agui/sessions/create")) return json({ ok: true, session: { id: "th" } })
+    if (u.endsWith("/api/agui/chat")) {
+      const msg = JSON.parse(init.body).messages[0]
+      if (msg.role === "tool") return json({ code: "050001", message: "boom" }, 500)
+      return new Response(C8_QUOTE, { status: 200, headers: { "content-type": "text/event-stream" } })
+    }
+    throw new Error(`意外请求 ${u}`)
+  }
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 409)
+  assert.match((await res.json()).error.message, /请勿自动重试|任务可能已创建/)
+})
+
+test("code8: 任务完成但音频响应为空 ⇒ 409 不可重试", async () => {
+  const mock = c8ChatMock(async (u) => {
+    if (u.endsWith("/api/agui/generation-status")) {
+      return json({ code: "0", data: { generation_task: { task_status: "COMPLETED", songs: [{ song_id: "s1", song_status: "COMPLETED", song_url: "https://cdn.example/s1.mp3" }] } } })
+    }
+    if (u.includes("cdn.example")) return new Response(new Uint8Array(0), { status: 200, headers: { "content-type": "audio/mpeg" } })
+    throw new Error(`意外请求 ${u}`)
+  })
+  const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
+  assert.equal(res.status, 409)
+  assert.match((await res.json()).error.message, /音频响应为空|请勿自动重试/)
 })
 
 test("code8: 轮询期间用户取消 ⇒ 499 且不再继续轮询（cancel 传播回归锁）", async () => {
@@ -1183,10 +1250,11 @@ test("code11: FIN 后 stall 成功收口，pending 仅显示且不记真实扣�
   assert.equal(billingSnapshot().total - before.total, 0, "冻结估价不是实际扣费")
 })
 
-test("code11: pending-only 流尽双路径不入账，usage 保留估价", async () => {
+test("code11: pending-only 流尽双路径不入账，空正文错误帧仍保留估价", async () => {
   for (const translate of [translateAguiStream, translateAguiJson]) {
     const before = billingSnapshot()
     const upstream = new Response(new ReadableStream({ start(c) {
+      c.enqueue(c11Frame({ type: "TEXT_MESSAGE_CONTENT", delta: "ok" }))
       c.enqueue(c11Frame({ type: "CUSTOM", name: "musicbuddy.run_billing_summary", value: { chargedPoints: 300, status: "pending" } }))
       c.enqueue(c11Frame({ type: "RUN_FINISHED" })); c.close()
     } }))
@@ -1495,16 +1563,18 @@ test("code12: threadGet 对未过期 pending 返回 falsy 且不误删；过期 
   threadCache.clear()
 })
 
-test("code12: 作歌轮询 429 的 HTTP-date Retry-After 回退 60，数字透传封顶 60", async () => {
+test("code12: 作歌轮询 429 的 HTTP-date Retry-After 回退 60，数字透传封顶 60（409 不可重试）", async () => {
   const ra429 = (ra) => new Response(JSON.stringify({ code: "042900" }), { status: 429, headers: { "content-type": "application/json", ...(ra ? { "retry-after": ra } : {}) } })
   const dateRa = new Date(Date.now() + 5000).toUTCString()
   const r1 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429(dateRa)) })
-  assert.equal(r1.status, 429)
-  assert.equal(r1.headers.get("retry-after"), "60", "Number(HTTP-date)=NaN ⇒ 回退 60，不是 NaN/0")
+  assert.equal(r1.status, 409)
+  assert.match((await r1.json()).error.message, /Retry-After 60s/, "Number(HTTP-date)=NaN ⇒ 回退 60，不是 NaN/0")
   const r2 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429("12")) })
-  assert.equal(r2.headers.get("retry-after"), "12")
+  assert.equal(r2.status, 409)
+  assert.match((await r2.json()).error.message, /Retry-After 12s/)
   const r3 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async () => ra429("120")) })
-  assert.equal(r3.headers.get("retry-after"), "60", "封顶 60")
+  assert.equal(r3.status, 409)
+  assert.match((await r3.json()).error.message, /Retry-After 60s/, "封顶 60")
 })
 
 // ─── 第十三轮代码猎查（code13）：daily 畸形 item / chat 429 必带 Retry-After /
@@ -2109,7 +2179,8 @@ test("code18: 作歌终态先于 deadline 判定（maxWait=0 首轮 ready 仍出
     if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: { generation_task: { task_status: "GENERATING", songs: [] } } })
     throw new Error(`意外请求 ${u}`)
   }) })
-  assert.equal(r2.status, 504, "pending + deadline 已到 ⇒ 504")
+  assert.equal(r2.status, 409, "pending + deadline 已到 ⇒ 409 不可重试")
+  assert.match((await r2.json()).error.message, /请勿重新生成/)
 })
 
 test("code18: flattenContent audio 段丢弃不泄 base64；混合多模态降级占位（input.audio=false 门）", () => {
@@ -2149,7 +2220,7 @@ test("code19: 作歌轮询 401+X-Account-Id 文案 ⇒ 400 invalid_request（与
     throw new Error(`意外请求 ${u}`)
   })
   const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: mock })
-  assert.equal(res.status, 400, "轮询阶段同样按 missingAccount 归类，不落 502 任务对象缺失")
+  assert.equal(res.status, 409, "轮询阶段已提交，不能返回可重试状态")
   const doc = await res.json()
   assert.equal(doc.error.code, E.CODES.missingAccount)
 })
@@ -2215,32 +2286,32 @@ test("code20: handleAudioSpeech session-create 401+账号文案 ⇒ 400（不再
   assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
 })
 
-test("code20: 轮询 200 业务错误信封 ⇒ 502 带上游 code+message（不再误报「没返回任务对象」）", async () => {
+test("code20: 轮询 200 业务错误信封 ⇒ 409 不可重试，仍带上游 code+message", async () => {
   const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async (u) => {
     if (u.endsWith("/api/agui/generation-status")) return json({ code: "050001", success: false, message: "系统繁忙，请稍后再试" })
     throw new Error(`意外请求 ${u}`)
   }) })
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 409)
   const doc = await res.json()
   assert.match(doc.error.message, /050001/, "必须带上游业务码")
   assert.match(doc.error.message, /系统繁忙/, "必须带上游 message")
   assert.ok(!/没返回任务对象/.test(doc.error.message), "业务错误信封不是缺任务对象")
 })
 
-test("code20: 数组形 generation_task ⇒ 立即 502（不当 pending 挂到 deadline）；ok 但 task 缺失文案保留", async () => {
+test("code20: 数组形 generation_task ⇒ 立即 409（不当 pending 挂到 deadline）；ok 但 task 缺失文案保留", async () => {
   let polls = 0
   const res = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async (u) => {
     if (u.endsWith("/api/agui/generation-status")) { polls++; return json({ code: "0", generation_task: [] }) }
     throw new Error(`意外请求 ${u}`)
   }) })
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 409)
   assert.equal(polls, 1, "畸形任务对象须立即失败，不轮询到 deadline")
   assert.match((await res.json()).error.message, /没返回任务对象/)
   const r2 = await handleAudioSpeech({ ...C8_ARGS, fetchImpl: c8ChatMock(async (u) => {
     if (u.endsWith("/api/agui/generation-status")) return json({ code: "0", data: {} })
     throw new Error(`意外请求 ${u}`)
   }) })
-  assert.equal(r2.status, 502)
+  assert.equal(r2.status, 409)
   assert.match((await r2.json()).error.message, /没返回任务对象/)
 })
 
@@ -2329,7 +2400,7 @@ test("0.2.37: 作歌轮询 200 业务信封回显 token ⇒ 错误出口脱敏",
     throw new Error(`意外请求 ${u}`)
   }
   const res = await handleAudioSpeech({ token: TOK, accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mock, pollIntervalMs: 1, maxWaitMs: 500 })
-  assert.equal(res.status, 502)
+  assert.equal(res.status, 409)
   const text = await res.text()
   assert.ok(!text.includes(TOK), "完整 token 不得出现在错误体")
   assert.ok(text.includes("tok-…56"), "保留可诊断前缀/后缀")

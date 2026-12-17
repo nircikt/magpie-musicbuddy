@@ -135,11 +135,8 @@ test("r9: Magpie GitHub read/write/push tools use their real schemas", () => {
   assert.deepEqual(routeLocalAction(user('修改 GitHub nircikt/demo 的 README.md 内容为 "hello"'), tools), {
     tool: "magpie-plugin-loomy_github_write", args: { repo: "nircikt/demo", path: "README.md", content: "hello", message: "Update README.md" },
   })
-  const pushed = routeLocalAction(user("推送 D:\\repo\\ 到 GitHub nircikt/demo 分支 main"), tools)
-  assert.equal(pushed.tool, "magpie-plugin-loomy_github_push")
-  assert.equal(pushed.args.local_dir, "D:\\repo\\")
-  assert.equal(pushed.args.branch, "main")
-  assert.deepEqual(pushed.args.files, ["README.md"])
+  // 插件无法枚举目录真实文件：push 不做本地路由，避免把「整个目录」猜成只推 README。
+  assert.equal(routeLocalAction(user("推送 D:\\repo\\ 到 GitHub nircikt/demo 分支 main"), tools), null)
 })
 
 test("r9: Magpie open_url and shell_exec names are recognized", () => {

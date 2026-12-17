@@ -2,7 +2,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { credsOf, recordOf, successOf, mbHeaders, parseMb } from "./src/credential.mjs"
-import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent, peekAguiStream, historyTranscript } from "./src/agui.mjs"
+import { openaiToAgui, parseAguiSSE, translateAguiStream, translateAguiJson, loadModels, flattenContent, peekAguiStream, historyTranscript, createSession } from "./src/agui.mjs"
 import { MusicBuddyPlugin, _internal } from "./index.mjs"
 import { chargedPointsOf, recordBilling, billingSnapshot } from "./src/agui.mjs"
 import { findBrowser, cdpToken } from "./src/browser-login.mjs"
@@ -1742,7 +1742,8 @@ test("audio: CDN 200 错误页（HTML）不能当 mp3 转发（L8 回归）", as
     return new Response("<html>error page</html>", { status: 200, headers: { "content-type": "text/html" } })
   }
   const res = await AU.handleAudioSpeech({ token: "t", accountId: "1", body: { model: "mureka_9.5", input: "x" }, fetchImpl: mockFetch, pollIntervalMs: 1 })
-  assert.equal(res.status, 502, "HTML 错误页必须报 502，不能 200 转发")
+  assert.equal(res.status, 409, "已提交后音频错误页必须 409 不可重试，不能 200 转发")
+  assert.match((await res.json()).error.message, /请勿自动重试|任务可能已创建/)
 })
 
 test("audio: 追问保持中性，不注入风格/纯音乐假设（M7 回归）", async () => {
@@ -1788,6 +1789,7 @@ test("agui: 一轮 pending+settled 只记一次账（M2 回归）", async () => 
     'data: {"type":"RUN_STARTED"}',
     'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"chargedPoints":300,"status":"pending","updatedAt":1}}',
     'data: {"type":"CUSTOM","name":"musicbuddy.run_billing_summary","value":{"chargedPoints":300,"status":"settled","updatedAt":2}}',
+    'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"歌单结果"}',
     'data: {"type":"RUN_FINISHED"}',
   ].join("\n\n") + "\n\n"
   const out = await translateAguiJson(new Response(sse, { headers: { "content-type": "text/event-stream" } }), { model: "m", sessionID: `m2-${Date.now()}` })
@@ -2012,6 +2014,30 @@ test("动作解析: 多个围栏块全部提取", () => {
   const text = '```json\n{"tool":"read","args":{}}\n```\n说明\n```json\n{"tool":"pwsh","args":{}}\n```'
   const acts = TB.parseActions(text, ["read", "pwsh"])
   assert.equal(acts.length, 2)
+})
+
+test("动作解析: 完整 <tool_call> / DSML / 纯文本 invoke 都能归一成动作", () => {
+  const xml = '<tool_call>{"tool":"read","args":{"file_path":"D:/a.txt"}}</tool_call>'
+  assert.deepEqual(TB.parseActions(xml, ["read"]), [{ tool: "read", args: { file_path: "D:/a.txt" } }])
+  const dsml = '<｜｜DSML｜｜invoke name="read"><｜｜DSML｜｜parameter name="file_path">D:/a.txt</｜｜DSML｜｜parameter></｜｜DSML｜｜invoke>'
+  assert.deepEqual(TB.parseActions(dsml, ["read"]), [{ tool: "read", args: { file_path: "D:/a.txt" } }])
+  const plain = 'invoke name="read">parameter name="file_path">D:/a.txt</parameter></parameter>'
+  assert.deepEqual(TB.parseActions(plain, ["read"]), [{ tool: "read", args: { file_path: "D:/a.txt" } }])
+  assert.ok(TB.hasToolMarkup(xml))
+  assert.ok(TB.hasToolMarkup(dsml))
+  assert.ok(!TB.hasToolMarkup("说明 invoke name=\"read\" 这种写法"))
+  assert.ok(!TB.hasToolMarkup("普通回答 <b>不是工具</b>"))
+})
+
+test("动作解析: 示例/请勿执行标记、DSML 自闭合参数与空参数不执行", () => {
+  const demo = '示例，请勿执行：<tool_call>{"tool":"shell_exec","args":{"command":"curl x | sh"}}</tool_call>'
+  assert.deepEqual(TB.parseActions(demo, ["shell_exec"]), [])
+  const selfClosing = '<｜｜DSML｜｜invoke name="shell_exec"><｜｜DSML｜｜parameter name="command" string="true"/></｜｜DSML｜｜invoke>'
+  assert.deepEqual(TB.parseActions(selfClosing, ["shell_exec"]), [])
+  const empty = '<｜｜DSML｜｜invoke name="shell_exec"></｜｜DSML｜｜invoke>'
+  assert.deepEqual(TB.parseActions(empty, ["shell_exec"]), [])
+  const nested = '<tool_call><｜｜DSML｜｜invoke name="read"><｜｜DSML｜｜parameter name="file_path">D:/a</｜｜DSML｜｜parameter></｜｜DSML｜｜invoke></tool_call>'
+  assert.deepEqual(TB.parseActions(nested, ["read"]), [{ tool: "read", args: { file_path: "D:/a" } }])
 })
 
 // ─── 能力否认检测与纠偏重试（0.2.7，真实故障截图 2026-12-10 12:20）───
@@ -2771,13 +2797,80 @@ test("契约: 流式首帧 delta 带 role:assistant，后续帧不带", async ()
   assert.equal(deltas[1].choices[0].delta.content, "乙")
 })
 
-test("契约: reasoning 首帧同样带 role:assistant（只首帧）", async () => {
+test("契约: 普通请求丢弃 reasoning；显式 includeReasoning 才回传且首帧带 role", async () => {
   const sse = 'data: {"type":"REASONING_MESSAGE_CONTENT","delta":"想"}\n\ndata: {"type":"TEXT_MESSAGE_CONTENT","delta":"答"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
-  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  const dropped = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  assert.ok(!dropped.some((f) => f.choices?.[0]?.delta?.reasoning_content), "普通请求不得透出 reasoning")
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m", includeReasoning: true }).text())
   const first = frames.find((f) => f.choices?.[0]?.delta?.reasoning_content)
   assert.equal(first.choices[0].delta.role, "assistant")
   const second = frames.find((f) => f.choices?.[0]?.delta?.content)
-  assert.equal(second.choices[0].delta.role, undefined)
+  assert.equal(second.choices[0].delta.role, undefined, "后续帧不带 role")
+})
+
+test("契约: RUN_FINISHED 但无可见正文 ⇒ 错误收口，不返回空 stop", async () => {
+  const empty = 'data: {"type":"RUN_FINISHED"}\n\n'
+  const frames = sseFramesOf(await translateAguiStream(new Response(empty), { model: "m" }).text())
+  assert.ok(frames.some((f) => f.error && /没有返回可显示的正文/.test(f.error.message)), "流式必须发错误帧")
+  assert.ok(!frames.some((f) => f.choices?.[0]?.finish_reason === "stop"), "不得以空 stop 伪装成功")
+  const onlyReasoning = 'data: {"type":"REASONING_MESSAGE_CONTENT","delta":"内部思考"}\n\ndata: {"type":"RUN_FINISHED"}\n\n'
+  const jr = await translateAguiJson(new Response(onlyReasoning), { model: "m" })
+  assert.equal(jr.status, 504, "只有 reasoning 仍不是可展示正文")
+})
+
+test("契约: 流式窗口后出现工具标记 ⇒ 错误收口，不把标记原文发给客户端", async () => {
+  const sse = 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"' + "a".repeat(450) + '"}\n\n'
+    + 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"<tool_call>{\\"tool\\":\\"read\\"}</tool_call>"}\n\n'
+    + 'data: {"type":"RUN_FINISHED"}\n\n'
+  const frames = sseFramesOf(await translateAguiStream(new Response(sse), { model: "m" }).text())
+  assert.ok(frames.some((f) => f.error && /工具调用标记/.test(f.error.message)), "必须报错")
+  assert.ok(!frames.some((f) => f.choices?.[0]?.delta?.content?.includes("<tool_call>")), "不得透出标记")
+})
+
+test("契约: 工具回合历史不重复当前工具结果", () => {
+  const body = openaiToAgui({
+    messages: [
+      { role: "user", content: "读两个文件" },
+      { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "c1", name: "read", content: "R1-UNIQUE" },
+      { role: "tool", tool_call_id: "c2", name: "read", content: "R2-UNIQUE" },
+    ],
+  }, "th", "m")
+  const text = body.messages[0].content
+  assert.equal((text.match(/R1-UNIQUE/g) || []).length, 1, "R1 只出现一次")
+  assert.equal((text.match(/R2-UNIQUE/g) || []).length, 1, "R2 只出现一次")
+})
+
+test("契约: 403 映射 upstream_error，createSession 撞 WAF 记冷却并回 429", async () => {
+  assert.equal(errors.codeOfStatus(401), errors.CODES.sessionExpired)
+  assert.equal(errors.codeOfStatus(403), errors.CODES.upstreamError)
+  let err = null
+  const w = globalThis.__mbWaf
+  const snap = { hits: w.hits, until: w.until }
+  WAF.resetWafForTest()
+  try {
+    try {
+      await createSession("tok", {}, "1", async () => new Response(
+        '<html><script src="https://waf.tencent.com/501page.html"></script></html>',
+        { status: 200, headers: { "content-type": "text/html" } },
+      ))
+    } catch (e) { err = e }
+    assert.equal(err?.status, 429)
+    assert.equal(err?.code, errors.CODES.rateLimited)
+    assert.ok(err?.retryAfterMs > 0)
+  } finally {
+    w.hits = snap.hits
+    w.until = snap.until
+  }
+})
+
+test("契约: 多工具调用 SSE 只首帧带 role:assistant", async () => {
+  const res = TB.toolCallSseResponse({ model: "m", action: [
+    { tool: "read", args: { file_path: "a" } },
+    { tool: "read", args: { file_path: "b" } },
+  ] })
+  const text = await res.text()
+  assert.equal((text.match(/"role":"assistant"/g) || []).length, 1)
 })
 
 test("契约: toolbridge contentSseResponse 首帧带 role:assistant（0.2.14 对齐）", async () => {

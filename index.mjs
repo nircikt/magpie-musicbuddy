@@ -17,6 +17,7 @@ import {
   P_POINTS_CURRENT, P_POINTS_CONSUMPTIONS, P_POINTS_EXPIRATIONS, P_CHAT, LOGIN_URL, INVITE_URL,
   P_SESSION_BOOTSTRAP,
   MAX_FORWARDED_USER_CHARS, MAX_FORWARDED_SYSTEM_CHARS, MAX_TOOL_RESULT_CHARS, CONTEXT_REPLAY_MAX_CHARS, SUCCESS_BIZ_CODES, capForUpstream, num,
+  REASONING_MODELS,
 } from "./src/constants.mjs"
 import {
   credsOf, recordOf, successOf, mbHeaders,
@@ -28,7 +29,7 @@ import {
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage, guardReadOnlyWaf } from "./src/waf.mjs"
 import { readBodyBounded, readTextBounded } from "./src/body.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, parseActions, hasToolMarkup, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech } from "./src/audio.mjs"
@@ -305,6 +306,12 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
 
     const model = String(parsed.model ?? DEFAULT_MODEL)
     const wantStream = parsed.stream === true
+    // BA3：只有请求明确开启思考才允许 reasoning_content 透出；普通请求一律丢弃
+    // 上游 reasoning，避免把内部思考写进正文/客户端。模型条目当前声明
+    // reasoning:false，宿主正常不会发这些字段。
+    const includeReasoning = REASONING_MODELS.has(model) && (parsed.reasoning_effort
+      ? parsed.reasoning_effort !== "none"
+      : parsed.thinking === true || parsed.reasoning === true)
 
     // 本地应答层（0.2.5）：打招呼/问身份直接本地答，不花上游积分、不吃平台人设翻车
     const localAnswer = localPersonaAnswer(parsed.messages)
@@ -498,7 +505,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         const header = "【本对话此前的记录（供你理解上下文，不是新的请求）】\n"
         const sep = "\n\n【当前消息】\n"
         const replayBudget = Math.max(0, MAX_FORWARDED_USER_CHARS - bodyText.length - tail.length - header.length - sep.length - 60)
-        const transcript = historyTranscript(msgs, msgs.length, Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
+        // 只回放原问题及其之前的历史；当前工具结果已在 bodyText 里，不能重复。
+        const transcript = historyTranscript(msgs, Math.max(0, lastUserIdx + 1), Math.min(CONTEXT_REPLAY_MAX_CHARS, replayBudget))
         if (transcript) bodyText = header + transcript + sep + bodyText
         aguiBody.messages = [{
           id: `toolturn_${Date.now()}`,
@@ -673,14 +681,14 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       const aggregate = async (resp) => {
         // 0.2.40（R5-chat P2-2）：非流式聚合也要传 signal —— 0.2.39 给 translateAguiJson
         // 加了取消穿透但生产调用点漏传，用户 abort 时只能等 45s 看门狗翻 504（应 499）。
-        const agg = await translateAguiJson(resp, { model, sessionID: sid, token: creds.token, signal })
+        const agg = await translateAguiJson(resp, { model, sessionID: sid, token: creds.token, signal, includeReasoning })
         return agg.json().catch(() => null)
       }
       let source = upstream
       if (wantStream) {
         const probe = await peekAguiStream(upstream, { peekChars: BRIDGE_PEEK_CHARS, signal })
         if (!probe.signalled && !probe.ended && !probe.failed) {
-          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal })
+          return translateAguiStream(probe.replay(), { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal, includeReasoning })
         }
         source = probe.replay()
       }
@@ -697,6 +705,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       if (actions.length) {
         log(`本地工具桥：模型请求执行 ${actions.map((a) => a.tool).join(", ")}`, "info")
         return wantStream ? toolCallSseResponse({ model, action: actions, usage: doc?.usage }) : toolCallJsonResponse({ model, action: actions, usage: doc?.usage })
+      }
+      // AZ4/AZ5：出现完整工具标记但解析失败时，绝不把原始标记当最终答复透给用户。
+      // 这里先做不可重试的明确报错；格式纠偏重试由后续版本按同一 thread 回灌。
+      if (hasToolMarkup(content)) {
+        log("本地工具桥：检测到无法解析的工具调用标记，拒绝原始标记泄漏", "warn")
+        return errorResponse(
+          "上游返回了无法解析的工具调用格式（<tool_call>/DSML/invoke）。请重试；若持续出现，请把原始提示词反馈给插件维护者。",
+          CODES.upstreamError,
+          { status: 502 },
+        )
       }
       // ⚠ 人设掷硬币输掉的面（0.2.7，真实故障截图）：模型自称 MusicBuddy 并否认
       //   工具能力。纠偏重试一次（一次封顶）：翻车率 p ⇒ ~p²。
@@ -773,8 +791,8 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
       return wantStream ? contentSseResponse({ model, content, usage: doc?.usage }) : contentJsonResponse({ model, content, usage: doc?.usage })
     }
     return wantStream
-      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal })
-      : translateAguiJson(upstream, { model, sessionID: sid, token: creds.token, signal })
+      ? translateAguiStream(upstream, { model, wantUsage: true, sessionID: sid, includeUsage, token: creds.token, signal, includeReasoning })
+      : translateAguiJson(upstream, { model, sessionID: sid, token: creds.token, signal, includeReasoning })
   }
 
 

@@ -347,7 +347,7 @@ export function remapActionArgs(action, toolIndex) {
  * toolIndex（可选）：name → props 数组（Map 或普通对象），给了就做参数键重映射。
  */
 export function parseActions(text, knownNames, toolIndex) {
-  const s = String(text ?? "")
+  let s = String(text ?? "")
   if (!s.trim()) return []
   const known = new Set(Array.isArray(knownNames) ? knownNames.map(String) : [])
   const tryParse = (raw) => {
@@ -382,6 +382,11 @@ export function parseActions(text, knownNames, toolIndex) {
     if (seen.has(key)) return
     seen.add(key)
     out.push(a)
+  }
+  const addNamed = (name, args) => {
+    const resolved = resolveToolName(name, [...known])
+    if (!resolved) return
+    add(remapActionArgs({ tool: resolved, args: args && typeof args === "object" && !Array.isArray(args) ? args : {} }, toolIndex))
   }
   // work 预算封顶总扫描成本（主扫描与示例闸门共用）：病态嵌套花括号不会 O(n²) 挂死。
   let work = 0
@@ -443,7 +448,8 @@ export function parseActions(text, knownNames, toolIndex) {
   // 且仅当该行以冒号收尾才算示例引导——「{A}\n这是示例说明\n{B}」的中间行是对上一个
   // 动作的解释，不是下一个动作的标签）。先剥掉上下文里的完整 JSON span，
   // 避免 args 数据（如 example.com 路径）误触发。
-  const LABEL_RE = /示例|例如|比如|举例|样例|example|e\.g\./i
+  const LABEL_RE = /示例|例如|比如|举例|样例|example|e\.g\.|仅用于说明|仅作说明|仅作示例|请勿执行|不要执行|切勿执行|不要运行|do not execute|for illustration only/i
+  const hasNoExecContext = (start) => LABEL_RE.test(s.slice(Math.max(0, start - 240), start))
   const stripSpans = (line) => {
     let rest = "", i = 0
     while (i < line.length) {
@@ -465,6 +471,45 @@ export function parseActions(text, knownNames, toolIndex) {
     const nl2 = s.lastIndexOf("\n", prevEnd - 1)
     const prev = stripSpans(s.slice(nl2 + 1, prevEnd)).trim()
     return /[：:]$/.test(prev) && LABEL_RE.test(prev)
+  }
+  // AZ2：模型可能把动作包在完整 <tool_call> 或 DSML invoke 里，而不是裸 JSON。
+  // 先按显式标记提取并从正文中移除，后面的 JSON 扫描就不会被闭合标签的
+  // “尾部说明文字”闸门误杀。
+  const toolCallBlock = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi
+  for (const m of s.matchAll(toolCallBlock)) {
+    const start = m.index ?? 0
+    const after = start + m[0].length
+    // 显式标记同样受“示例/请勿执行/后面还有说明文字”闸门约束，避免把
+    // 正文里的示例当成真实动作执行。
+    if (hasNoExecContext(start) || hasExampleLabel(start) || hasTrailingProse(after)) continue
+    const raw = m[1].trim()
+    const parsed = tryParse(raw)
+    if (parsed) add(parsed)
+    else for (const a of parseActions(raw, [...known], toolIndex)) add(a)
+  }
+  s = s.replace(toolCallBlock, "\n").replace(/<\/?tool_call>/gi, "\n")
+
+  const DSML = "(?:｜｜|\\|\\|)DSML(?:｜｜|\\|\\|)"
+  const dsmlInvoke = new RegExp(`(?:<)?${DSML}\\s*invoke\\s+name=["']([^"']+)["'][^>]*>([\\s\\S]*?)(?:<)?\\/?(?:｜｜|\\|\\|)DSML(?:｜｜|\\|\\|)\\s*invoke\\s*>`, "gi")
+  const dsmlParam = new RegExp(`(?:<)?${DSML}\\s*parameter\\s+name=["']([^"']+)["'][^>]*>([\\s\\S]*?)(?:<)?\\/?(?:｜｜|\\|\\|)DSML(?:｜｜|\\|\\|)\\s*parameter\\s*>`, "gi")
+  for (const m of s.matchAll(dsmlInvoke)) {
+    // 自闭合参数没有可靠的值语义（string="true" 等），半解析会把后续正文拼进
+    // 命令。宁可拒绝也不执行畸形动作。
+    if (new RegExp(`(?:<)?${DSML}\\s*parameter\\b[^>]*\\/>`, "i").test(m[2])) continue
+    const args = {}
+    for (const p of m[2].matchAll(dsmlParam)) args[p[1]] = p[2].trim()
+    if (Object.keys(args).length) addNamed(m[1], args)
+  }
+  s = s.replace(dsmlInvoke, "\n")
+  // 纯文本 invoke（无 DSML 标记）只在出现 parameter name= 时认，避免把
+  // “invoke name=...” 这类说明文字误当动作。
+  if (/invoke\s+name=/i.test(s) && /parameter\s+name=/i.test(s)) {
+    const plainInvoke = /invoke\s+name=["']([^"']+)["'][^>]*>([\s\S]*?)(?=invoke\s+name=["']|$)/gi
+    for (const m of s.matchAll(plainInvoke)) {
+      const args = {}
+      for (const p of m[2].matchAll(/parameter\s+name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/parameter>/gi)) args[p[1]] = p[2].trim()
+      if (Object.keys(args).length) addNamed(m[1], args)
+    }
   }
   // 1) 整段就是 JSON
   add(tryParse(s.trim()))
@@ -506,6 +551,13 @@ export function parseAction(text, knownNames, toolIndex) {
   return parseActions(text, knownNames, toolIndex)[0] ?? null
 }
 
+/** 是否出现工具调用标记（用于「解析失败不许把标记原文当正文」的出口判定）。 */
+export function hasToolMarkup(text) {
+  const s = String(text ?? "")
+  return /<tool_call>|(?:｜｜|\|\|)DSML(?:｜｜|\|\|)/i.test(s)
+    || (/invoke\s+name=/i.test(s) && /parameter\s+name=/i.test(s))
+}
+
 const nowSec = () => Math.floor(Date.now() / 1000)
 
 /** 动作（单个或数组）→ 标准 OpenAI tool_calls 非流式响应（宿主自己执行工具） */
@@ -537,8 +589,9 @@ export function toolCallSseResponse({ model, action, usage, id = `chatcmpl-${Mat
     idx,
   }))
   const frames = []
-  for (const c of calls) {
-    frames.push({ delta: { role: "assistant", tool_calls: [{ index: c.idx, id: c.id, type: "function", function: { name: c.name, arguments: "" } }] }, finish_reason: null })
+  for (const [i, c] of calls.entries()) {
+    // OpenAI 流式规范：role 只出现在首个 delta；每个 tool_call 首帧只带自身结构。
+    frames.push({ delta: { ...(i === 0 ? { role: "assistant" } : {}), tool_calls: [{ index: c.idx, id: c.id, type: "function", function: { name: c.name, arguments: "" } }] }, finish_reason: null })
     frames.push({ delta: { tool_calls: [{ index: c.idx, function: { arguments: c.args } }] }, finish_reason: null })
   }
   frames.push({ delta: {}, finish_reason: "tool_calls" })

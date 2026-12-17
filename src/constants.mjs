@@ -178,6 +178,9 @@ export const STATIC_MODEL_SPECS = [
 
 // 能聊天的类目；其余（music）是作歌端点，不进 chat 列表
 export const CHAT_CATEGORIES = ["text", "lyrics"]
+// 当前上游目录没有声明 reasoning 能力；只有将来实测确认的模型才允许请求开启时
+// 回传 reasoning_content。空集合 = 普通请求永不透出内部思考。
+export const REASONING_MODELS = new Set()
 
 // ── 展示分组：厂商（family）与类目短标签（tag）──────────────────────────────
 //

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.2 — 扣费安全、协议收口与发布验收
+
+- 作歌确认提交后的所有失败统一为不可重试的 `409`：没拿到 task_id、轮询 429/5xx/业务错误、生成失败、超时、音频下载失败都不再诱导宿主重提整条 `/v1/audio/speech`，避免同一首歌双扣。
+- 移除 GitHub push 的本地确定性路由：插件无法枚举目录真实文件，旧版把「推送整个目录」硬编码成只推 `README.md`；现在交给宿主/正常 agent 工具链显式列文件后推送。
+- 空正文不再伪装成功：`RUN_FINISHED` 但没有可显示正文时，流式发错误帧、非流式返回 504；上游 reasoning 默认丢弃，只有请求显式开启且传入 `includeReasoning` 才回传。
+- 工具解析补齐完整 `<tool_call>`、DSML `invoke/parameter`、纯文本 `invoke name=`；解析失败不再把原始工具标记当最终答复透出。
+- 修复工具回合历史重复：当前 tool 结果只作为「当前消息」出现一次；`openaiToAgui` 与桥接路径同口径。
+- `createSession` 识别腾讯 WAF 页面并按 429+冷却处理；`403` 映射为 `upstream_error`，不再误标 `session_expired`；多工具 SSE 只在首帧带 `role:"assistant"`。
+- README 增加能力边界与已知限制；`scripts/verify-release.mjs` 支持 `--sha` 无 tag 直推验收。
+- 回归 566 → 577 例；`scripts/check.mjs` 全绿。
+
 ## 0.3.1 — Magpie 实际工具目录兼容
 
 - 补齐 `github_read` / `github_write` / `github_push`、`open_url`、`shell_exec` 的命名空间匹配与真实 schema 参数。

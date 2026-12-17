@@ -46,6 +46,12 @@ const textOf = (v) => (typeof v === "string" ? v.trim() : "")
 const statusOf = (v) => textOf(v).toUpperCase()
 const uuid8 = () => randomUUID().slice(0, 8)
 
+// 确认提交后的失败一律不可重试：确认动作已经可能冻结扣费，宿主把 5xx 当成
+// 上游故障重试整条 /v1/audio/speech 会重新报价、重新提交，造成同一首歌双扣。
+// 409 让宿主/agent 停下来，改为到官网任务列表核对；轮询仍可人工重开。
+const afterSubmitError = (message) =>
+  Object.assign(new Error(message), { status: 409, code: CODES.upstreamError })
+
 /** 前 12 字节判 MIME（ID3/MPEG/RIFF/OggS/fLaC），不整块读入 */
 export function audioMime(bytes) {
   if (!bytes || bytes.length < 4) return ""
@@ -228,7 +234,21 @@ async function runChatTurn({ token, accountId, threadId, modelId, message, signa
   // RUN_ERROR（无 FIN）」这条常见正序终态被翻成 502，宿主重试整条作歌链 ⇒ 同一首双扣。
   // 0.2.39 的产品守卫只盖了 !finished 的断流分支，没盖 failure 优先级。有 taskId 一律
   // 交 generation-status 轮询定真伪（任务真失败会在轮询里以 failed 态如实报错），不先抛。
-  if (collected.failure && !collected.taskId) throw collected.failure
+  if (collected.failure && !collected.taskId) {
+    // 提交轮已经发出确认，即使没拿到 task_id 也可能已扣费；不能再把 RUN_ERROR
+    // 当成可重试的上游故障抛出去。
+    if (message?.role === "tool" && !signal?.aborted) {
+      throw Object.assign(
+        new Error(`确认已提交，但上游返回错误（${collected.failure.message}）：请勿自动重试，可到 MusicBuddy 官网任务列表核对`),
+        {
+          status: 409,
+          code: collected.failure.code ?? CODES.upstreamError,
+          ...(collected.failure.signIn ? { signIn: collected.failure.signIn } : {}),
+        },
+      )
+    }
+    throw collected.failure
+  }
   if (!collected.finished) {
     const hasProduct = Boolean(collected.taskId || collected.confirmation)
     // 只有调用方 signal 才证明用户取消；上游 reader 自发抛 AbortError 也可能是
@@ -269,7 +289,7 @@ async function requestSongConfirmation(ctx, input) {
 async function submitSongGeneration(ctx, confirmation) {
   const message = toolResultMessage(confirmation.renderId, { confirmed: true, values: confirmation.values })
   const collected = await runChatTurn({ ...ctx, message })
-  if (!collected.taskId) throw Object.assign(new Error("确认提交后没拿到 task_id"), { status: 502 })
+  if (!collected.taskId) throw afterSubmitError("确认已提交，任务可能已创建但没拿到 task_id：请勿自动重试，可到 MusicBuddy 官网任务列表核对")
   return collected.taskId
 }
 
@@ -302,29 +322,29 @@ async function awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs }) {
     // 第十九轮：与报价轮同口径——401+X-Account-Id 文案是账号 ID 配置问题（400），
     // 不是「没返回任务对象」的 502。旧版会落 task=null ⇒ 502，诱导宿主重试扣费请求。
     if (missingAccount) throw Object.assign(new Error(`作歌账号 ID 不被上游接受（code ${code}）：请用「浏览器登录」重新导入（同时抓 token 和 accountId）`), { status: 400, code: CODES.missingAccount })
-    // 0.2.16：纯 429/5xx JSON 信封不再一律归 502「没返回任务对象」——
-    // 429 带 Retry-After 透传（宿主可精确冷却），5xx 归 502 但保留上游状态码信息。
+    // 0.3.2：确认提交后的轮询失败一律 409 不可重试。429 的 Retry-After 写进
+    // 人话消息，5xx/业务错误保留上游 code；都不再把整条生成链交给宿主重试。
     if (res.status === 429) {
       const ra = Number(res.headers?.get?.("retry-after")) || 60
-      throw Object.assign(new Error(`上游限流（HTTP 429，code ${code}）`), { status: 429, retryAfter: Math.max(1, ra) })
+      throw afterSubmitError(`任务已创建，轮询遇到限流（HTTP 429，code ${code}，Retry-After ${Math.min(60, Math.max(1, ra))}s）：请勿重新生成，稍后到官网任务列表核对`)
     }
-    if (res.status >= 500) throw Object.assign(new Error(`上游 HTTP ${res.status}（code ${code}）`), { status: 502 })
+    if (res.status >= 500) throw afterSubmitError(`任务已创建，轮询遇到上游 HTTP ${res.status}（code ${code}）：请勿重新生成，稍后到官网任务列表核对`)
     // 第二十轮：200 + 业务错误信封（ok=false，如 {code:050001,success:false}）必须带上游
     //   code/message 归类，与 chat 非 SSE 分支（S1）/报价轮同口径。旧版落 task=null ⇒
     //   502「没返回任务对象」——文案失实（上游明明给了业务错误信封，不是缺任务对象），
     //   且丢掉 code/message 无法诊断。
     if (!ok) {
       const why = code ? `code ${code}` : "未知"
-      throw Object.assign(new Error(`作歌轮询上游业务错误（${why}）${message ? `：${message.slice(0, 120)}` : ""}`), { status: 502 })
+      throw afterSubmitError(`任务已创建，轮询遇到业务错误（${why}）${message ? `：${message.slice(0, 120)}` : ""}：请勿重新生成，可到官网任务列表核对`)
     }
     const task = doc?.generation_task ?? doc?.data?.generation_task
     // 数组也是 typeof "object"，但不是合法任务对象（与第十八轮数组确认卡/歌曲同口径）：
     //   放行会当 pending 轮询到 deadline（默认 10min）误报 504，白白占住作歌请求槽。
-    if (!task || typeof task !== "object" || Array.isArray(task)) throw Object.assign(new Error("generation-status 没返回任务对象"), { status: 502 })
+    if (!task || typeof task !== "object" || Array.isArray(task)) throw afterSubmitError("任务已创建，但 generation-status 没返回任务对象：请勿重新生成，可到官网任务列表核对")
     const outcome = generationOutcome(task)
     if (outcome.kind === "ready") return outcome.song
-    if (outcome.kind === "failed") throw Object.assign(new Error(outcome.message), { status: 502 })
-    if (Date.now() >= deadline) throw Object.assign(new Error(`作歌超过 ${Math.round(maxWaitMs / 60000)} 分钟仍未完成`), { status: 504 })
+    if (outcome.kind === "failed") throw afterSubmitError(`任务已创建但生成失败：${outcome.message}。请勿自动重试生成，可到官网任务列表核对`)
+    if (Date.now() >= deadline) throw afterSubmitError(`任务已创建，作歌超过 ${Math.round(maxWaitMs / 60000)} 分钟仍未完成：请勿重新生成，可稍后到官网任务列表核对`)
     await delay(pollIntervalMs, ctx.signal)
   }
 }
@@ -360,7 +380,7 @@ async function openSongAudio(ctx, song) {
     })
     if (res) return res
   }
-  throw Object.assign(new Error("作歌完成但拿不到音频"), { status: 502 })
+  throw afterSubmitError("任务已完成但拿不到音频：请勿重新生成，可稍后重试下载或到官网作品列表查看")
 }
 
 function concatBytes(chunks, totalLength) {
@@ -447,10 +467,20 @@ export async function handleAudioSpeech({
   }
   const input = textOf(body?.input)
   if (!input) return errorResponse("input 不能为空：写一段歌曲描述", CODES.invalidRequest)
+  const cooling = wafCooldownRemaining()
+  if (cooling > 0) {
+    return errorResponse(wafMessage(cooling), CODES.rateLimited, {
+      headers: { "retry-after": String(Math.max(1, Math.ceil(cooling / 1000))) },
+    })
+  }
+  // 拿到确认卡后就会进入“可能已冻结扣费”的阶段。从这里开始，除用户取消外，
+  // 任何失败都必须返回不可重试的 409，绝不能把 429/5xx 交回宿主重跑整条生成链。
+  let submitted = false
   try {
     const threadId = await createSession(token, {}, accountId, fetchImpl, signal)
     const ctx = { token, accountId, threadId, modelId, signal, fetchImpl }
     const confirmation = await requestSongConfirmation(ctx, input)
+    submitted = true
     const taskId = await submitSongGeneration(ctx, confirmation)
     const song = await awaitGeneratedSong(ctx, taskId, { pollIntervalMs, maxWaitMs })
     const upstreamAudio = await openSongAudio(ctx, song)
@@ -469,6 +499,22 @@ export async function handleAudioSpeech({
     if (signal?.aborted || e?.aborted) {
       return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
     }
+    // 确认卡已拿到、提交已发出（或即将发出）后，不再保留任何可重试出口。
+    // 审核拒绝/登录失效保留原 code/signIn，但状态仍是 409，避免宿主自动重提。
+    if (submitted) {
+      const msg = String(e?.message ?? e)
+      const suffix = /任务已创建|确认已提交|请勿/.test(msg)
+        ? ""
+        : "（确认已提交，任务可能已创建；请勿自动重试，可到 MusicBuddy 官网任务列表核对）"
+      const known = typeof e?.code === "string" && KNOWN_CODES.has(e.code) ? e.code : null
+      const code = e?.signIn === "expired" ? CODES.sessionExpired
+        : known === CODES.auditBlocked || known === CODES.missingAccount ? known
+        : CODES.upstreamError
+      return errorResponse(redact(msg + suffix, [token]), code, {
+        status: 409,
+        signIn: e?.signIn ?? "kept",
+      })
+    }
     // 自有超时（withTimeout/头探测）⇒ 504，不是用户取消。
     // ⚠ AbortSignal.timeout 触发时 fetch 以 **TimeoutError**（DOMException）拒绝，
     //   不是 AbortError（第八轮本地挂死服务器实证）；只认 AbortError 会把自有超时
@@ -485,7 +531,10 @@ export async function handleAudioSpeech({
     const code = knownCode
       ?? (status === 504 ? CODES.upstreamTimeout : status === 429 ? CODES.rateLimited : CODES.upstreamError)
     // 429 必带 Retry-After（契约 A3/N5）：宿主据此退避，而不是指数重试把风控放大
-    const headers = status === 429 ? { "retry-after": String(Math.max(1, Math.min(60, Number(e?.retryAfter) || 5))) } : undefined
+    const raSecs = Number(e?.retryAfter) > 0
+      ? Number(e.retryAfter)
+      : Number(e?.retryAfterMs) > 0 ? Math.ceil(Number(e.retryAfterMs) / 1000) : 5
+    const headers = status === 429 ? { "retry-after": String(Math.max(1, Math.min(60, raSecs))) } : undefined
     // 0.2.37：上游可控文本（业务信封 message / fail_reason / 回显）可能带请求头
     // token（KNOWN_ISSUES BUG #166 已记录该行为），与 chat 路径同口径脱敏后再出口。
     return errorResponse(redact(e?.message ?? String(e), [token]), code, { status, headers })

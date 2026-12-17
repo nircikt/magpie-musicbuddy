@@ -90,7 +90,9 @@ export function errorResponse(message, code = CODES.upstreamError, { status, sig
 
 /** 从上游 HTTP 状态挑 code（只用于「上游回了非 2xx」这类） */
 export function codeOfStatus(status) {
-  if (status === 401 || status === 403) return CODES.sessionExpired
+  // 只有 401 才是登录失效。403 是权限/风控/内容拒绝，不能标 expired 逼用户重登。
+  if (status === 401) return CODES.sessionExpired
+  if (status === 403) return CODES.upstreamError
   if (status === 404) return CODES.modelNotFound
   if (status === 429) return CODES.rateLimited
   if (status === 501) return CODES.notImplemented

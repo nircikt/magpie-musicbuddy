@@ -191,6 +191,14 @@ export async function createSession(token, stateObj, accountId = "", fetchImpl =
     const f = fromNetworkError(e)
     throw Object.assign(new Error(f.message), { status: f.status, code: f.code, signIn: f.signIn })
   }
+  // createSession 也可能先撞腾讯 WAF（200/501 + HTML）。不识别就会落成
+  // “创建会话失败：{}” 的 502，且不记冷却，宿主会继续重试撞墙。
+  const wms = await guardReadOnlyWaf(res)
+  if (wms > 0) {
+    throw Object.assign(new Error(wafMessage(wms)), {
+      status: 429, code: CODES.rateLimited, retryAfterMs: wms,
+    })
+  }
   const { doc, ok, expired, missingAccount, code } = await parseMb(res)
   if (expired) {
     const e = new Error(`登录失效（code ${code}）`)
@@ -447,7 +455,9 @@ export function openaiToAgui(body, threadId, modelId, opts = {}) {
     const sep = "\n\n【当前消息】\n"
     const cur = String(aguiMessages[0].content ?? "")
     // 工具结果轮：原问题在 pickedIdx，必须一并回放（否则新 thread 只看到工具输出）
-    const end = toolBlocks.length ? messages.length : pickedIdx
+    // 工具结果轮只回放「原问题及其之前」的历史；当前 tool 结果由 cur/toolText
+    // 单独承载。旧版用 messages.length 会把同一批结果再塞进 transcript 一次。
+    const end = toolBlocks.length ? pickedIdx + 1 : pickedIdx
     // reserveChars：调用方还要在用户消息尾部追加身份块/工具 note（桥接模式），
     // 回放必须先把这部分预算留出来，否则历史会把当前消息挤出硬限（0.2.37）。
     const reserve = Number.isFinite(opts?.reserveChars) ? Math.max(0, opts.reserveChars) : 0
@@ -755,7 +765,7 @@ export async function* parseAguiSSE(bodyStream, { idleMs = SSE_BODY_IDLE_MS, ter
  *   · usage.completion_tokens 是 ceil(chars/1.5) 估算，加 estimated:true 标注；
  *     prompt_tokens 仍是上游 context_usage_updated 的真值。
  */
-export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false, token = "", signal = null }) {
+export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`, wantUsage = true, sessionID = "", includeUsage = false, token = "", signal = null, includeReasoning = false }) {
   const enc = new TextEncoder()
   // 0.2.39：取消穿透 —— 内部 AbortController 把「外部 signal abort」与「下游
   // reader.cancel()」统一转发给 parseAguiSSE：body 的 reader 锁在解析层手里，
@@ -777,7 +787,7 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
     async start(controller) {
       let finished = false
       let errored = false
-      let sawContent = false
+      let visibleText = ""
       let sentRole = false
       let usedInput = 0
       let text = ""
@@ -875,12 +885,19 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
             const channel = t === "TEXT_MESSAGE_CHUNK" ? "chunk" : "content"
             const used = textChannels.get(messageId)
             if (used === undefined || used === channel) {
+              // 流式探测窗口之后才出现的工具标记：宁可打断并报错，也不能把
+              // <tool_call>/DSML/invoke 原文当正文发给客户端。
+              if (STREAM_TOOL_MARKUP_RE.test(ev.delta)) {
+                errorOut("工具调用标记出现在流式探测窗口之后，已阻止原始标记透传；请重试或改用非流式", CODES.upstreamError, usageOf())
+                finished = true
+                break
+              }
               textChannels.set(messageId, channel)
-              sawContent = true
               text += ev.delta
+              visibleText += ev.delta
               deltaFrame({ content: ev.delta })
             }
-          } else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
+          } else if (includeReasoning && t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") {
             text += ev.delta
             deltaFrame({ reasoning_content: ev.delta })
           } else if (t === "RUN_ERROR") {
@@ -900,13 +917,15 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
           // 正常收口：RUN_FINISHED 后 drain 完晚到计费帧，按 settled 真值记账 + finish 帧。
           // RUN_ERROR 也置 finished，但 errored 已真 ⇒ 不重复发 finish（errorOut 已发错误帧）。
           settleBilling()
-          if (!errored) finishFrame(usageOf())
+          if (!errored && !visibleText.trim()) {
+            errorOut("上游没有返回可显示的正文就结束了", CODES.upstreamTimeout, usageOf())
+          } else if (!errored) finishFrame(usageOf())
         } else {
           settleBilling()
           // 上游没发 RUN_FINISHED 就断了：这是**被截断**，不是正常结束。
           // 翻译成 stop 会让 agent 以为回答完整，用户看到半截话却没有任何错误提示。
           if (!errored) errorOut(
-            sawContent
+            visibleText.trim()
               ? "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED"
               : "上游没有返回任何内容就结束了",
             CODES.upstreamTimeout,
@@ -977,7 +996,9 @@ export function translateAguiStream(upstream, { model, id = `chatcmpl-${uuid()}`
 // 错误帧 / usage / 计费 / 取消语义全部复用现有翻译层，不另写一套拼帧。
 const ACTION_SIGNAL_RE = /\{\s*"(?:tool|name)"\s*:/
 const FENCE_SIGNAL_RE = /```(?:json)?\s*\{/
-const hasActionSignal = (text) => ACTION_SIGNAL_RE.test(text) || FENCE_SIGNAL_RE.test(text)
+const MARKUP_SIGNAL_RE = /<tool_call>|(?:｜｜|\|\|)DSML(?:｜｜|\|\|)|invoke\s+name=["'][\s\S]*?parameter\s+name=/i
+const hasActionSignal = (text) => ACTION_SIGNAL_RE.test(text) || FENCE_SIGNAL_RE.test(text) || MARKUP_SIGNAL_RE.test(text)
+const STREAM_TOOL_MARKUP_RE = /<tool_call>|(?:｜｜|\|\|)DSML(?:｜｜|\|\|)|\binvoke\s+name=/i
 
 /**
  * 探测上游 AG-UI 流的前 peekChars 字符文本。
@@ -1077,7 +1098,7 @@ export async function peekAguiStream(upstream, { peekChars = 400, maxEvents = 40
 }
 
 /** 非流式：聚合 AG-UI SSE → chat.completion JSON */
-export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", token = "", signal = null }) {
+export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid()}`, sessionID = "", token = "", signal = null, includeReasoning = false }) {
   let content = ""
   let reasoning = ""
   const textChannels = new Map()   // 正文通道去重（第二十轮，与流式/audio 同口径）
@@ -1120,7 +1141,7 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
       const used = textChannels.get(messageId)
       if (used === undefined || used === channel) { textChannels.set(messageId, channel); content += ev.delta }
     }
-    else if (t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
+    else if (includeReasoning && t === "REASONING_MESSAGE_CONTENT" && typeof ev.delta === "string") reasoning += ev.delta
     else if (t === "RUN_ERROR") error = { message: redact(ev.message || ev.code || "上游运行错误", [token]), code: codeOfRunError(ev.code, ev.message) }
     else if (t === "RUN_FINISHED") finished = true
   }
@@ -1164,6 +1185,13 @@ export async function translateAguiJson(upstream, { model, id = `chatcmpl-${uuid
   if (!finished) {
     return new Response(JSON.stringify({
       error: { message: "上游流被截断：收到部分内容后连接中断，没有 RUN_FINISHED", type: "upstream_error", code: CODES.upstreamTimeout, status: 504 },
+    }), { status: 504, headers: { "content-type": "application/json" } })
+  }
+  // RUN_FINISHED 但正文为空（例如只发了 reasoning / TOOL_CALL / ACTIVITY，或上游静默
+  // 失败）不能伪装成 200 空回答。reasoning 即使被请求开启，也不是可展示的最终答复。
+  if (!content.trim()) {
+    return new Response(JSON.stringify({
+      error: { message: "上游没有返回可显示的正文就结束了", type: "upstream_error", code: CODES.upstreamTimeout, status: 504 },
     }), { status: 504, headers: { "content-type": "application/json" } })
   }
   const message = { role: "assistant", content }

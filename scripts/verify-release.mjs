@@ -3,7 +3,7 @@
 // See references/battle-tested.md V1: never claim "merged / tagged / installed"
 // without this passing with exit 0.
 //
-//   node scripts/verify-release.mjs <repoDir> <tag> [magpieSpecSubstring]
+//   node scripts/verify-release.mjs <repoDir> <tag|--sha> [magpieSpecSubstring]
 //
 // Checks, all against live state:
 //   1. working tree clean
@@ -19,11 +19,13 @@ import { execFileSync } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { join } from "node:path"
 
-const [repoDir, tag, specNeedle] = process.argv.slice(2)
-if (!repoDir || !tag) {
-  console.error("usage: node scripts/verify-release.mjs <repoDir> <tag> [magpieSpecSubstring]")
+const [repoDir, tagArg, specNeedle] = process.argv.slice(2)
+if (!repoDir || !tagArg) {
+  console.error("usage: node scripts/verify-release.mjs <repoDir> <tag|--sha> [magpieSpecSubstring]")
   process.exit(2)
 }
+const tagless = tagArg === "--sha" || tagArg === "-s"
+const tag = tagless ? "" : tagArg
 
 const fails = []
 const ok = (m) => console.log("  ok   " + m)
@@ -40,24 +42,44 @@ console.log("== 1. working tree ==")
 const dirty = git("status", "--porcelain")
 check(dirty === "", dirty === "" ? "clean" : "dirty:\n" + dirty)
 
-console.log("== 2. tag points at HEAD ==")
 const head = git("rev-parse", "HEAD")
-let tagSha = ""
-try { tagSha = git("rev-list", "-n1", tag) } catch { bad("tag missing locally: " + tag) }
-check(tagSha === head, `HEAD ${head.slice(0, 7)} == ${tag} ${tagSha.slice(0, 7)}`)
+if (tagless) {
+  console.log("== 2. remote branch points at HEAD (tagless) ==")
+  try {
+    const remote = git("config", "--get", "remote.origin.url")
+    const refs = execFileSync("git", ["ls-remote", remote, "refs/heads/*"], { cwd: repoDir, encoding: "utf8" }).trim()
+    const hashes = refs.split(/\r?\n/).map((l) => l.split(/\s+/)[0]).filter(Boolean)
+    check(hashes.includes(head), `remote heads contain local HEAD ${head.slice(0, 7)}`)
+  } catch (e) { bad("remote branch lookup failed: " + String(e.message).split("\n")[0]) }
+} else {
+  console.log("== 2. tag points at HEAD ==")
+  let tagSha = ""
+  try { tagSha = git("rev-list", "-n1", tag) } catch { bad("tag missing locally: " + tag) }
+  check(tagSha === head, `HEAD ${head.slice(0, 7)} == ${tag} ${tagSha.slice(0, 7)}`)
+}
 
 console.log("== 3. version agrees ==")
 const pkg = JSON.parse(readFileSync(join(repoDir, "package.json"), "utf8"))
-const want = tag.replace(/^v/, "")
-check(pkg.version === want, `package.json ${pkg.version} == ${want}`)
+const want = tagless ? pkg.version : tag.replace(/^v/, "")
+if (tagless) {
+  const changelog = readFileSync(join(repoDir, "CHANGELOG.md"), "utf8")
+  check(changelog.includes(`## ${pkg.version} `), `CHANGELOG contains ${pkg.version}`)
+  const readme = readFileSync(join(repoDir, "README.md"), "utf8")
+  const pin = (readme.match(/#([0-9a-f]{7,40})/i) || [])[1] || ""
+  check(!!pin && head.startsWith(pin), `README install pin ${pin || "(missing)"} matches HEAD`)
+} else {
+  check(pkg.version === want, `package.json ${pkg.version} == ${want}`)
+}
 
-console.log("== 4/5. GitHub Release ==")
+console.log(tagless ? "== 4/5. GitHub Release skipped (SHA direct push) ==" : "== 4/5. GitHub Release ==")
 const remote = git("config", "--get", "remote.origin.url")
 const slug = (remote.match(/github\.com[:/]([^/]+\/[^/.]+)/) || [])[1]
 let rel = null
-try {
-  rel = JSON.parse(sh("gh", ["release", "view", tag, "--repo", slug, "--json", "tagName,isDraft,url"]))
-} catch (e) { bad("gh release view failed: " + String(e.message).split("\n")[0]) }
+if (!tagless) {
+  try {
+    rel = JSON.parse(sh("gh", ["release", "view", tag, "--repo", slug, "--json", "tagName,isDraft,url"]))
+  } catch (e) { bad("gh release view failed: " + String(e.message).split("\n")[0]) }
+}
 if (rel) {
   check(rel.isDraft === false, "release published (not draft): " + rel.url)
   try {

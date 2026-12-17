@@ -113,7 +113,11 @@ test("r4: chargedPointsOf 严格矩阵 —— 非法 chargedPoints 一律 null�
 
 // ─── ② preferBilling 状态机（经真实 translateAguiJson 出口验证）──────────────
 
-const aggJson = (events, opts = {}) => translateAguiJson(sseRes(events), { model: "m", sessionID: sid(), ...opts })
+const withContent = (events) => events.some((e) => e?.type === "TEXT_MESSAGE_CONTENT" || e?.type === "TEXT_MESSAGE_CHUNK")
+  ? events
+  : [CONTENT("ok"), ...events]
+// 计费用例只关心账本/usage，补一个可见正文占位；空正文现在按 BA7 明确报错。
+const aggJson = (events, opts = {}) => translateAguiJson(sseRes(withContent(events)), { model: "m", sessionID: sid(), ...opts })
 
 test("r4: pending→settled 跨态升级不受 updatedAt 影响，settled 只记一次账", async () => {
   const before = billingSnapshot()
