@@ -77,11 +77,8 @@ if (!noAdd) {
   run("magpie", ["plugin", "add", spec], { stdio: "inherit" })
 }
 
-let visible = await waitProvider(5000)
-if (!visible && !noRestart) {
-  await restartHost()
-  visible = await waitProvider()
-}
+if (!noAdd && !noRestart) await restartHost()
+let visible = await waitProvider(noAdd ? 5000 : 30_000)
 if (!visible) {
   console.error("FAIL: provider musicbuddy 未出现；可重试或检查 magpie providers")
   process.exit(2)
