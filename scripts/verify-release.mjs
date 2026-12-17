@@ -75,7 +75,13 @@ if (tagless) {
       if ((b[i] || 0) > (a[i] || 0)) { gt = true; break }
       if ((b[i] || 0) < (a[i] || 0)) break
     }
-    check(gt, `package version ${pkg.version} > previous ${prev.version}`)
+    if (prev.version === pkg.version) {
+      // docs-only follow-up（例如 pin README）允许版本不变，但 package.json 不能有改动。
+      const changed = execFileSync("git", ["diff", "--name-only", "HEAD^", "HEAD", "--", "package.json"], { cwd: repoDir, encoding: "utf8" }).trim()
+      check(!changed, `version ${pkg.version} unchanged only with docs-only follow-up`)
+    } else {
+      check(gt, `package version ${pkg.version} > previous ${prev.version}`)
+    }
   } catch {}
   const readme = readFileSync(join(repoDir, "README.md"), "utf8")
   const pin = (readme.match(/#([0-9a-f]{7,40})/i) || [])[1] || ""
