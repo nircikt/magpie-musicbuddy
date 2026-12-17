@@ -2116,6 +2116,8 @@ test("否认检测: 截图原句命中、正常回答不误报", () => {
   assert.ok(TB.capabilityDenial("我这边没法访问你电脑上的文件。"))
   assert.ok(TB.capabilityDenial("我没有执行命令的权限。"))
   assert.ok(TB.capabilityDenial("我这边没有可用的本地 shell 工具，没法真的在你的机器上执行 Get-Date。"))
+  assert.ok(TB.personaDenial("我是 MusicBuddy，音乐创作助手，我实际可用的工具里并没有本机 shell 执行能力。"))
+  assert.ok(!TB.personaDenial("没有找到这个文件，可能是工具参数写错了。"))
   // 正常音乐回答不含否认 ⇒ 不纠偏（省积分）
   assert.ok(!TB.capabilityDenial("好的，我来帮你写一首关于夏天的歌，先给个方向："))
   assert.ok(!TB.capabilityDenial("你的 D 盘根目录下有 3 个文件夹：Harness、resources、workspace。"))

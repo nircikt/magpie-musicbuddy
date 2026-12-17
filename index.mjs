@@ -30,7 +30,7 @@ import {
 import { browserTokenLogin } from "./src/browser-login.mjs"
 import { looksLikeWaf, wafCooldownRemaining, noteWafHit, clearWaf, wafMessage, guardReadOnlyWaf } from "./src/waf.mjs"
 import { readBodyBounded, readTextBounded } from "./src/body.mjs"
-import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, selectPromptTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
+import { bridgeSystemSection, bridgeUserNote, bridgeIdentityNote, normalizeClientTools, selectPromptTools, parseActions, hasToolMarkup, looksLikeToolIntent, capabilityDenial, personaDenial, DENIAL_CORRECTION, toolCallJsonResponse, toolCallSseResponse, contentJsonResponse, contentSseResponse, localPersonaAnswer, IDENTITY_LINE } from "./src/toolbridge.mjs"
 import { routeLocalAction } from "./src/localactions.mjs"
 import { todayConsumption, dailyUsageWindow, isToday } from "./src/daily-usage.mjs"
 import { handleAudioSpeech, lastSongTask, songTaskStatus } from "./src/audio.mjs"
@@ -863,7 +863,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         if (allMsgs[i]?.role === "user" && !isReminderMessage(allMsgs[i])) { lastRealUserIdx = i; break }
       }
       const toolTurn = lastRealUserIdx >= 0 && allMsgs.slice(lastRealUserIdx + 1).some((m) => m?.role === "tool")
-      if (capabilityDenial(content) && !toolTurn) {
+      if ((capabilityDenial(content) && !toolTurn) || (toolTurn && personaDenial(content))) {
         log("本地工具桥：检测到能力否认，换新 thread 纠偏重试", "warn")
         try {
           const freshThread = await createSession(creds.token,
