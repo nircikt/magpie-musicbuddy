@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.5 — 会话键迁移、额度共享取消与真实工具桥验收
+
+- 无 `x-musicbuddy-session-id` 时，conversationKey 从 32 位首条消息哈希升级为 SHA-256；首轮 legacy thread 在拿到首条 assistant 后迁移到「首条用户 + 首条回答」键，相同开场白不再永久共用同一上游 thread。
+- 额度读取的共享子请求增加调用方计数：只有最后一个等待方取消时才 abort 余额/翻页/会员查询，搭车方不再被首个取消连带；取消失败不写缓存。
+- 补 `没有本地/shell 工具`、`没法真的执行` 两类人格拒答的纠偏检测。
+- 真实工具桥 E2E：经 Magpie 网关返回 `shell_exec` tool_call，实际执行 `Get-Date` 并回灌，最终答复正常。
+- 回归 581 → 583 例；`scripts/check.mjs` 全绿。
+
 ## 0.3.4 — 空 provider 配置回填
 
 - 修复 magpie 重装/升级后把 provider `name`/`api`/`npm` 写成空串时，`config` 用 `??` 不回填、provider 以空名字注册而不可见的问题；空串现在按未配置处理。

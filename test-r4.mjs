@@ -258,6 +258,35 @@ test("r4-8: usage 首调用方中途取消 → 搭车方共享成功（上游延
   globalThis.__mbDailyCache.delete(`daily|${key}`)
 })
 
+test("r4-8b: usage 所有调用方都取消 → 真正中止上游子请求，不缓存取消失败", async () => {
+  let aborted = false
+  const mock = async (url, init = {}) => {
+    const u = String(url)
+    if (u.includes("/points/current")) {
+      return new Promise((resolve, reject) => {
+        const onAbort = () => { aborted = true; reject(new DOMException("aborted", "AbortError")) }
+        if (init.signal?.aborted) onAbort()
+        else init.signal?.addEventListener("abort", onAbort, { once: true })
+      })
+    }
+    return json({ code: "0", data: {} })
+  }
+  const key = `777003|${"tokallcancel".slice(-8)}`
+  await withWaf(() => withInjectedFetch(mock, async () => {
+    const p = await MusicBuddyPlugin({})
+    const ac = new AbortController()
+    const first = p.auth.usage(AUTH("tokallcancel", "777003"), "musicbuddy", { signal: ac.signal })
+    await new Promise((r) => setTimeout(r, 10))
+    ac.abort()
+    const f = await first
+    assert.match(String(f.error), /取消/)
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(aborted, true, "最后一个等待方取消后必须 abort 上游 fetch")
+    assert.equal(globalThis.__mbUsageCache.get(key)?.value?.error, undefined, "取消不得写成失败缓存")
+  }))
+  globalThis.__mbUsageCache.delete(key)
+})
+
 // ─── ⑨ 只读面 WAF 守卫：风控页命中余额端点记冷却 ────────────────────────────
 test("r4-9: usage 余额端点回 WAF 页 → 记冷却 + 说人话（不报通用 code 错误）", async () => {
   await withWaf(async (w) => withInjectedFetch(async (url) => {

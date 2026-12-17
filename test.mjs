@@ -1525,6 +1525,49 @@ test("契约: 没有 sessionID 时按首条消息分会话（同类连续、异�
   }
 })
 
+test("契约: 无 sessionID 时首轮 legacy thread 在第二轮迁移，相同开场白不永久串会话", async () => {
+  const p = await MusicBuddyPlugin({})
+  const origFetch = globalThis.fetch
+  let created = 0
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/sessions/create")) {
+      created++
+      return new Response(JSON.stringify({ ok: true, session: { id: "mig-" + created } }),
+        { status: 200, headers: { "content-type": "application/json" } })
+    }
+    return new Response('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"ok"}\n\ndata: {"type":"RUN_FINISHED"}\n\n',
+      { status: 200, headers: { "content-type": "text/event-stream" } })
+  }
+  try {
+    const { threadCache } = _internal
+    threadCache.clear()
+    const auth = { access: "token:t", metadata: { token: "t", accountId: "8888", uid: "8888" } }
+    const ld = await p.auth.loader(async () => auth)
+    const go = (messages) => ld.fetch("http://x/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "m", messages }),
+    })
+    await go([{ role: "user", content: "同一句开场白" }])
+    assert.equal(created, 1)
+    // 第二轮拿到首条 assistant 后，legacy thread 必须迁移而不是新建
+    await go([{ role: "user", content: "同一句开场白" }, { role: "assistant", content: "答案 A" }])
+    assert.equal(created, 1, "同一对话第二轮应复用首轮 legacy thread")
+    // 同开场白但首条 assistant 不同 ⇒ 必须分开
+    await go([{ role: "user", content: "同一句开场白" }, { role: "assistant", content: "答案 B" }])
+    assert.equal(created, 2, "不同首条回答必须分开，不能永久共用同一 thread")
+    // A 的第三轮仍命中 A（不因 B 另建而失忆）
+    await go([
+      { role: "user", content: "同一句开场白" },
+      { role: "assistant", content: "答案 A" },
+      { role: "user", content: "继续 A" },
+    ])
+    assert.equal(created, 2, "A 的后续轮不得新建")
+  } finally {
+    globalThis.fetch = origFetch
+    _internal.threadCache.clear()
+  }
+})
+
 // ─── 合入上游后的新能力 ────────────────────────────────────────────────────
 test("计费: chargedPointsOf 只认 run_billing_summary，且拒绝非法值", () => {
   const ok = chargedPointsOf({ type: "CUSTOM", name: "musicbuddy.run_billing_summary",
@@ -2045,6 +2088,7 @@ test("否认检测: 截图原句命中、正常回答不误报", () => {
   assert.ok(TB.capabilityDenial("我不是 DSH，也没有本机文件、命令或浏览器操作能力。我是 MusicBuddy，腾讯音乐人里的 AI 音乐创作助手。"))
   assert.ok(TB.capabilityDenial("我这边没法访问你电脑上的文件。"))
   assert.ok(TB.capabilityDenial("我没有执行命令的权限。"))
+  assert.ok(TB.capabilityDenial("我这边没有可用的本地 shell 工具，没法真的在你的机器上执行 Get-Date。"))
   // 正常音乐回答不含否认 ⇒ 不纠偏（省积分）
   assert.ok(!TB.capabilityDenial("好的，我来帮你写一首关于夏天的歌，先给个方向："))
   assert.ok(!TB.capabilityDenial("你的 D 盘根目录下有 3 个文件夹：Harness、resources、workspace。"))

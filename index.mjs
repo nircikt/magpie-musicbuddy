@@ -11,7 +11,7 @@
 //   · expires 为 0 ⇒ 永不续期（没有 refresh 端点的插件必须这么写）
 //   · auth.options 是**布尔开关**，default 只认 true/false
 
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import {
   PROVIDER, PROVIDER_NAME, API_BASE, ICON, CLIENT_VERSION,
   staticModels, DEFAULT_MODEL,
@@ -115,6 +115,35 @@ function raceCallerSignal(pending, signal) {
       (error) => { signal.removeEventListener("abort", onAbort); reject(error) },
     )
   })
+}
+
+/** 共享额度读取的调用方登记：只有最后一个等待方取消时才 abort 上游子请求。 */
+function trackUsageCaller(work, signal) {
+  if (!work) return () => {}
+  const callers = (work.__callers ??= new Set())
+  // 没有 signal 的调用方同样算一个等待者：不能让前一个可取消调用方
+  // 取消时把共享请求 abort 掉，导致搭车方也被取消。
+  if (!signal) {
+    const keep = () => {}
+    callers.add(keep)
+    return () => callers.delete(keep)
+  }
+  const onAbort = () => {
+    callers.delete(onAbort)
+    // 让同一 tick 内刚发起/刚搭车的调用方先完成登记；仍然为空才真正 abort。
+    setTimeout(() => {
+      if (callers.size === 0) {
+        try { work.abort() } catch {}
+      }
+    }, 0)
+  }
+  callers.add(onAbort)
+  if (signal.aborted) onAbort()
+  else signal.addEventListener("abort", onAbort, { once: true })
+  return () => {
+    callers.delete(onAbort)
+    signal.removeEventListener("abort", onAbort)
+  }
 }
 
 async function fetchWithRetry(url, init, { retries = 0, signal } = {}) {
@@ -236,7 +265,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
   // 键锚在 **accountId + 会话 id** 上：
   //   · 只用 token 前缀 → 重登后新 token 命不中旧缓存，旧 thread 永远留着占内存
   //   · 只用 sessionID  → 两个账号同一会话 id 会互相串会话
-  async function threadFor(token, accountId, sessionID, fetchImpl, signal, conversationKey) {
+  async function threadFor(token, accountId, sessionID, fetchImpl, signal, conversationKey, legacyConversationKey = "") {
     const state = { agent_id: "musicbuddy", client_protocol_version: CLIENT_VERSION }
 
     // ⚠ 没有 sessionID 时**不能**落到一个共享的 "default" 键上：那样所有对话
@@ -250,7 +279,18 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     }
 
     const key = `${accountId || "anon"}\u0000${stable}`
-    const hit = threadGet(key)
+    let hit = threadGet(key)
+    // 无 session 头时，首轮只能按首条用户消息建 thread；第二轮拿到首条 assistant
+    // 后 conversationKey 会升级。这里把首轮的 legacy thread 迁到新键，避免每轮新建。
+    if (!hit && !sessionID && legacyConversationKey && legacyConversationKey !== conversationKey) {
+      const legacyKey = `${accountId || "anon"}\u0000${legacyConversationKey}`
+      const legacy = threadGet(legacyKey)
+      if (legacy) {
+        threadSet(key, legacy)
+        threadCache.delete(legacyKey)
+        hit = legacy
+      }
+    }
     if (hit) return hit
     // 并发去重：同一会话的多条请求同时进来时不能各建一个上游会话。
     // 持有一个在途 Promise，后来者等同一个结果。
@@ -322,17 +362,31 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         : contentJsonResponse({ model, content: localAnswer })
     }
 
-    // 会话兜底键：首条用户消息。客户端发全量历史时它跨轮不变，
-    // 所以同一对话命中同一个上游 thread，不同对话不会撞。
-    const conversationKey = (() => {
+    // 会话兜底键：优先客户端会话提示；否则首轮用首条用户消息，第二轮起加入
+    // 首条 assistant 指纹，显著降低「同一句开场白」跨对话撞 thread 的概率。
+    const { conversationKey, legacyConversationKey } = (() => {
       const msgs = Array.isArray(parsed.messages) ? parsed.messages : []
-      const firstUser = msgs.find((m) => m?.role === "user")
-      if (!firstUser) return ""
-      const t = typeof firstUser.content === "string" ? firstUser.content : JSON.stringify(firstUser.content ?? "")
-      if (!t) return ""
-      let h = 0
-      for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0
-      return `c${(h >>> 0).toString(36)}`
+      const firstUserIdx = msgs.findIndex((m) => m?.role === "user" && !isReminderMessage(m))
+      const firstUser = firstUserIdx >= 0 ? msgs[firstUserIdx] : null
+      if (!firstUser) return { conversationKey: "", legacyConversationKey: "" }
+      const hash = (s) => createHash("sha256").update(s).digest("hex").slice(0, 32)
+      const userText = flattenContent(firstUser.content).trim()
+      const hint = String(
+        parsed.session_id ?? parsed.sessionId ?? parsed.conversation_id ?? parsed.conversationId
+        ?? parsed.user ?? parsed.metadata?.session_id ?? parsed.metadata?.conversation_id ?? "",
+      )
+      const base = `${hint}\u0000${userText}`
+      const firstAssistant = msgs.slice(firstUserIdx + 1).find((m) => m?.role === "assistant")
+      const assistantText = firstAssistant
+        ? flattenContent(firstAssistant.content).trim()
+          + (Array.isArray(firstAssistant.tool_calls)
+            ? firstAssistant.tool_calls.map((c) => c?.function?.name ?? "").join("|")
+            : "")
+        : ""
+      return {
+        conversationKey: hash(assistantText ? `${base}\u0000${assistantText}` : base),
+        legacyConversationKey: hash(base),
+      }
     })()
 
     // 本地工具桥开关与工具名（0.2.9 上移）：纯读 parsed，无副作用。
@@ -375,14 +429,19 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
     const stable = sessionID || conversationKey || ""
     let freshThread = true
     if (stable) {
-      const key = `${creds.accountId || "anon"}\u0000${stable}`
-      freshThread = !threadGet(key) && !threadCache.get(key)?.pending
+      const keys = sessionID
+        ? [sessionID]
+        : [...new Set([conversationKey, legacyConversationKey].filter(Boolean))]
+      freshThread = keys.every((k) => {
+        const key = `${creds.accountId || "anon"}\u0000${k}`
+        return !threadGet(key) && !threadCache.get(key)?.pending
+      })
     }
 
     // 创建/复用 AG-UI 会话
     let threadId = ""
     try {
-      threadId = await threadFor(creds.token, creds.accountId, sessionID, upstreamFetch, signal, conversationKey)
+      threadId = await threadFor(creds.token, creds.accountId, sessionID, upstreamFetch, signal, conversationKey, legacyConversationKey)
     } catch (e) {
       if (signal?.aborted) return errorResponse("请求已取消", CODES.invalidRequest, { status: 499 })
       if (e?.signIn === "expired") {
@@ -1198,13 +1257,17 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           ...reading,
           actions: magpie?.cardActions === true ? QUOTA_ACTIONS : undefined,
         }
-        if (hit?.pending) return raceCallerSignal(hit.pending, signal).then(forCaller)
+        if (hit?.pending) {
+          const release = trackUsageCaller(hit.pending.__mbWork, signal)
+          return raceCallerSignal(hit.pending, signal).then(forCaller).finally(release)
+        }
         if (!asked && hit && Number.isFinite(hit.at) && Date.now() - hit.at < hit.ttl) return forCaller(hit.value)
+        const work = new AbortController()
         const pending = (async () => {
         try {
           const res = await upstreamFetch(`${API_BASE}${P_POINTS_CURRENT}`, {
             headers: mbHeaders(creds.token, creds.accountId),
-            signal: AbortSignal.timeout(10_000),
+            signal: AbortSignal.any([work.signal, AbortSignal.timeout(10_000)]),
           })
           // 0.2.39：只读面 WAF 守卫 —— 风控页先命中余额端点时记冷却并说人话（旧版只报
           // 通用「code 」错误且不记账，宿主周期刷新额度卡持续撞风控）。
@@ -1239,7 +1302,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
             let t = dailyCache.get(tKey)
             // asked（用户点了刷新）不吃缓存，否则点了没反应
             if (asked || !t || Date.now() - t.at > DAILY_TTL_MS) {
-              const got = await todayConsumption(creds.token, creds.accountId, {})
+              const got = await todayConsumption(creds.token, creds.accountId, { signal: work.signal })
               // 写回守卫（第七轮）：重登可能已在翻页在途时清掉 daily|acc 与 usage pending，
               // 只有本 pending 仍是登记的那个才落缓存，旧 token 的消耗不得写回
               if (got) { t = { at: Date.now(), value: got }; if (usageCache.get(uKey)?.pending === pending) dailyCache.set(tKey, t) }
@@ -1272,7 +1335,7 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           try {
             const er = await upstreamFetch(`${API_BASE}${P_POINTS_EXPIRATIONS}`, {
               headers: mbHeaders(creds.token, creds.accountId),
-              signal: AbortSignal.timeout(8_000),
+              signal: AbortSignal.any([work.signal, AbortSignal.timeout(8_000)]),
             })
             if (await guardReadOnlyWaf(er) > 0) throw new Error("waf-skip") // 记冷却，跳过过期窗口
             const ed = await parseMb(er)
@@ -1293,8 +1356,10 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
           // 宿主二进制里 `quotaHint` 0 命中 —— 旧版每次 usage 白打一次 /referral/overview，
           // 结果两处都不显示。邀请数据仍由 referral-claim 按钮按需读取，能力没丢。
 
+          const plan = await planOf(creds, work.signal)
+          if (work.signal.aborted) return { error: "额度读取已取消", windows: [], signIn: "kept" }
           const out = {
-            plan: await planOf(creds),
+            plan,
             user: creds.displayName || creds.uid,
             // 成功读取省略 signIn：宿主靠干净读取清除 lapsed 标记。
             // 顶层 balance 只认字符串
@@ -1317,14 +1382,16 @@ export const MusicBuddyPlugin = async ({ client, magpie } = {}, options = {}) =>
         } catch (e) {
           const fail = { error: `额度读取失败：${e?.message ?? e}`, windows: [], signIn: "kept" }
           // 失败记账归共享请求自身，调用方取消不参与缓存写回。
-          if (usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
+          if (!work.signal.aborted && usageCache.get(uKey)?.pending === pending) usageCache.set(uKey, { at: Date.now(), ttl: USAGE_FAIL_MS, value: fail })
           return fail
         } finally {
           if (usageCache.get(uKey)?.pending === pending) usageCache.delete(uKey)
         }
         })()
+        pending.__mbWork = work
         usageCache.set(uKey, { pending })
-        return raceCallerSignal(pending, signal).then(forCaller)
+        const release = trackUsageCaller(work, signal)
+        return raceCallerSignal(pending, signal).then(forCaller).finally(release)
       },
 
       /** 卡片按钮。宿主只执行这次 usage() 里声明过的 id。 */
